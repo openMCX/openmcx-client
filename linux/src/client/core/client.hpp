@@ -17,6 +17,7 @@
 #pragma once
 
 #include "activation.hpp"
+#include "adhoc_refer.hpp"
 #include "client_rules.hpp"
 #include "handoff.hpp"
 #include "transport_key_config.hpp"
@@ -292,6 +293,22 @@ class Client {
   // Warning 136 as TS 24.379 table 4.4.2-2 and TS 24.281 table 4.4.2-2 spell it ("MIKEY-SAKKE"; the <release-reason>
   // value of annex F.1 keeps the schema's "MIKEY-SAKE").
   static constexpr const char *mikey_failed = "399 mcx \"136 authentication of the MIKEY-SAKKE I_MESSAGE failed\"";
+  // TS 24.379 clauses 11.1.1.2.1.2 2) and 11.1.6.2.1.2 2) a) i): the warning text of table 4.4.2-2 with which a client
+  // busy in another call (one private call at a time: <MaxCall> reached, step 1) a)) rejects a private, first-to-answer
+  // or ambient listening INVITE: 124, the maximum number of private calls reached.
+  static constexpr const char *busy_warning = "399 mcx \"124 maximum number of private calls reached\"";
+  // TS 24.379 clause 17.2.2.1.2 1) c), 2) (clause 17.2.2.2.2 over the pre-established session): an ad hoc group call
+  // invitation rejected for its content is answered with "an appropriate reject code [...] and warning texts as
+  // specified in clause 4.4.2": 150 for an MCPTT-Info that names no ad hoc group, the user itself as the caller, or
+  // both the emergency and the imminent peril indications; 100 with the reason when the media cannot be protected (no
+  // security information for the <preconfigured-group-id>, step 7)).
+  static constexpr const char *adhoc_invalid_warning =
+      "399 mcx \"150 invalid combinations of data received in MIME body\"";
+  // Clause 17.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call (it has not "enough
+  // resources to handle the call"), the group call limit of one: 486 with warning 103.
+  static constexpr const char *adhoc_busy_warning = "399 mcx \"103 maximum simultaneous MCPTT group calls reached\"";
+  static constexpr const char *adhoc_security_warning =
+      "399 mcx \"100 function not allowed due to no security information for the preconfigured group\"";
 
   std::optional<keying::KeyMessage> offer_private_key(const std::string &target);
 
@@ -364,7 +381,8 @@ class Client {
   // RFC 6665 section 4.1.2.1: when to refresh a GKTP subscription after its 2xx (Unix seconds).
   std::int64_t key_refresh_time(const SipResponse &response) const;
 
-  void subscribe_affiliation(bool initial);
+  // granted: told whether the subscription was granted (TS 24.379 clause 10.1.4.2.2 step 1 b), group_selection.cpp).
+  void subscribe_affiliation(bool initial, std::function<void(bool)> granted = {});
 
   void refresh_affiliation_subscription(bool mcvideo);
 
@@ -481,12 +499,24 @@ class Client {
   bool fta_not_selected_ = false;
   // Ad hoc group call priority learned at setup: "normal", "emergency" or "imminent".
   std::string adhoc_priority_ = "normal";
+  // TS 24.379 annex G.14 to G.18: the priority ad hoc group call states of this client's own ad hoc call (MEAGC, MEAG,
+  // MIAGC, MIAG), set by clauses 6.2.8.1.21, 6.2.8.1.22, 6.2.8.1.23, 6.2.8.1.25, 6.2.8.1.26 and 6.2.8.1.27.
+  client_rules::AdhocPriorityStates adhoc_states_;
   // TS 24.379 clauses 17.1, 17.2.2.1.1 (2xx step 3) and 17.2.2.1.2 step 7: the preconfigured groups whose security
   // related information (GMK, TS 33.180 clause 5.7) protects ad hoc group calls: those configured
   // (mcptt.adhoc_security_groups) and those named by a <preconfigured-group-id>; their GMKs are subscribed to
   // (update_key_subscriptions). adhoc_security_group_: the one of the ad hoc call in progress.
   std::set<std::string> adhoc_security_groups_;
   std::string adhoc_security_group_;
+  // TS 24.379 clause 17.2.2.2.1 (2xx steps 1, 2) with clause 17.3.2.2.1 (2xx steps 1 to 3): over the pre-established
+  // session, the participating function sends the Connect (the media plane) before the REFER's 200 (OK), which names
+  // the <preconfigured-group-id>. adhoc_setup_: this client's ad hoc REFER (setup or rejoin) waiting for its Connect
+  // and its 2xx (client_rules::AdhocPreSessionSetup); the security check (adhoc_pre_session_security) follows the
+  // later of the two.
+  std::optional<client_rules::AdhocPreSessionSetup> adhoc_setup_;
+  void adhoc_pre_session_security();
+  // TS 24.379 clause 17.2.2.2.1 2xx step 2): the GMK of the received <preconfigured-group-id>'s group.
+  void adhoc_pre_session_key(const std::string &received);
 
   bool use_adhoc_security(const std::string &preconfigured);
 
@@ -499,6 +529,12 @@ class Client {
   // Functional aliases (TS 24.379 clause 9A): the alias presented on outgoing calls,
   // the last status-change request, and the alias a redirected call was made to.
   std::string functional_alias_, pending_called_alias_, mode_for_redirect_ = "auto";
+  // The application priority the MCPTT user requested (TS 24.379 clauses 10.1.1.2.1.1 14) f), 10.1.2.2.2.1 3) c) ii)
+  // E), 17.2.2.2.1 12) c) ii) and the like): sent as <user-requested-priority> in the MCPTT-Info of the requests those
+  // clauses name; none: no request. mcptt.user_requested_priority at start, then the "app-priority" command.
+  std::optional<unsigned> app_priority_;
+  // Helper: `info` with this user's <user-requested-priority>, if one is requested (the clauses above).
+  void request_app_priority(McpttInfo &info) const { info.user_requested_priority = app_priority_; }
   std::vector<std::string> requested_aliases_;
   // TS 24.379 clause 9A.2.1.3: the subscription to this user's functional alias status (its dialog, set up before
   // the first status change, clause 9A.2.1.1), whether it was answered, the status changes waiting for that answer,
@@ -527,6 +563,12 @@ class Client {
   struct ServiceFollowup {
     std::string kind, requester, target;
     bool reported = false;
+    // The follow-up's own call has been placed: until then, the end of another call (the one in progress when the
+    // request came, e.g. the call whose forwarding it is) is not its outcome.
+    bool placed = false;
+    // A remotely initiated group call's <ric-app-level-priority>, for the call placed again (TS 24.379 clause
+    // 10.1.1.2.1.1 p5 4)).
+    std::string priority;
   };
 
   std::optional<ServiceFollowup> followup_;
@@ -681,6 +723,24 @@ class Client {
   // Priv-Answer-Mode and increments; next_priv_answer_mode_ is that Priv-Answer-Mode for the call being placed.
   std::string private_answer_mode_ = "Auto", next_priv_answer_mode_;
   unsigned private_forwarding_sequence_ = 0;
+  // TS 24.379 clause 11.1.1.2.1.1 14C) b) to e) and clause 11.1.1.2.2.1 8) c) ii) E) to G) (annex F.1.2
+  // mcpttIdListType): the <forwarding-immediate-list> and <forwarding-other-list> of a forwarded private call, each
+  // <entry> as written. forwarding_lists_ is the cache of 14C) d) / 8) G) I): the lists of the private call request
+  // last sent, kept until its final response (and past a 480 "175 call is forwarded", whose forwarding request
+  // appends to them); next_forwarding_lists_ are the lists of the forwarded call about to be placed.
+  struct ForwardingLists {
+    std::vector<std::string> immediate, other;
+  };
+  ForwardingLists forwarding_lists_;
+  std::optional<ForwardingLists> next_forwarding_lists_;
+  // TS 24.379 clause 11.1.1.2.1.1 and clause 11.1.1.2.2.1 (480 "175 call is forwarded" 1), 2)): the waits for a
+  // forwarding request, by the user whose forwarded call waits (each its own number; a forwarding request ends the
+  // wait of its <forwarded-by-mcptt-id>, or every wait without one), and the <forwarded-by-mcptt-id> of the forwarding
+  // request received during the private call last placed (a request that comes before the 480, clause 11.1.9.2.1 2),
+  // has no order with it).
+  std::map<std::string, unsigned> forwarding_waits_;
+  std::string forwarding_request_by_;
+  unsigned forwarding_wait_ = 0;
   bool replacing_call_ = false;
   // RFC 3891 (TS 24.379 clauses 6.3.2.2.5.3 step 1 and 6.3.2.2.6.3 step 1): the dialog of an incoming call whose
   // Replaces names the pre-established session; once it is confirmed the session is ended with a BYE.
@@ -750,9 +810,20 @@ class Client {
   std::string active_group() const { return call_group_.empty() ? group() : call_group_; }
 
   std::set<std::string> alerts_;
+  // TS 24.379 annex G.5: this client's own emergency alert on the selected group is initiated ("MEA 3"), entered by its
+  // own request only (client_rules::own_alert_after_notice); alerts_ also lists the alerts the server notifies,
+  // whatever their originator, the user's own MCPTT ID included (another client of the user, clause 12.1.3.4).
+  bool own_alert_initiated_ = false;
   std::string alert_pending_;
   // The group of the pending alert request (its <mcptt-request-uri>), whose receipt completes it.
   std::string alert_pending_group_;
+  // TS 24.379 clause 6.2.8.1.16: the priority of this client's REFER over the pre-established session ("emergency":
+  // "MEGC 2: emergency-call-requested", "imminent": "MIGC 2: imminent-peril-call-requested"), until the re-INVITE the
+  // participating function sends for it.
+  std::string pre_refer_priority_;
+  // TS 24.379 annex G.4: this client's emergency group call request granted ("MEGC 3: emergency-call-granted", its 2xx,
+  // clause 6.2.8.1.4 1) c)); until then "MEGC 2: emergency-call-requested", whose release clause 6.2.8.1.17 1) governs.
+  bool emergency_call_granted_ = false;
 
   // TS 24.379 clause 9.2.1.2: the groups monitored besides the selected one ("monitor"), affiliated in the same
   // PUBLISH, with each group's affiliation status from the server (clause 9.2.1.3) and the priority and emergency
@@ -787,6 +858,7 @@ class Client {
   static std::optional<EmergencyLocation> message_location(const SipMessage &message);
 
   EmergencyLocation configured_emergency_location() const;
+  std::string emergency_alert_location_xml() const;
 
   void update_priority(const McpttInfo &info, std::optional<EmergencyLocation> location = {});
 
@@ -819,7 +891,8 @@ class Client {
   // The private call in progress was offered as an emergency private call (TS 24.379 clause 6.2.8.3.8 applies).
   bool private_emergency_offered_ = false;
 
-  void change_priority(bool emergency, bool enabled, const std::string &other_alert = {}, bool third_party = false);
+  void change_priority(bool emergency, bool enabled, const std::string &other_alert = {}, bool third_party = false,
+                       bool own_alert = false);
 
   void require_priority_right(const std::string &request, const std::string &target) const;
   bool private_alert_authorised(const std::string &target);
@@ -844,6 +917,9 @@ class Client {
   const GroupFloorSettings *call_group_floor_settings() const;
 
   bool calls_allowed_on(const std::string &group);
+  // TS 24.379 clause 12.1.1.1 p1 / TS 24.281 clause 11.2.1.1 p1: an emergency alert to a preconfigured-use-only group
+  // is refused before anything is sent (status and event alert_not_allowed).
+  void require_alerts_allowed_on(const std::string &group, const char *service);
 
   void call_failure(const std::string &reason, const Json &details);
 
@@ -932,7 +1008,10 @@ class Client {
     Json settings_result = nullptr;                         // the outcome of the last settings-only PUBLISH (7.2.3)
     std::map<std::string, std::string> extra_subscriptions; // dialog -> "poc-settings", "gdd:<group>" or a user's ID
     std::map<std::string, Affiliation> target_affiliations; // user's ID -> its client and groups last notified
-    Json affiliation_command = nullptr;                     // a negotiated-mode request awaiting the user (9.2.1.5)
+    // user's ID -> client ID -> groups affiliated at that client, last notified (clause 9.2.1.3: "each MCPTT group at
+    // the MCPTT client(s)", one <tuple> per client, clause 9.3.1.2 3))
+    std::map<std::string, std::map<std::string, std::vector<std::string>>> target_client_groups;
+    Json affiliation_command = nullptr;                    // a negotiated-mode request awaiting the user (9.2.1.5)
     std::map<std::string, std::string> gdd_dialogs;         // group -> its dynamic data subscription (9.2.1.6)
     Json gdd = Json::object();                              // group -> dynamic data last notified
     // The remote change of a selected group (TS 24.379 clause 10.1.4.2, TS 24.281 clause 9.2.4.2):
@@ -1274,7 +1353,7 @@ private:
   std::string location_alias_; // the functional alias whose change fired a report
   Json location_received_ = Json::array(), location_sent_ = Json::array(), area_notices_received_ = Json::array();
 
-  bool location_emergency() const { return emergency_ || imminent_ || mepp_ == 2 || alerts_.contains(user()); }
+  bool location_emergency() const { return emergency_ || imminent_ || mepp_ == 2 || own_alert_initiated_; }
 
   void location_signal(location::Event event) { location_.signal(event, monotonic_ms()); }
 
@@ -1445,8 +1524,31 @@ private:
 
   // Remotely initiated group call request at the target client (TS 24.379 clause 10.1.5.2.2).
   void remote_group_call_request(const McpttInfo &info, const std::string &from);
+  // The group call of a remotely initiated group call request placed (or placed again, clause 10.1.1.2.1.1 p5 4)).
+  void place_remote_group_call();
+  // TS 24.379 clause 10.1.1.2.1.1 p5: the INVITE of a remotely initiated group call refused 403 "120 user is not
+  // affiliated to this group": 1) the affiliation of clause 9.2.1.2, 2) its failure, 3) the NOTIFY that decides
+  // whether 4) the session is initiated again. remote_call_affiliation_: the group and the PUBLISH's <p-id> it waits
+  // for (none: nothing pending).
+  void remote_call_affiliate(const std::string &group);
+  void remote_call_affiliation_outcome(const std::string &publication_id, bool published, bool group_affiliated);
+  struct RemoteCallAffiliation {
+    std::string group, p_id;
+  };
+  std::optional<RemoteCallAffiliation> remote_call_affiliation_;
+  // How long the NOTIFY of 3) is waited for (the clause sets no time; 64*T1, RFC 3261 Timer F).
+  static constexpr std::uint64_t remote_call_affiliation_wait_ms = 32000;
   // Remotely initiated, transfer or forwarding private call request at the target (TS 24.379 clause 11.1.7.2.2).
   void private_call_service_request(const McpttInfo &info, const std::string &type, const std::string &from);
+  // The forwarding lists of a forwarded call written into its MCPTT-Info <anyExt> (TS 24.379 clause 11.1.1.2.1.1 14C)
+  // e) ii) C), D)).
+  static void add_forwarding_lists(std::vector<BodyPart> &parts, const ForwardingLists &lists);
+  // TS 24.379 clause 11.1.1.2.1.1 (on-demand) and clause 11.1.1.2.2.1 (REFER over the pre-established session), the
+  // 480 "175 call is forwarded" to a private call to target: wait for the forwarding request (1)), and without one
+  // the forwarding private call response "fail" (2) to 4)).
+  void await_forwarding_request(const std::string &target);
+  // TS 24.379 clause 11.1.5.2.3: the 200 (OK) to the call from the user asked to call back is sent.
+  void callback_call_answered();
   // Response to this client's own private call service request (TS 24.379 clause 11.1.8.2.1).
   void service_response_received(const McpttInfo &info, const std::string &type);
 
@@ -1581,7 +1683,8 @@ private:
 
   void mcvideo_authorize(const std::string &token = {});
 
-  void mcvideo_subscribe();
+  // granted: told whether the subscription was granted (TS 24.281 clause 9.2.4.2.2 step 1 b), group_selection.cpp).
+  void mcvideo_subscribe(std::function<void(bool)> granted = {});
 
   SipResponse mcvideo_affiliation_notify(const SipMessage &message);
 
@@ -1915,6 +2018,10 @@ private:
   std::optional<location::Point> mcptt_last_position_;
   std::map<std::string, GroupGeographicAreas> group_areas_;
   std::set<std::string> area_left_groups_, rule_affiliated_groups_;
+  // TS 24.379 clause 9A.2.1.2 (third paragraph): the functional aliases a location area trigger activated (clause
+  // 9A.2.1.4), whose manual deactivation <manual-deactivation-not-allowed-if-location-criteria-met> may lock.
+  std::set<std::string> mcptt_aliases_by_location_;
+  void check_manual_alias_deactivation(const std::vector<std::string> &aliases);
   void take_profile_rules(const std::string &profile);
   bool rule_area_crossed(const std::string &key, const std::vector<location::Area> &areas, bool entry, double lat,
                          double lon);
@@ -1997,6 +2104,12 @@ private:
   void selection_answer(const ServiceProfile &service, bool success);
 
   bool selection_affiliate(const ServiceProfile &service, const std::string &group);
+
+  void selection_publish(const ServiceProfile &service, const std::string &group);
+
+  bool selection_subscribed(const ServiceProfile &service) const;
+
+  void selection_subscribe(const ServiceProfile &service, const std::string &group);
 
   bool selection_apply(const ServiceProfile &service, const std::string &group);
 
@@ -3075,6 +3188,14 @@ private:
   // user's answer by this transaction; the call is "answering" until the Connect gives its session identity.
   std::optional<std::string> pre_session_reinvite_;
   bool pre_session_answering_ = false;
+  // This client's own call being set up without any indication to its user: a locally initiated ambient listening call
+  // (TS 24.379 clause 11.1.6.2.0, listened-to MCPTT user) or the private call a remotely initiated private call request
+  // with <notify-remote-user> "false" asked for (clause 11.1.7.2.2 3) a), 4) a)). Its call state stays "idle"; the
+  // pre-established session's Connect to it is still this client's own call (TS 24.380 clause 9.2.2.3.5). Until the
+  // call is established or ends.
+  bool own_setup_hidden_ = false;
+  // The next private call is the one of a remotely initiated private call request with <notify-remote-user> "false".
+  bool next_call_silent_ = false;
   SipResponse pre_session_call_offer(const SipMessage &message);
   // "pre-establish [implicit]" (TS 24.379 clause 8.2.1); "pre-session-modify [implicit|explicit] [update]"
   // (clause 8.3.1.1); "pre-session-release" (clause 8.4.1.1).
@@ -3085,6 +3206,8 @@ private:
   std::unique_ptr<IceAgent> pre_session_agent(const MediaDescription &local);
   // TS 24.379 clauses 8.3.1.2 and 8.4.1.2: a request in the session's dialog; nothing when it is not.
   std::optional<SipResponse> pre_session_request(const SipMessage &message);
+  // TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request with a <release-reason> in the session's dialog.
+  SipResponse pre_session_info(const SipMessage &message);
   // TS 24.380 clauses 9.2.2.2.2 and 9.2.2.3.3: the session's dialog confirmed or ended; false when it is not.
   bool pre_session_state(std::string_view dialog, SipCallState state);
   bool pre_session_media(std::string_view dialog, const MediaDescription &media);
@@ -3109,7 +3232,20 @@ private:
   std::string pre_session_refer_call(const std::vector<std::string> &targets, std::vector<BodyPart> parts,
                                      std::vector<SipHeader> entry_headers, const std::vector<SipHeader> &headers,
                                      bool with_sdp);
-  void pre_session_leave();
+  // TS 24.379 clause 10.1.1.2.4.2: the rejoin of the ongoing prearranged group call `session_uri_` within the
+  // pre-established session (REFER). Returns the call's local identifier ("pre-call-...").
+  std::string pre_session_rejoin(const McpttInfo &info, const std::vector<SipHeader> &headers);
+  // TS 24.379 clause 6.2.4.2 (leave) and, release_for_all, clause 6.2.5.2 with the Reason of clause 17.2.3.2.1 1)
+  // (the release of an ad hoc group session for all).
+  void pre_session_leave(bool release_for_all = false, const std::string &release_reason = {});
+  // TS 24.379 clauses 17.2.2.2.1 and 17.2.5.2.1: an ad hoc group call over the pre-established session (REFER), set
+  // up from a list, criteria or an emergency alert's group, or rejoined by its session identity. Returns the call's
+  // local identifier ("pre-call-...").
+  std::string adhoc_pre_session_refer(adhoc_refer::Request request, const std::vector<SipHeader> &headers);
+  std::string adhoc_pre_session_rejoin(const McpttInfo &info, const std::vector<SipHeader> &headers = {});
+  // TS 24.379 clauses 17.2.2.2.1 and 17.2.2.1.1 (first paragraph): whether the MCPTT service configuration allows ad
+  // hoc group calls (<allow-adhoc-group-call-support>); refuses (throws) after telling the user when it does not.
+  void require_adhoc_service_support(bool pre_established);
   bool pre_session_floor(const Datagram &datagram);
   void pre_session_message(const PreEstablishedMessage &message);
   void pre_session_connected(const PreEstablishedMessage &connect);

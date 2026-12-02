@@ -470,6 +470,10 @@ void Client::mcvideo_set_emergency_state(bool set, const char *cause) {
 // cancellation (TS 24.281 clause 11.2.1.2).
 void Client::mcvideo_alert(bool enabled) {
   if (!mcvideo_authorized_) throw std::runtime_error("MCVideo alert requires authorisation");
+  // TS 24.281 clause 11.2.1.1 p1, before the authorisation of p2: a group whose document has
+  // <preconfigured-group-use-only> "true": 1) the user is told that alerts are not allowed on it, 2) the remainder is
+  // skipped (nothing sent). The cancellation (clause 11.2.1.2) has no such condition.
+  if (enabled) require_alerts_allowed_on(mcvideo_group(), "mcvideo");
   // TS 24.281 clause 6.2.8.1.6: the user's authorisation for the alert or its cancellation.
   require_mcvideo_profile(enabled ? "allow-activate-emergency-alert" : "allow-cancel-emergency-alert",
                           enabled ? "emergency alert" : "emergency alert cancellation");

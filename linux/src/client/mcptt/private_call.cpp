@@ -19,6 +19,9 @@ namespace mcx {
 // 488 with a KMS Redirect Response (TS 33.180 clause 5.2.8.2.5) and failures; it also reports the outcome of a
 // remote, transfer or forwarding request.
 void Client::private_call(const std::string &arguments, bool to_alias) {
+  // TS 24.379 clause 11.1.7.2.2 3) a) ii), 4) a) ii): the call of a remotely initiated private call request with
+  // <notify-remote-user> "false" gives the user no indication that its origination is in progress.
+  const bool silent = std::exchange(next_call_silent_, false);
   if (!authorized_ || !dialog_.empty()) throw std::runtime_error("private call requires authorized idle state");
   // private <MCPTT ID> [auto|manual|force-auto] [emergency [alert]]
   std::istringstream words(arguments);
@@ -137,8 +140,13 @@ void Client::private_call(const std::string &arguments, bool to_alias) {
         refer_headers.push_back(header);
     std::erase_if(parts, [](const BodyPart &part) { return part.content_type == resource_lists_mime; });
     const bool with_sdp = without_floor || !local_.key_mgmt.empty() || implicit.requested;
+    // Step 13): a) an implicit floor request, b) a session not established with one and c) no location yet (the
+    // emergency alert's, clause 6.2.9.1): the location-info body with a <Report> (with_talking_location, which also
+    // reads <allow-location-info-when-talking>), as the group call's REFER carries it.
+    const bool talking_location = implicit.requested && !pre_session_->local.implicit_request;
     invite_with_implicit(implicit.requested, true, [&] {
-      dialog_ = pre_session_refer_call({target}, std::move(parts), std::move(entry_headers), refer_headers, with_sdp);
+      dialog_ = pre_session_refer_call({target}, with_talking_location(std::move(parts), talking_location),
+                                       std::move(entry_headers), refer_headers, with_sdp);
     });
   } else {
     invite_with_implicit(implicit.requested, true, [&] {
@@ -148,8 +156,10 @@ void Client::private_call(const std::string &arguments, bool to_alias) {
     });
   }
   bind_private_key(key, true);
-  status_["call_state"] = "calling";
-  event("private_call_requested", {{"target", target}, {"mode", mode}, {"emergency", emergency}, {"alert", alert}});
+  own_setup_hidden_ = silent;
+  status_["call_state"] = silent ? "idle" : "calling";
+  if (!silent)
+    event("private_call_requested", {{"target", target}, {"mode", mode}, {"emergency", emergency}, {"alert", alert}});
 }
 
 //------------------------------------------------------------------------------
@@ -162,6 +172,9 @@ std::vector<BodyPart> Client::private_call_parts(const std::string &target, bool
   info.client_id = client_id();
   info.functional_alias = functional_alias_;
   if (to_alias) info.call_to_functional_alias = true; // TS 24.379 clause 11.1.1.2.1.1 step 14c-ii-A
+  // TS 24.379 clause 11.1.1.2.1.1 14) c) ii) C), 14A) b) ii) C) (transfer), 14C) e) ii) E) (forwarding) and clause
+  // 11.1.1.2.2.1 8) c) ii) H) (within the pre-established session): the application priority the user requested.
+  request_app_priority(info);
   info.called_functional_alias = std::exchange(pending_called_alias_, std::string{});
   // TS 24.379 clause 11.1.1.2.1.1 14A) D): a call placed for a remotely initiated private call request.
   if (followup_ && !followup_->reported && followup_->kind == "remote" && followup_->target == target)
@@ -175,6 +188,9 @@ std::vector<BodyPart> Client::private_call_parts(const std::string &target, bool
     // TS 24.379 clause 11.1.1.2.1.1 14B) a): a private call on the user's own request is not forwarded (yet).
     info.service["forwarding-sequence-number"] = "0";
   }
+  // A forwarding request received for an earlier call of the user's has no bearing on this one's 480 (clause
+  // 11.1.1.2.1.1, 480 "175 call is forwarded" 1)).
+  if (!service_call) forwarding_request_by_.clear();
   if (const auto sequence = info.service.find("forwarding-sequence-number"); sequence != info.service.end())
     private_forwarding_sequence_ = static_cast<unsigned>(std::stoul(sequence->second));
   if (emergency) {
@@ -192,8 +208,16 @@ std::vector<BodyPart> Client::private_call_parts(const std::string &target, bool
   if (auto replaces = std::exchange(next_call_replaces_, {}); !replaces.empty())
     headers.push_back({"Replaces", replaces_value(parse_replaces_header_value(replaces))});
   auto parts = info_parts(info);
+  // TS 24.379 clause 11.1.1.2.1.1 14C) d), e) ii) C), D) (clause 11.1.1.2.2.1 8) c) ii) G) I), III), IV) over the
+  // pre-established session): a forwarded call carries both forwarding lists, cached until the final response; any
+  // other call request has none, and the cache is that of the new request.
+  if (info.service.contains("call-forwarding-ind")) {
+    forwarding_lists_ = std::exchange(next_forwarding_lists_, std::nullopt).value_or(ForwardingLists{});
+    add_forwarding_lists(parts, forwarding_lists_);
+  } else
+    forwarding_lists_ = {};
   parts.push_back({resource_lists_mime, private_call_resource_list(target)});
-  if (alert) parts.push_back({mcptt_location_mime, emergency_location_xml(configured_emergency_location())});
+  if (alert) parts.push_back({mcptt_location_mime, emergency_alert_location_xml()});
   return parts;
 }
 
@@ -202,12 +226,18 @@ std::vector<BodyPart> Client::private_call_parts(const std::string &target, bool
 // with a KMS Redirect Response (TS 33.180 clause 5.2.8.2.5) and failures; the outcome of a remote, transfer or
 // forwarding request (clause 11.1.8.2.2, clause 11.1.9.2.2).
 void Client::private_call_response(const std::string &target, const SipResponse &response) {
+  const auto warning = get_header(response.headers, "Warning");
+  const bool forwarded = response.status_code == 480 &&
+                         (client_rules::has_warning(warning, 175) || client_rules::has_warning(warning, 191));
+  // TS 24.379 clause 11.1.1.2.1.1 14C) d): the forwarding lists are cached "until a final response for the SIP INVITE
+  // is received"; a 480 "175 call is forwarded" keeps them for the forwarding request that follows (the actions of
+  // clause 11.1.9.2.2, whose call appends to them).
+  if (response.status_code >= 200 && !forwarded) forwarding_lists_ = {};
+  // TS 24.379 clause 11.1.1.2.1.1 (480 "175 call is forwarded" 1), 2)): wait for the forwarding request.
+  if (response.status_code == 480 && client_rules::has_warning(warning, 175)) await_forwarding_request(target);
   if (followup_ && followup_->target == target && response.status_code > 100) {
     // TS 24.379 clause 11.1.8.2.2 and clause 11.1.9.2.2: ringing, progress, 2xx, 480 with "175 call is forwarded" or
     // 480 with "191 call forwarding due to migration" mean success.
-    const auto warning = get_header(response.headers, "Warning");
-    const bool forwarded = response.status_code == 480 &&
-                           (client_rules::has_warning(warning, 175) || client_rules::has_warning(warning, 191));
     if (response.status_code < 300 || forwarded)
       report_followup(true);
     else
@@ -367,6 +397,7 @@ void Client::first_to_answer_call(const std::string &arguments, bool to_alias) {
   info.session_type = "first-to-answer";
   info.client_id = client_id();
   info.functional_alias = functional_alias_;
+  request_app_priority(info); // TS 24.379 clause 11.1.1.2.1.1 15) b) iii)
   if (to_alias) info.call_to_functional_alias = true;
   if (alert && !emergency) throw std::runtime_error("alert requires an emergency first-to-answer call");
   // TS 24.379 clause 11.1.1.2.1.1 14c) with clause 6.2.8.3.2: an emergency private call to a functional alias is the
@@ -386,7 +417,7 @@ void Client::first_to_answer_call(const std::string &arguments, bool to_alias) {
   }
   auto parts = info_parts(info);
   parts.push_back({resource_lists_mime, resource_list_xml(targets)});
-  if (alert) parts.push_back({mcptt_location_mime, emergency_location_xml(configured_emergency_location())});
+  if (alert) parts.push_back({mcptt_location_mime, emergency_alert_location_xml()});
   if (emergency) {
     mepc_ = 2;
     mepp_ = 4;
@@ -424,15 +455,22 @@ void Client::first_to_answer_call(const std::string &arguments, bool to_alias) {
   if (!to_alias && pre_session_usable()) {
     // TS 24.379 clause 11.1.1.2.2.1 step 9: over an established pre-established session not in use, a REFER whose
     // resource list has one entry per targeted user, each with the MCPTT-Info (step 9 b) and, for an implicit floor
-    // request (or a session without a media-floor control section), the SDP offer (step 9 a); no Answer-Mode (TS
+    // request, a session without a media-floor control section or (clause 11.1.2.2 p2 2)) a call without floor
+    // control over a session with one, the SDP offer (step 9 a); no Answer-Mode (TS
     // 37.579-2 table 6.2.22.3.3-3 NOTE 1). The PCK comes in the participating function's re-INVITE (clause
     // 6.3.2.1.8.7), the called user in the Connect.
     std::vector<SipHeader> refer_headers;
     for (const auto &header : headers)
       if (header.name == "Resource-Priority") refer_headers.push_back(header);
     std::erase_if(parts, [](const BodyPart &part) { return part.content_type == resource_lists_mime; });
+    // Step 9 a) as clause 11.1.2.2 p2 2) re-writes it for a call without floor control: "if the SDP parameters of the
+    // pre-established session contain a media-level section of a media-floor control entity, an application/sdp MIME
+    // body containing the SDP parameters of the pre-established session [...] shall not contain the implicit floor
+    // request" (implicit is cleared above for a call without floor control).
+    const bool session_floor = pre_session_->local.control != MediaControl::none;
+    const bool with_sdp = without_floor ? session_floor : implicit.requested || !session_floor;
     invite_with_implicit(implicit.requested, true, [&] {
-      dialog_ = pre_session_refer_call(targets, std::move(parts), {}, refer_headers, implicit.requested);
+      dialog_ = pre_session_refer_call(targets, std::move(parts), {}, refer_headers, with_sdp);
     });
     status_["call_state"] = "calling";
     event("first_to_answer_requested",
@@ -517,6 +555,7 @@ void Client::ambient_call(const std::string &arguments) {
     });
     bind_private_key(key, true);
     ambient_->dialog = dialog_;
+    own_setup_hidden_ = !listening;
     status_["call_state"] = listening ? "calling" : "idle";
     event("ambient_call_requested", {{"type", type}, {"target", target}, {"pre_established", true}});
     return;
@@ -548,6 +587,7 @@ void Client::ambient_call(const std::string &arguments) {
   ambient_->dialog = dialog_;
 
   // TS 24.379 clause 11.1.6.2.0: only the listening user sees the call being set up.
+  own_setup_hidden_ = !listening;
   status_["call_state"] = listening ? "calling" : "idle";
   event("ambient_call_requested", {{"type", type}, {"target", target}});
 }

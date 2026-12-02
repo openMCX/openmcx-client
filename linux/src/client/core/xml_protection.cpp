@@ -7,6 +7,7 @@
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19),
 // TS 33.180 V19.4.0 (Rel-19).
 
+#include "bodies.hpp"
 #include "client.hpp"
 #include "xml_gate.hpp"
 
@@ -78,47 +79,12 @@ bool Client::xml_protection() const {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 4.8: the MCPTT XML MIME bodies that carry sensitive application data to encrypt.
-bool Client::mcptt_xml_part(const std::string &type) {
-  return type == mcptt_mime || type == resource_lists_mime || type == "application/pidf+xml" ||
-         type == mcptt_location_mime || type == "application/conference-info+xml";
-}
+// TS 24.379 clause 4.8: the MCPTT XML MIME bodies that carry sensitive application data to encrypt (bodies.hpp).
+bool Client::mcptt_xml_part(const std::string &type) { return bodies::mcptt_xml_part(type); }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 4.8 and clause 6.6.2.3.3: the XML elements and the URI attributes that are encrypted.
-const xmlsec::Profile &Client::mcptt_xml_profile() {
-  static const xmlsec::Profile profile{{"mcptt-access-token",
-                                        "mcptt-request-uri",
-                                        "mcptt-calling-user-id",
-                                        "mcptt-called-party-id",
-                                        "mcptt-calling-group-id",
-                                        "mcptt-client-id",
-                                        "originated-by",
-                                        "associated-group-id",
-                                        "location-of-functional-alias-URI",
-                                        "emergency-ind",
-                                        "alert-ind",
-                                        "imminentperil-ind",
-                                        "CurrentServingEcgi",
-                                        "NeighbouringEcgi",
-                                        "MbmsSaId",
-                                        "MbsfnArea",
-                                        "CL_5GMbsfsaArea",
-                                        "CurrentServingNcgi",
-                                        "CL_NeighbouringNcgi",
-                                        "CL_BearingAndSpeed",
-                                        "longitude",
-                                        "latitude",
-                                        "altitude",
-                                        "horizontalaccuracy",
-                                        "verticalaccuracy"},
-                                       {{"entry", "uri"},
-                                        {"presence", "entity"},
-                                        {"affiliation", "group"},
-                                        {"functionalAlias", "functionalAliasID"},
-                                        {"user", "entity"}}};
-  return profile;
-}
+// TS 24.379 clause 4.8 and clause 6.6.2.3.3: the XML elements and the URI attributes that are encrypted (bodies.hpp).
+const xmlsec::Profile &Client::mcptt_xml_profile() { return bodies::mcptt_xml_profile(); }
 
 //------------------------------------------------------------------------------
 // Helper: whether a SIP transmission belongs to MCData (protected by the MCData service, not here). An MCData request

@@ -161,6 +161,17 @@ void Client::update_private_priority(const McpttInfo &info) {
     else
       private_alerts_.erase(origin);
   }
+  // Step 2), <emergency-ind> "false" (a downgrade; an initial INVITE with it is refused, incoming_private): a) iii) B)
+  // "if the MCPTT ID contained in the <originated-by> element is the MCPTT ID of the receiving MCPTT user, shall set
+  // the MCPTT emergency alert state to "MPEA 1: no-alert"" and c) "if the MCPTT emergency private call state of the
+  // call is set to "MEPC 3: emergency-call-granted", shall set [it] to "MEPC 1: emergency-pc-capable"".
+  if (info.emergency == false) {
+    if (!info.originated_by.empty() && info.originated_by == user()) {
+      mpea_ = 1;
+      private_alerts_.erase(user());
+    }
+    if (mepc_ == 3) mepc_ = 1;
+  }
   event("private_priority_status", {{"mepp", mepp_name(mepp_)}, {"alerts", private_alerts_}});
 }
 
@@ -172,7 +183,25 @@ std::optional<EmergencyLocation> Client::message_location(const SipMessage &mess
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 6.2.9.1 step 2: the location included with an emergency alert.
+// TS 24.379 clause 6.2.9.1 2): the application/vnd.3gpp.mcptt-location-info+xml body of a request with an emergency
+// alert: a) a <Report> with b) <ReportType> "Emergency"; c) with an <EmergencyLocationInformation> of a received
+// location reporting configuration (clause 13.3.2), i) "shall populate the <CurrentLocation> element [...] as
+// indicated by the <EmergencyLocationInformation> element" (the elements it asks for, of what the UE knows) and ii)
+// skip the rest; d) without one, i) a <CurrentCoordinate> (configured_emergency_location).
+std::string Client::emergency_alert_location_xml() const {
+  if (location_.configured() && location_.configuration().emergency) {
+    auto reporter = location_;
+    reporter.set_emergency(true);
+    auto report = reporter.current();
+    report.emergency = true;
+    report.location.timestamp = utc_timestamp();
+    return location::to_xml(report, location::Service::Mcptt);
+  }
+  return emergency_location_xml(configured_emergency_location());
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.9.1 step 2 d): the coordinate included with an emergency alert.
 EmergencyLocation Client::configured_emergency_location() const {
   // TS 24.379 clause 6.2.9.1 step 2c: the UE's current coordinate once it has one.
   if (const auto position = location_.last_position()) return {position->latitude, position->longitude};
@@ -211,7 +240,9 @@ void Client::priority_into(Json &state, const McpttInfo &info, std::optional<Eme
       if (*info.alert) {
         alerts.insert(origin);
         if (location) locations[origin] = {{"latitude", location->latitude}, {"longitude", location->longitude}};
-      } else if (info.emergency != true) {
+      } else if (info.emergency != true || !info.originated_by.empty()) {
+        // TS 24.379 clause 12.1.1.3 2): a cancellation naming its alert's originator in <originated-by> (a third
+        // party's) ends that alert whatever <emergency-ind> says.
         alerts.erase(origin);
         locations.erase(origin);
       }
@@ -250,6 +281,17 @@ void Client::update_priority(const McpttInfo &info, std::optional<EmergencyLocat
   auto state = live_priority();
   priority_into(state, info, location);
   set_live_priority(state);
+  // TS 24.379 annex G.6 (clauses 6.2.8.1.13 3) a) i), 10.1.1.2.1.2 4) c), 10.1.1.2.1.6 1) d) and 4) b), 10.1.2.2.1.2
+  // 1) d) and 4) b), 10.1.2.2.1.6 3) c)): the MIG state the client keeps for the live group follows the indications
+  // that change it (an emergency takes over an imminent peril).
+  if (info.imminent_peril || info.emergency == true)
+    imminent_group_states_[active_group()] = imminent_ ? "MIG 2: in-progress" : "MIG 1: no-imminent-peril";
+  // TS 24.379 clause 16.2.1.2 1): the in-progress emergency state of a regroup, kept so that its removal can be
+  // refused while it is set.
+  if (info.emergency && regroups_.contains(active_group())) {
+    regroups_[active_group()]["emergency"] = emergency_;
+    status_["regroups"] = regroups_;
+  }
   event("priority_status", {{"priority", status_["priority"]}, {"alerts", alerts_}});
 }
 
@@ -330,10 +372,13 @@ void Client::change_private_priority(bool enable, bool with_alert, const std::st
   if (!enable && with_alert && !other_alert.empty()) info.originated_by = other_alert;
   auto parts = info_parts(info);
   if (enable && with_alert)
-    parts.push_back({mcptt_location_mime, emergency_location_xml(configured_emergency_location())});
+    parts.push_back({mcptt_location_mime, emergency_alert_location_xml()});
   auto headers = priority_headers(info);
   // TS 24.379 clause 11.1.1.2.1.5 4) and clause 6.4: the upgrade may be an implicit floor request.
   const bool implicit = enable && upgrade_implicit_begin();
+  // Clause 11.1.1.2.1.5 4) a), b): with the implicit floor request, the location-info body with a <Report> when the
+  // profile has <allow-location-info-when-talking> "true" and the request carries no location yet (the alert's).
+  parts = with_talking_location(std::move(parts), implicit);
   const int previous_mpea = mpea_;
   if (!third_party) emergency_state_ = enable; // TS 24.379 annex G.1 (clauses 6.2.8.3.2, 6.2.8.3.6)
   if (enable) {
@@ -342,14 +387,16 @@ void Client::change_private_priority(bool enable, bool with_alert, const std::st
     if (with_alert) mpea_ = 2;
   } else {
     mepp_ = 3; // clause 6.2.8.3.6 2), clause 6.2.8.3.8 2): "MEPP 3: cancel-pending"
-    if (with_alert && mpea_ == 3 && other_alert.empty()) mpea_ = 4;
+    // Clause 6.2.8.3.6, third case (the alert state "a value other than "MPEA 1: no-alert""): 2) b) "MPEA 4:
+    // emergency-alert-cancel-pending", from MPEA 2 (a 2xx with warning 149, no INFO yet) as from MPEA 3.
+    if (with_alert && mpea_ != 1 && other_alert.empty()) mpea_ = 4;
   }
   priority_pending_ = true;
   try {
     // TS 24.379 clause 11.1.1.2.1.5 step 3 and its NOTE: in the call's dialog or the pre-established session's.
     sip_.reinvite(
         call_reinvite_dialog(), call_reinvite_offer(), parts,
-        [this, enable, previous_mpea, implicit](const SipResponse &response) {
+        [this, enable, previous_mpea, implicit, originated_by = info.originated_by](const SipResponse &response) {
           if (response.status_code < 200) return;
           if (implicit) schedule([this, code = response.status_code] { upgrade_implicit_answered(code); });
           priority_pending_ = false;
@@ -376,8 +423,22 @@ void Client::change_private_priority(bool enable, bool with_alert, const std::st
               if (mepp_ == 4) mepp_ = 1;
               if (mpea_ == 2) mpea_ = 1;
             } else {
+              // TS 24.379 clause 11.1.1.2.1.4 (4xx to 6xx): 1) <emergency-ind> "true" and 3) no MCPTT-Info body:
+              // "MEPP 2: in-progress" (NOTE 2: the call goes on at the emergency level); 2) <alert-ind> "true", the
+              // re-INVITE sent without <originated-by>: "MPEA 3: emergency-alert-initiated"; 3) no MCPTT-Info body:
+              // the MPEA state reverts to its value before the procedure.
+              std::optional<bool> alert;
+              for (const auto &part : response.body.empty()
+                                          ? std::vector<BodyPart>{}
+                                          : parse_body_parts(response.content_type, response.body))
+                if (part.content_type == mcptt_mime) alert = parse_mcptt_info(part.body).alert;
               mepp_ = 2;
-              mpea_ = previous_mpea;
+              if (alert == true && originated_by.empty()) {
+                mpea_ = 3;
+                private_alerts_.insert(user());
+              } else {
+                mpea_ = previous_mpea;
+              }
             }
             failure("emergency private call change: " + std::to_string(response.status_code));
           }
@@ -398,7 +459,8 @@ void Client::change_private_priority(bool enable, bool with_alert, const std::st
 // (chat): upgrade the active group call to emergency or imminent peril, or cancel it (re-INVITE); outside a call,
 // cancel the in-progress emergency group state by SIP MESSAGE (clause 12.1.1.5). A private call goes to
 // change_private_priority().
-void Client::change_priority(bool emergency, bool enabled, const std::string &other_alert, bool third_party) {
+void Client::change_priority(bool emergency, bool enabled, const std::string &other_alert, bool third_party,
+                             bool own_alert) {
   if (call_type_ == "private") {
     if (!emergency) throw std::runtime_error("imminent peril does not apply to private calls");
     return change_private_priority(enabled, false);
@@ -422,12 +484,33 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
   // A call on a monitored group changes that group's priority.
   info.request_uri = active && selected_priority_ ? call_group_ : group();
   info.client_id = client_id();
+  // The user's own emergency alert ("MEA 2" with the call, "MEA 3"; not "MEA 1") and whether it is cancelled with the
+  // emergency: TS 24.379 clause 6.2.8.1.3 (third case, in a call: 10.1.1.2.1.4 2), 10.1.2.2.1.3) and clause 12.1.1.5
+  // 6) (no call ongoing).
+  const bool alert_outstanding = own_alert_initiated_ || alert_pending_ == "call";
+  bool cancel_own_alert = false;
+  if (own_alert) {
+    if (!emergency || enabled || third_party) throw std::runtime_error("only an emergency cancel can cancel the alert");
+    if (!alert_outstanding) throw std::runtime_error("no emergency alert of this user to cancel");
+    // Clause 6.2.8.1.3 2) and 3): the alert cancel when authorised (clause 6.2.8.1.6), else the user is told and the
+    // emergency alone is cancelled.
+    try {
+      require_priority_right("alert-cancel", active && selected_priority_ ? call_group_ : group());
+      cancel_own_alert = true;
+    } catch (const std::runtime_error &error) {
+      status_["emergency_alert_cancel_not_authorised"] = error.what();
+      event("emergency_alert_cancel_not_authorised", {{"reason", error.what()}});
+    }
+  }
   if (emergency) {
     info.emergency = enabled;
     if (enabled) info.alert = false;
-    // TS 24.379 clause 6.2.8.1.1 1) (set), clause 6.2.8.1.3 2) (cleared); a third party's cancel (clause 6.2.8.1.14)
-    // leaves this user's own state.
-    if (!third_party) emergency_state_ = enabled;
+    // TS 24.379 clause 6.2.8.1.1 1) (set), clause 6.2.8.1.3 2) (cleared; first case, and third case 2) c)); a third
+    // party's cancel (clause 6.2.8.1.14) leaves this user's own state, as does the cancel of the call alone while the
+    // user's alert is outstanding (clause 6.2.8.1.3 second case, NOTE 3: "This leaves the MCPTT emergency state set").
+    if (!third_party && (enabled || !active || !alert_outstanding || cancel_own_alert)) emergency_state_ = enabled;
+    // TS 24.379 clause 6.2.8.1.3 third case 2) a) and clause 12.1.1.5 6): <alert-ind> "false".
+    if (cancel_own_alert) info.alert = false;
     // TS 24.379 clause 6.2.8.1.14 3): with the cancel of another user's alert, <alert-ind> false and <originated-by>.
     if (!enabled && !other_alert.empty()) {
       require_priority_right("alert-cancel", target_group);
@@ -441,12 +524,45 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
   headers.push_back({"Accept-Contact", "*;+g.3gpp.mcptt;require;explicit"});
   headers.push_back(
       {"Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcptt\";require;explicit"});
+  // TS 24.379 clause 6.2.8.1.3 third case 2) b) and clause 12.1.1.5 8): "MEA 4: Emergency-alert-cancel-pending"; the
+  // state before, for a refusal (10.1.1.2.1.4, 4xx to 6xx, 3)).
+  const bool previous_own_alert = own_alert_initiated_;
+  const auto previous_alert_pending = alert_pending_;
+  if (cancel_own_alert) {
+    alert_pending_ = "cancel";
+    alert_pending_group_ = info.request_uri;
+  }
   priority_pending_ = true;
   try {
-    auto completed = [this, active, emergency, enabled](const SipResponse &response) {
+    auto completed = [this, active, emergency, enabled, cancel_own_alert, previous_own_alert,
+                      previous_alert_pending](const SipResponse &response) {
       if (response.status_code < 200) return;
       priority_pending_ = false;
       status_["priority_updates_completed"] = status_.value("priority_updates_completed", 0u) + 1;
+      if (cancel_own_alert && alert_pending_ == "cancel") {
+        std::optional<bool> alert;
+        for (const auto &part : response.body.empty() ? std::vector<BodyPart>{}
+                                                      : parse_body_parts(response.content_type, response.body))
+          if (part.content_type == mcptt_mime) alert = parse_mcptt_info(part.body).alert;
+        if (response.status_code < 300) {
+          // TS 24.379 clause 10.1.1.2.1.4 (2xx) 4) (chat: 10.1.2.2.1.3): "MEA 4", no <originated-by> sent and no
+          // warning 149: "MEA 1: no-alert"; with warning 149 the INFO of clause 6.2.8.1.13 4) settles it. Out of a
+          // call (clause 12.1.1.5) the receipt MESSAGE does (priority_notice).
+          if (active && !info_pending(response)) {
+            own_alert_initiated_ = false;
+            alerts_.erase(user());
+            alert_pending_.clear();
+          }
+        } else if (alert == true) {
+          // Clause 10.1.1.2.1.4 (4xx to 6xx) 2), clause 12.1.1.5 (4xx to 6xx) 1): "MEA 3: emergency-alert-initiated".
+          own_alert_initiated_ = true;
+          alert_pending_.clear();
+        } else {
+          // Clause 10.1.1.2.1.4 (4xx to 6xx) 3): the MEA state reverts to its value before the procedure.
+          own_alert_initiated_ = previous_own_alert;
+          alert_pending_ = previous_alert_pending;
+        }
+      }
       // TS 24.379 clause 6.2.8.1.4: a 2xx to the upgrade of the call: 1) the emergency group state "MEG 2:
       // in-progress" (and no imminent peril), or 2) without warning 149 the imminent peril group state "MIG 2:
       // in-progress"; the call is then an emergency or imminent peril call, which its Floor Requests say (TS 24.380
@@ -461,6 +577,8 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
           upgraded.imminent_peril = true;
         update_priority(upgraded, std::nullopt);
         if (!emergency) imminent_group_states_[active_group()] = "MIG 2: in-progress";
+        // Clause 6.2.8.1.4 1) c): "MEGC 3: emergency-call-granted".
+        if (emergency) emergency_call_granted_ = true;
       }
       // TS 24.379 clauses 10.1.1.2.1.4 2) and 10.1.1.2.1.5 2) (chat: 10.1.2.2.1.4, 10.1.2.2.1.5): a 2xx to the
       // re-INVITE cancelling the call's emergency or imminent peril sets "MEG 1: no-emergency" or "MIG 1:
@@ -475,6 +593,8 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
           cancelled.imminent_peril = false;
         update_priority(cancelled, std::nullopt);
         if (!emergency) imminent_group_states_[active_group()] = "MIG 1: no-imminent-peril";
+        // TS 24.379 clause 10.1.1.2.1.4 (2xx) 3) (chat: 10.1.2.2.1.3 (2xx) 2)): "MEGC 1: emergency-gc-capable".
+        if (emergency) emergency_call_granted_ = false;
       }
       priority_response(response);
       if (response.status_code >= 300) failure("priority update: " + std::to_string(response.status_code));
@@ -491,7 +611,10 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
       try {
         // TS 24.379 clauses 10.1.1.2.1.3 steps 5, 6 and 10.1.1.2.1.4 steps 6, 7: in the call's dialog or the
         // pre-established session's.
-        sip_.reinvite(call_reinvite_dialog(), call_reinvite_offer(), info_parts(info), done, headers);
+        // Clauses 10.1.1.2.1.3 7) a) and 10.1.2.2.1.4 7) a), b): with the implicit floor request, the location-info
+        // body with a <Report> when the profile has <allow-location-info-when-talking> "true".
+        sip_.reinvite(call_reinvite_dialog(), call_reinvite_offer(), with_talking_location(info_parts(info), implicit),
+                      done, headers);
       } catch (...) {
         if (implicit) upgrade_implicit_answered(500);
         local_.implicit_request = false;
@@ -502,8 +625,13 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
       sip_.request("MESSAGE", service(), mcptt_mime, mcptt_info_xml(info), headers, completed);
   } catch (...) {
     priority_pending_ = false;
+    if (cancel_own_alert) {
+      own_alert_initiated_ = previous_own_alert;
+      alert_pending_ = previous_alert_pending;
+    }
     throw;
   }
+  if (cancel_own_alert) event("emergency_alert_cancel_requested", {{"group", info.request_uri}, {"with_emergency", true}});
 }
 
 //------------------------------------------------------------------------------
@@ -605,17 +733,51 @@ void Client::change_alert(bool enabled, const std::string &origin, const std::st
   const bool monitored_call = selected_priority_.has_value();
   const bool shown_for_call =
       !enabled && monitored_call && !origin.empty() && origin != user() && alerts_.contains(origin);
-  if (!shown_group.empty() && shown_group != group() && !monitoring(shown_group))
+  // The user's own alert sent to a group other than the selected one (its <EmergencyAlert> "DedicatedGroup", below) is
+  // cancelled on that group (clause 12.1.1.2 4) a)).
+  const bool own_dedicated = !enabled && (origin.empty() || origin == user()) && own_alert_initiated_ &&
+                             !alert_pending_group_.empty() && alert_pending_group_ == shown_group;
+  if (!shown_group.empty() && shown_group != group() && !monitoring(shown_group) && !own_dedicated)
     throw std::runtime_error("alert cancellation: the group is neither the selected nor a monitored one");
-  info.request_uri = !shown_group.empty() ? shown_group : shown_for_call ? call_group_ : group();
+  info.request_uri = !shown_group.empty() ? shown_group
+                     : shown_for_call     ? call_group_
+                     : !enabled && (origin.empty() || origin == user()) && own_alert_initiated_ &&
+                             !alert_pending_group_.empty()
+                         ? alert_pending_group_
+                         : group();
+  // TS 24.379 clause 12.1.1.1 4) a): the <mcptt-request-uri> of the alert: i) with an <EmergencyAlert> in the user
+  // profile, A) "DedicatedGroup": its <uri-entry>, B) "UseCurrentlySelectedGroup" with no group selected: its
+  // <uri-entry>; ii) without one, the group the user selected.
+  if (enabled) {
+    const auto entry = client_rules::profile_entry(profile_body_, {"MCPTT-group-call", "EmergencyAlert"});
+    if (entry.present && !entry.uris.empty() &&
+        (entry.entry_info == "DedicatedGroup" || (entry.entry_info == "UseCurrentlySelectedGroup" && group().empty())))
+      info.request_uri = entry.uris.front();
+    // TS 24.379 clause 12.1.1.1 p1, before the authorisation of p2: the group the alert is for, with
+    // <preconfigured-group-use-only> "true" in its document: 1) the user is told that alerts are not allowed on it and
+    // 2) the remainder of the procedure is skipped (nothing sent, no state changed). The cancellation (clause
+    // 12.1.1.2) and the ad hoc group alert (clause 12.1A.1.1) have no such condition.
+    require_alerts_allowed_on(info.request_uri, "mcptt");
+  }
   // TS 24.379 clauses 12.1.1.1 1) and 12.1.1.2 1) (clause 6.2.8.1.6): the user's rights.
   require_priority_right(enabled ? "alert" : "alert-cancel", info.request_uri);
   info.client_id = client_id();
   info.alert = enabled;
   info.originated_by = origin;
-  const auto location = enabled ? std::optional<EmergencyLocation>{configured_emergency_location()} : std::nullopt;
+  // TS 24.379 clauses 12.1.1.1 4) d) and 12.1.1.2 4) d): the active functional alias the user uses, if any.
+  info.functional_alias = functional_alias_;
+  // TS 24.379 clause 12.1.1.1 4) e): the application priority the user requested, with an alert's origination.
+  if (enabled) request_app_priority(info);
+  // TS 24.379 clause 6.2.9.1 2): the alert's location (emergency_alert_location_xml); the coordinate it reports, when
+  // known, is also kept as this user's alert location.
+  const auto location_body = enabled ? emergency_alert_location_xml() : std::string{};
+  std::optional<EmergencyLocation> location;
+  if (enabled) try {
+      location = configured_emergency_location();
+    } catch (const std::exception &) {
+    }
   auto parts = info_parts(info);
-  if (location) parts.push_back({mcptt_location_mime, emergency_location_xml(*location)});
+  if (enabled) parts.push_back({mcptt_location_mime, location_body});
   const auto boundary = "mcx-" + random_id();
   alert_pending_ = enabled ? "start" : "cancel";
   // TS 24.379 annex G.1: an emergency alert sets the MCPTT emergency state; the user's own cancellation clears it.
@@ -639,6 +801,7 @@ void Client::change_alert(bool enabled, const std::string &origin, const std::st
         } else if (enabled) {
           // Start is acknowledged by 2xx; cancellation completes on the receipt MESSAGE.
           alerts_.insert(user());
+          own_alert_initiated_ = true;
           alert_pending_.clear();
           if (location)
             status_["alert_locations"][user()] = {{"latitude", location->latitude}, {"longitude", location->longitude}};

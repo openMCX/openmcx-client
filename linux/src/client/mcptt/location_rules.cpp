@@ -80,6 +80,10 @@ void Client::mcptt_location_rules(const location::Point &position) {
     event("functional_alias_location", {{"alias", rule.alias}, {"action", action}, {"position", {lat, lon}}});
     try {
       publish_functional_alias(action, {rule.alias}, false);
+      if (std::string_view(action) == "activate")
+        mcptt_aliases_by_location_.insert(rule.alias);
+      else
+        mcptt_aliases_by_location_.erase(rule.alias);
     } catch (const std::exception &error) {
       event("functional_alias_location_failed", {{"alias", rule.alias}, {"reason", error.what()}});
     }
@@ -234,6 +238,22 @@ void Client::check_manual_deaffiliation(const std::vector<std::string> &groups) 
         mcptt_location_rules_.manual_deaffiliation_locked.contains(candidate))
       throw std::runtime_error("de-affiliation from " + candidate +
                                " is not allowed while its affiliation rules are met");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9A.2.1.2 (third paragraph): "If the functional alias has been activated due to a location area
+// trigger and the <manual-deactivation-not-allowed-if-location-criteria-met> element is set to a value of "true", the
+// MCPTT client shall suppress the MCPTT user's request" to deactivate it: the user is told (NOTE 1) by the command
+// failing, and no PUBLISH is sent.
+void Client::check_manual_alias_deactivation(const std::vector<std::string> &aliases) {
+  for (const auto &alias : aliases) {
+    if (!mcptt_aliases_by_location_.contains(alias)) continue;
+    for (const auto &rule : mcptt_location_rules_.functional_aliases)
+      if (rule.alias == alias && rule.manual_deactivation_locked) {
+        event("functional_alias_deactivation_suppressed", {{"alias", alias}});
+        throw std::runtime_error("deactivation of " + alias + " suppressed: activated by its location criteria");
+      }
+  }
 }
 
 } // namespace mcx

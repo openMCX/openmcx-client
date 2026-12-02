@@ -419,6 +419,13 @@ SipResponse Client::mcvideo_invite(const SipMessage &message) {
   }
   if (mcvideo_call_ && mcvideo_call_->dialog != message.dialog_id) {
     response.status_code = 486;
+    // TS 24.281 clause 22.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call is
+    // rejected with "appropriate reject code [...] and warning texts as specified in clause 4.4.2".
+    try {
+      if (message_info(message, mcvideo_service).session_type == "adhoc")
+        response.headers = {{"Warning", "399 mcx \"103 maximum simultaneous MCVideo group calls reached\""}};
+    } catch (const std::exception &) {
+    }
     return response;
   }
   const auto info = message_info(message, mcvideo_service);

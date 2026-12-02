@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema
+  targetNamespace="urn:3gpp:ns:mcpttResLists:1.0"
+  xmlns:xs="http://www.w3.org/2001/XMLSchema"
+  xmlns:mcpttResLists="urn:3gpp:ns:mcpttResLists:1.0"
+  elementFormDefault="qualified" attributeFormDefault="unqualified">
+
+  <!-- MCPTT specific child element of endpoint element -->
+  <xs:element name="functional-alias" type="xs:anyURI" use="optional"/>
+
+  </xs:schema>

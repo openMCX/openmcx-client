@@ -253,6 +253,7 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
       call_answered_ = true;
       implicit_floor_answered();
     }
+    if (id == dialog_) own_setup_hidden_ = false; // established: its setup is over
     if (ambient_ && id == ambient_->dialog) {
       if (dialog_ != id) return; // yielded to another call
       if (ambient_->role == "listened-to") {
@@ -284,18 +285,19 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
     if (dialog_ == id) {
       clear_call_state();
     }
-    if (ambient_ && id == ambient_->dialog) {
-      // TS 24.379 clause 11.1.6.2.1.3 and clause 11.1.6.2.1.4: clear the cached role and type. Only a listening user
-      // may be told that the call ended.
-      last_ambient_ = {{"type", ambient_->type},
-                       {"role", ambient_->role},
-                       {"peer", ambient_->peer},
-                       {"release_allowed", ambient_->release_allowed},
-                       {"null_alert", ambient_->null_alert},
-                       {"release_reason", ambient_->release_reason},
+    // TS 24.379 clauses 11.1.6.2.1.3, 11.1.6.2.1.4 and 11.1.6.2.2.5 3) a), b) (a Disconnect that keeps the
+    // pre-established session ends the call over it, pre_session_message): the cached role and type cleared. Only a
+    // listening user may be told that the call ended (clause 11.1.6.2.2.5 1), 2)).
+    if (const auto ended = client_rules::ambient_call_ended(ambient_, id)) {
+      last_ambient_ = {{"type", ended->type},
+                       {"role", ended->role},
+                       {"peer", ended->peer},
+                       {"release_allowed", ended->release_allowed},
+                       {"null_alert", ended->null_alert},
+                       {"release_reason", ended->release_reason},
                        {"status", code}};
-      event(ambient_->role == "listening" ? "ambient_call_terminated" : "ambient_call_cleared", last_ambient_);
-      ambient_.reset();
+      event(client_rules::ambient_end_indicated(ended->role) ? "ambient_call_terminated" : "ambient_call_cleared",
+            last_ambient_);
     }
     event("call_disconnected", {{"status", code}, {"dialog", std::string(id)}});
   }
@@ -313,6 +315,14 @@ void Client::clear_call_state() {
   dialog_.clear();
   pending_answer_.reset();
   priority_pending_ = false;
+  adhoc_setup_.reset(); // the call's REFER answers nothing any more
+  // TS 24.379 clause 6.2.8.1.17 1) c) (also for a REFER's call released before its re-INVITE, clause 10.1.2.2.2.1): the
+  // call released in "MEGC 2: emergency-call-requested" while the alert sent with it is "MEA 2: emergency-alert-
+  // confirm-pending": "MEA 1: no-alert". Granted ("MEGC 3", 3)), the release leaves the alert state as it is.
+  if (alert_pending_ == "call" && !emergency_call_granted_) alert_pending_.clear();
+  emergency_call_granted_ = false;
+  pre_refer_priority_.clear();
+  own_setup_hidden_ = false;
   if (!conference_subscription_.empty()) {
     if (retired_conferences_.size() >= 32) retired_conferences_.erase(retired_conferences_.begin());
     retired_conferences_[conference_subscription_] = session_uri_;
@@ -369,8 +379,15 @@ void Client::clear_call_state() {
   saved_mepp_.reset();
   fta_not_selected_ = false;
   first_to_answer_ = false;
-  mepc_ = mepp_ = mpea_ = 1;
+  // TS 24.379 clause 6.2.8.1.18 1) a) to c), then the end of the call (client_rules::private_priority_released).
+  const auto private_states = client_rules::private_priority_released({mepc_, mepp_, mpea_});
+  mepc_ = private_states.mepc;
+  mepp_ = private_states.mepp;
+  mpea_ = private_states.mpea;
   adhoc_priority_ = "normal";
+  // TS 24.379 clause 6.2.8.1.27 (clauses 17.2.3.x and 17.2.4.x): the priority ad hoc group call states on the call's
+  // release (by the user or the server, on demand or over the pre-established session, TS 24.380 clause 9.2.2).
+  adhoc_states_ = client_rules::adhoc_priority_released(adhoc_states_);
   adhoc_criteria_.clear();
   adhoc_broadcast_ = false;
   private_alerts_.clear();

@@ -269,7 +269,12 @@ void Client::save_status(std::uint64_t now) {
   status_["private_alert_state"] = mpea_name(mpea_);
   status_["private_alerts"] = private_alerts_;
   status_["adhoc_priority"] = adhoc_priority_;
+  status_["adhoc_priority_states"] = {{"meagc", client_rules::meagc_name(adhoc_states_.meagc)},
+                                      {"meag", client_rules::meag_name(adhoc_states_.meag)},
+                                      {"miagc", client_rules::miagc_name(adhoc_states_.miagc)},
+                                      {"miag", client_rules::miag_name(adhoc_states_.miag)}};
   status_["functional_alias"] = functional_alias_;
+  status_["app_priority"] = app_priority_ ? Json(*app_priority_) : Json(nullptr);
   status_["adhoc_alert_state"] = ah_mea_ == 4   ? "AH-MEA 4: adhoc-emergency-alert-cancel-pending"
                                  : ah_mea_ == 3 ? "AH-MEA 3: adhoc-emergency-alert-initiated"
                                  : ah_mea_ == 2 ? "AH-MEA 2: adhoc-emergency-alert-confirm-pending"
@@ -377,6 +382,8 @@ void Client::floor_and_priority_status() {
   status_["group"] = group();
   status_["imminent_group_state"] = imminent_group_states_;
   status_["emergency_state"] = emergency_state_; // TS 24.379 annex G.1
+  // TS 24.379 annex G.5: this client's own emergency alert on the selected group ("MEA 2" is "alert_pending").
+  status_["emergency_alert_state"] = own_alert_initiated_ ? "MEA 3: emergency-alert-initiated" : "MEA 1: no-alert";
   status_["adhoc_redirections"] = adhoc_redirections_; // TS 24.379 clause 17.2.7.1
   // TS 24.379 clause 17.2.2.1: the preconfigured group keying the ad hoc call, and those whose GMKs are wanted.
   status_["adhoc_security_group"] = adhoc_security_group_;
@@ -483,6 +490,14 @@ Client::Client(Json cfg, bool disable_tls)
   local_.protected_media = protected_media();
   if (cfg_.at("mcptt").contains("multicast"))
     throw std::runtime_error("mcptt.multicast is replaced by the MBMS procedures (the mbms block)");
+  // mcptt.user_requested_priority: an application priority requested from the start (client_rules::application_priority
+  // reads it, a number or its decimal string; absent or null: none).
+  if (const auto &mcptt = cfg_.at("mcptt"); mcptt.contains("user_requested_priority")) {
+    const auto &value = mcptt.at("user_requested_priority");
+    if (!value.is_null())
+      app_priority_ = client_rules::application_priority(
+          value.is_number_unsigned() ? std::to_string(value.get<unsigned long>()) : value.get<std::string>());
+  }
   open_live_audio();
   if (mcvideo_enabled()) open_live_video();
   floor_timers_ = participant_timers();

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+targetNamespace="urn:3gpp:ns:preconfiguredRegroup:1.0"
+xmlns:mcvideorgrp="urn:3gpp:ns:preconfiguredRegroup:1.0"
+attributeFormDefault="unqualified" elementFormDefault="qualified">
+
+    <xs:complexType name="preconfig-group-Type">
+      <xs:sequence>
+       <xs:element type="xs:anyURI" name="preconfigured-group" minOccurs="0"/>
+        <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+      </xs:sequence>
+      <xs:anyAttribute namespace="##any" processContents="lax"/>
+    </xs:complexType>
+
+    <xs:complexType name="groups-for-regroup-Type">
+      <xs:sequence>
+        <xs:element type="xs:anyURI" name="group" maxOccurs="unbounded"/>
+        <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+      </xs:sequence>
+      <xs:anyAttribute namespace="##any" processContents="lax"/>
+    </xs:complexType>
+
+    <xs:complexType name="users-for-regroup-Type">
+      <xs:sequence>
+
+      <xs:element type="xs:anyURI" name="user" maxOccurs="unbounded"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+  <xs:complexType name="anyExtType">
+    <xs:sequence>
+      <xs:any namespace="##any" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+
+</xs:schema>

@@ -134,7 +134,7 @@ which also describes the SIP core's TLS key file, a separate switch.
 | Path | Contents |
 |---|---|
 | `src/client/` | The client: `core/` (start-up, tokens, SIP dispatch, commands), `mcptt/`, `mcvideo/`, `mcdata/` |
-| `tests/` | Unit tests of the client's stateless rules and a binary test |
+| `tests/` | Unit tests of the client's stateless rules, the schema validation of every XML body the MCPTT client builds (`test_xml_schemas`, against the TS 24.379 annex F and IETF schemas vendored in `tests/schemas` from the conformance suite) and a binary test |
 | `docker/`, `tools/build-image` | The image build |
 | `tools/` | `format`, `lint` and `check-names.py` ([coding style](docs/CODING_STYLE.md)) |
 
@@ -154,7 +154,7 @@ build runs the binary test. A local build and the unit tests inside the dev imag
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/../..:/work" -w /work/openmcx-client/linux openmcx-dev:0.5 \
-  bash -lc 'cmake -S . -B build && cmake --build build -j4 && build/test_client_rules && tests/test_binary.py'
+  bash -lc 'cmake -S . -B build && cmake --build build -j4 && (cd build && ctest) && tests/test_binary.py build/mcx-client'
 ```
 
 The behavioural

@@ -41,6 +41,19 @@ void Client::report_followup(bool success) {
   if (!followup_ || followup_->reported) return;
   followup_->reported = true;
   next_call_priority_.clear();
+  remote_call_affiliation_.reset(); // TS 24.379 clause 10.1.1.2.1.1 p5: nothing left to re-initiate
+  // The call request of the follow-up, prepared in private_call_service_request (and consumed by private_call_parts
+  // when the call is placed): when the follow-up ends without its call placed (the client busy, the call refused
+  // locally), none of it may go with the user's next call. TS 24.379 clause 11.1.1.2.1.1: <call-transfer-ind> (14A) b)
+  // ii) B)), <call-forwarding-ind>, the incremented <forwarding-sequence-number> and the forwarding lists (14C) a1),
+  // b), c), e) ii) B) to D)), the Replaces header field (14) b1)) and the Priv-Answer-Mode (14A) a), 14C) a)) belong
+  // to the call placed "upon accepting a request to perform a private call transfer or a private call forwarding"
+  // (clauses 11.1.8.2.2 4), 11.1.9.2.2 3), 4)); a call "upon a request from an MCPTT user" carries 14B) a)
+  // <forwarding-sequence-number> 0 and none of them.
+  next_call_service_.clear();
+  next_call_replaces_.clear();
+  next_priv_answer_mode_.clear();
+  next_forwarding_lists_.reset();
   const auto followup = *followup_;
   service_outcomes_[followup.kind] = success ? "success" : "fail";
 
@@ -119,9 +132,11 @@ void Client::remote_group_call_request(const McpttInfo &info, const std::string 
   const auto group = info.calling_group;
   const bool notify =
       !(info.service.contains("notify-remote-user") && info.service.at("notify-remote-user") == "false");
+  remote_call_affiliation_.reset();
   followup_ = ServiceFollowup{"remote-group", from, group};
   next_call_priority_ =
       info.service.contains("ric-app-level-priority") ? info.service.at("ric-app-level-priority") : "";
+  followup_->priority = next_call_priority_;
   event("group_remote_init_request",
         {{"from", from}, {"group", group}, {"notify", notify}, {"priority", next_call_priority_}});
   // The lab configures one group per client; a request for another group cannot be placed here.
@@ -129,18 +144,80 @@ void Client::remote_group_call_request(const McpttInfo &info, const std::string 
     report_followup(false);
     return;
   }
-  schedule_after(0, [this] {
-    if (!call_idle()) {
-      report_followup(false);
-      return;
-    }
-    try {
-      command("call");
-    } catch (const std::exception &error) {
-      failure(error.what());
-      report_followup(false);
-    }
+  schedule_after(0, [this] { place_remote_group_call(); });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.5.2.2 2) (clause 10.1.1.2.1.1, or 3) clause 10.1.1.2.2.1 over the pre-established session):
+// the group call of the remotely initiated group call request, its INVITE (REFER) with
+// <remotely-initiated-call-request-ind> "true" (clause 10.1.1.2.1.1 14) g), invite_group_call); clause 10.1.1.2.1.1
+// p5 4): the same call initiated again once affiliated.
+void Client::place_remote_group_call() {
+  if (!followup_ || followup_->reported || followup_->kind != "remote-group") return;
+  if (!call_idle()) {
+    report_followup(false);
+    return;
+  }
+  try {
+    followup_->placed = true;
+    next_call_priority_ = followup_->priority;
+    command("call");
+  } catch (const std::exception &error) {
+    failure(error.what());
+    report_followup(false);
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.1.2.1.1 p5: "On receiving a SIP 403 (Forbidden) response with the warning text set to "120 user
+// is not affiliated to this group" in a Warning header field as specified in clause 4.4 and the SIP INVITE request was
+// sent with <remotely-initiated-call-request-ind> element set to "true", then the MCPTT client: 1) shall invoke the
+// procedures of clause 9.2.1.2 to affiliate the MCPTT user to the targeted MCPTT group". The PUBLISH of clause 9.2.1.2
+// (affiliate(): the group of interest, a new <p-id>) is sent whatever the client believed of its affiliation: the
+// server has just said the user is not affiliated. Its <p-id> names the NOTIFY of 3) (clause 9.2.1.3, the subscription
+// in force). No NOTIFY in time: the procedure did not succeed (2) A)).
+void Client::remote_call_affiliate(const std::string &group) {
+  if (!followup_ || followup_->reported || followup_->kind != "remote-group") return;
+  // The targeted group is the selected one (remote_group_call_request); affiliate() publishes the groups of interest.
+  if (!authorized_ || group != this->group()) {
+    report_followup(false);
+    return;
+  }
+  desired_affiliation_ = true;
+  left_selected_ = false;
+  const auto before = mcptt_sent_pid_;
+  mcptt_sent_pid_.clear();
+  affiliate();
+  if (mcptt_sent_pid_.empty()) { // no PUBLISH could be sent: 2) A)
+    mcptt_sent_pid_ = before;
+    report_followup(false);
+    return;
+  }
+  remote_call_affiliation_ = RemoteCallAffiliation{group, mcptt_sent_pid_};
+  event("remote_call_affiliation", {{"group", group}, {"p_id", mcptt_sent_pid_}});
+  schedule_after(remote_call_affiliation_wait_ms, [this, pid = mcptt_sent_pid_] {
+    if (remote_call_affiliation_ && remote_call_affiliation_->p_id == pid) remote_call_affiliation_outcome(pid, false, false);
   });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.1.2.1.1 p5 2) and 3): the outcome of the affiliation asked for in 1). published false: the
+// PUBLISH refused (or no NOTIFY came): "2) if the procedures of clause 9.2.1.2 were not successful: A) shall skip the
+// rest of the steps of the present clause". Otherwise the NOTIFY with the PUBLISH's <p-id>: "3) [...] A) [...] shall
+// determine if the per user affiliation information indicates that the MCPTT user is affiliated; and B) if [it]
+// indicates that the MCPTT user is not affiliated to the targeted MCPTT group, shall skip the rest of the steps of the
+// present clause; and 4) shall re-initiate the establishing of the session using the procedure defined in the present
+// clause". A skipped rest is the failure of the remotely initiated call (clause 10.1.5.2.2: the response "fail").
+void Client::remote_call_affiliation_outcome(const std::string &publication_id, bool published, bool group_affiliated) {
+  if (!remote_call_affiliation_) return;
+  if (published && publication_id != remote_call_affiliation_->p_id) return; // the NOTIFY of another PUBLISH
+  remote_call_affiliation_.reset();
+  event("remote_call_affiliation_outcome", {{"published", published}, {"affiliated", group_affiliated}});
+  if (!published || !group_affiliated) {
+    report_followup(false);
+    return;
+  }
+  schedule([this] { place_remote_group_call(); });
 }
 
 //------------------------------------------------------------------------------
@@ -150,6 +227,24 @@ void Client::private_call_service_request(const McpttInfo &info, const std::stri
   const bool forward = type == "forward-private-call-request";
   const auto target = forward ? info.service.at("forwarding-target-id") : info.called_party;
   if (target.empty()) return;
+  // TS 24.379 clause 11.1.8.2.2 (clauses 11.1.7.2.2 and 11.1.9.2.2 the same): a 480 "175 call is forwarded" to the
+  // call placed for a transfer, remote or forwarding request is a success. The participating function sends that 480
+  // with the forwarding request of the call (clause 11.1.1.3.2 4) b) to d), 6) b) to d)), whose
+  // <forwarded-by-mcptt-id> is the called user (clause 6.3.2.6 1) c) i) D)); the request may come first and replaces
+  // the follow-up below: the pending one is reported now.
+  if (forward && followup_ && !followup_->reported && info.service.contains("forwarded-by-mcptt-id") &&
+      info.service.at("forwarded-by-mcptt-id") == followup_->target)
+    report_followup(true);
+  // TS 24.379 clause 11.1.1.2.1.1 (480 "175 call is forwarded" 1)), clause 11.1.1.2.2.1 the same: "if the MCPTT
+  // client receives a SIP MESSAGE request for forwarding private call within a time decided by the client
+  // implementation, the MCPTT client shall follow the actions specified in clause 11.1.9.2.2": the wait ends.
+  if (forward) {
+    forwarding_request_by_ = info.service.contains("forwarded-by-mcptt-id") ? info.service.at("forwarded-by-mcptt-id") : "";
+    if (forwarding_request_by_.empty())
+      forwarding_waits_.clear();
+    else
+      forwarding_waits_.erase(forwarding_request_by_);
+  }
   std::string mode = "auto";
   if (type == "remotely-initiated-private-call-request") {
     const auto ric = info.service.contains("ric-commencement-mode") ? info.service.at("ric-commencement-mode") : "";
@@ -172,11 +267,40 @@ void Client::private_call_service_request(const McpttInfo &info, const std::stri
     next_call_service_["call-forwarding-ind"] = "true";
     // TS 24.379 clause 11.1.1.2.1.1 14C) a1): "shall increment <forwarding-sequence-number>" of the forwarded call.
     next_call_service_["forwarding-sequence-number"] = std::to_string(private_forwarding_sequence_ + 1);
+    // 14C) b) ("immediate") and c) ("no-answer", "manual-input"): append to the lists of the forwarded call (the
+    // cache of 14C) d)) an entry with the MCPTT ID of the forwarded MCPTT user, read as the user whose call is
+    // forwarded (the <forwarded-by-mcptt-id>, clause 6.3.2.6 1) c) i) D)), and in its <anyExt> the sequence number
+    // (b) i), c) i)) and the request's <forwarded-by-mcptt-id>, <forwarded-by-functional-alias>,
+    // <forwarding-target-orig-id>, <forwarding-target-is-functional-alias>, <forwarding-target-id> (b) ii) to vi),
+    // c) ii) to vi)) and, for the other list, <forwarding-reason> (c) vii)), each if present. Clause 11.1.1.2.2.1 8)
+    // c) ii) E), F) the same over the pre-established session.
+    const auto reason = info.service.contains("forwarding-reason") ? info.service.at("forwarding-reason") : "";
+    auto lists = forwarding_lists_;
+    std::string ext = "<forwarding-sequence-number>" + next_call_service_["forwarding-sequence-number"] +
+                      "</forwarding-sequence-number>";
+    for (const char *name : {"forwarded-by-mcptt-id", "forwarded-by-functional-alias", "forwarding-target-orig-id",
+                             "forwarding-target-is-functional-alias", "forwarding-target-id"})
+      if (const auto value = info.service.find(name); value != info.service.end())
+        ext += std::string("<") + name + ">" + xml_escape(value->second) + "</" + name + ">";
+    if (reason == "no-answer" || reason == "manual-input")
+      ext += "<forwarding-reason>" + reason + "</forwarding-reason>";
+    const auto entry = "<entry><uri-entry>" + xml_escape(info.service.at("forwarded-by-mcptt-id")) +
+                       "</uri-entry><anyExt>" + ext + "</anyExt></entry>";
+    if (reason == "immediate")
+      lists.immediate.push_back(entry);
+    else if (reason == "no-answer" || reason == "manual-input")
+      lists.other.push_back(entry);
+    next_forwarding_lists_ = lists;
   }
   // TS 24.379 clause 11.1.1.2.1.1 14A) a), 14C) a): Priv-Answer-Mode with the answer mode of the call transferred
   // (the transferred user's current call) or forwarded (this user's call to the forwarding user).
   next_priv_answer_mode_ = type == "remotely-initiated-private-call-request" ? "" : private_answer_mode_;
-  event("private_service_request", {{"type", type}, {"from", from}, {"target", target}});
+  // TS 24.379 clause 11.1.7.2.2: 1) with <notify-remote-user> "true" the user may be told of the request; 3) a) i), 4)
+  // a) i) with "false" it shall not be, and 3) a) ii), 4) a) ii) the call it asks for is placed without any indication
+  // that its origination is in progress.
+  const bool silent = type == "remotely-initiated-private-call-request" &&
+                      info.service.contains("notify-remote-user") && info.service.at("notify-remote-user") == "false";
+  if (!silent) event("private_service_request", {{"type", type}, {"from", from}, {"target", target}});
   if (forward) {
     status_["last_forwarding"] = {
         {"by", info.service.at("forwarded-by-mcptt-id")},
@@ -193,18 +317,102 @@ void Client::private_call_service_request(const McpttInfo &info, const std::stri
     transfer_kept_ = true;
     event("transferred_call_kept", {{"dialog", held_->dialog}, {"requester", held_->private_peer}});
   }
-  schedule_after(forward ? 500 : 0, [this, target, mode] {
+  // TS 24.379 clause 11.1.1.2.1.1 14C) e) ii) F) (forwarding): "if the <forwarding-target-is-functional-alias> element
+  // [...] of the incoming SIP MESSAGE request, is present and has a value of "true", shall include a
+  // <called-functional-alias-URI> element [...] set to the value of the <forwarding-target-orig-id> element [...] of the
+  // incoming SIP MESSAGE request"; 14) c) ii) D) (any call placed for an incoming MESSAGE request): "if the
+  // <called-functional-alias-URI> element [...] of the incoming SIP MESSAGE request, is present, shall include a
+  // <called-functional-alias-URI> element [...] set to [its] value". Clause 11.1.1.2.2.1 8) c) ii) G) VI) and D) II)
+  // the same over the pre-established session.
+  std::string called_alias = info.called_functional_alias;
+  if (forward && info.service.contains("forwarding-target-is-functional-alias") &&
+      info.service.at("forwarding-target-is-functional-alias") == "true" &&
+      info.service.contains("forwarding-target-orig-id"))
+    called_alias = info.service.at("forwarding-target-orig-id");
+  schedule_after(forward ? 500 : 0, [this, target, mode, called_alias, silent] {
     if (!call_idle()) {
       report_followup(false);
       return;
     }
     try {
+      if (followup_) followup_->placed = true;
+      pending_called_alias_ = called_alias;
+      next_call_silent_ = silent;
       place_call([&] { private_call(target + " " + mode); });
     } catch (const std::exception &error) {
+      next_call_silent_ = false;
+      pending_called_alias_.clear();
       failure(error.what());
       report_followup(false);
     }
   });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.1.2.1.1 (on-demand) and clause 11.1.1.2.2.1 (over the pre-established session): "On receiving
+// of a SIP 480 (Temporarily Unavailable) response including warning text set to "175 call is forwarded" shall: 1) if
+// the MCPTT client receives a SIP MESSAGE request for forwarding private call within a time decided by the client
+// implementation, [...] follow the actions specified in clause 11.1.9.2.2; 2) if the MCPTT client does not receive [one]
+// within a time decided by the client implementation, [...] shall generate a SIP MESSAGE request [...]: a) [the MCPTT
+// ICSI in] a P-Preferred-Service header field; b) [its] Accept-Contact header field [...] "require" and "explicit"; [...]
+// d) [...] application/resource-lists+xml MIME body [with] the MCPTT ID that was previously called; and e) [...]
+// <anyExt> element containing: A) the <response-type> element set to a value of "forwarding-private-call-response"; and
+// B) a <forwarding-call-outcome> element set to a value of "fail"; 3) shall set the Request-URI to the public service
+// identity identifying the participating MCPTT function serving the MCPTT user; and 4) shall send the SIP MESSAGE".
+// The time is mcptt.forwarding_request_wait_ms (default 3 s: the participating function sends the forwarding request
+// with the 480, clause 11.1.1.3.2 4), 6)); each 480 has its own wait. The <response-type> value is the one annex F.1.2
+// enumerates ("forward-private-call-response"; the procedure's "forwarding-private-call-response" is not a value of
+// the schema), as the responses of clause 11.1.9.2.2 have it. A forwarding request that came before the 480 (its
+// <forwarded-by-mcptt-id> the called user, clause 6.3.2.6 1) c) i) D)) leaves nothing to wait for.
+void Client::await_forwarding_request(const std::string &target) {
+  if (target.empty()) return;
+  if (forwarding_request_by_ == target) {
+    forwarding_request_by_.clear();
+    return;
+  }
+  const auto wait = ++forwarding_wait_;
+  forwarding_waits_[target] = wait;
+  const auto delay = cfg_.at("mcptt").value("forwarding_request_wait_ms", std::uint64_t{3000});
+  event("private_call_forwarding_wait", {{"target", target}, {"ms", delay}});
+  schedule_after(delay, [this, wait, target] {
+    const auto pending = forwarding_waits_.find(target);
+    if (pending == forwarding_waits_.end() || pending->second != wait) return;
+    forwarding_waits_.erase(pending);
+    McpttInfo info;
+    info.service = {{"response-type", "forward-private-call-response"}, {"forwarding-call-outcome", "fail"}};
+    send_service_message(target, info);
+    event("private_call_forwarding_timeout", {{"target", target}});
+  });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.1.2.1.1 14C) e) ii) C), D) and clause 11.1.1.2.2.1 8) c) ii) G) III), IV): the MCPTT-Info of
+// a forwarded call has, in its <anyExt>, the <forwarding-immediate-list> and the <forwarding-other-list> (annex F.1.2
+// mcpttIdListType, possibly without an <entry>).
+void Client::add_forwarding_lists(std::vector<BodyPart> &parts, const ForwardingLists &lists) {
+  for (auto &part : parts) {
+    if (part.content_type != mcptt_mime) continue;
+    const auto at = part.body.rfind("</anyExt>");
+    if (at == std::string::npos) throw std::runtime_error("forwarded call information without <anyExt>");
+    std::string added = "<forwarding-immediate-list>";
+    for (const auto &entry : lists.immediate) added += entry;
+    added += "</forwarding-immediate-list><forwarding-other-list>";
+    for (const auto &entry : lists.other) added += entry;
+    added += "</forwarding-other-list>";
+    part.body.insert(at, added);
+    return;
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.5.2.3: "Upon sending a SIP 200 (OK) response to the request for establishment of a private
+// call [...], if the "PCCB requesting client entry" of the target MCPTT user contains [...] "PCCB-I3: confirmed", then
+// the requesting MCPTT client shall set [...] "PCCB-I1: no-call-back" and shall delete the "PCCB requesting client
+// entry"". Called as the 200 (OK) to the private call is sent: at once (automatic commencement) or on the user's
+// answer (manual commencement).
+void Client::callback_call_answered() {
+  if (call_type_ != "private" || private_peer_.empty()) return;
+  if (pccb_requesting_.value(private_peer_, "") == "PCCB-I3: confirmed") pccb_requesting_.erase(private_peer_);
 }
 
 //------------------------------------------------------------------------------
@@ -274,6 +482,7 @@ void Client::announced_transfer(const std::string &target, const std::string &ac
         try {
           place_call([&] { private_call(target + " auto"); });
         } catch (const std::exception &error) {
+          next_call_service_.clear(); // a call not placed: its <transfer-announced-ind> not left for the next call
           failure(error.what());
           resume_held();
         }
@@ -411,6 +620,8 @@ void Client::private_service_command(const std::string &cmd) {
     // NOTE 1: forward a ringing incoming private call (manual commencement mode), then decline it with 175.
     if (call_type_ != "private" || !pending_answer_ || private_peer_.empty())
       throw std::runtime_error("forward requires a ringing incoming private call");
+    // TS 24.379 clause 11.1.1.2.1.2 8) b): the invited client "shall not forward the first-to-answer call".
+    if (first_to_answer_) throw std::runtime_error("a first-to-answer call is not forwarded");
     // Step 1A: "if the incoming SIP INVITE request contains a <forwarding-other-list> element with one or more
     // <entry> elements should indicate to the requesting MCPTT user that the maximum number of allowed forwardings is
     // exceeded and shall skip the rest of the steps".

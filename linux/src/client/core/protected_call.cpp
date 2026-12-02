@@ -113,6 +113,17 @@ bool Client::answer_private_key(const MediaDescription &media) {
   info.release_reason = "authentication of the MIKEY-SAKE I_MESSAGE failed";
   status_["last_call_failure"] = {{"reason", info.release_reason}, {"detail", reason}};
   event("private_call_key_rejected", {{"reason", reason}, {"first_to_answer", true}});
+  // TS 24.379 clause 11.1.1.2.2.1 p10 1)a)iv): the call over the pre-established session (its re-INVITE carried the
+  // I_MESSAGE): "D) shall release the session as specified in the procedures of clause 11.1.3.1.2.1 with the following
+  // clarifications: I) shall include in the SIP BYE request an application/vnd.3gpp.mcptt-info+xml MIME body containing
+  // a <release-reason> element [...]; and II) shall skip the remaining steps" (the re-INVITE is not accepted:
+  // pre_session_request answers it 488). Clause 11.1.3.1.2.1 -> clause 6.2.5.2: the REFER "BYE", the session kept.
+  if (call_over_pre_session()) {
+    schedule([this, call = dialog_, release_reason = info.release_reason] {
+      if (dialog_ == call) pre_session_leave(false, release_reason);
+    });
+    return false;
+  }
   if (!dialog_.empty())
     schedule([this, dialog = dialog_, parts = info_parts(info)] { sip_.bye(dialog, {}, {}, parts); });
   return false;

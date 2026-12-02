@@ -38,7 +38,25 @@ std::vector<BodyPart> Client::with_talking_location(std::vector<BodyPart> parts,
 // participating function that sent the configuration (or the MCPTT server).
 void Client::send_location_report(location::Report report) {
   report.location.timestamp = utc_timestamp();
-  if (!location_alias_.empty()) report.location.functional_alias = std::exchange(location_alias_, {});
+  // TS 24.379 annex F.3.3 (<Report>, <CurrentLocation> f) ii)): "an optional <FunctionalAlias> element containing the
+  // functional alias status change that tiggered the location measurement": only in a report one of whose fired
+  // triggers is a <FunctionalAliasActivation> or <FunctionalAliasDeactivation> (<McpttSignallingEvent> h) V)). The
+  // alias of a change no such trigger reported (none configured) is not that of a later report fired by another one.
+  if (!location_alias_.empty()) {
+    const auto alias = std::exchange(location_alias_, {});
+    const auto &configuration = location_.configuration();
+    const auto alias_trigger = [&](const std::string &id) {
+      for (const auto *triggers : {&configuration.triggers, &configuration.emergency_triggers})
+        for (const auto &trigger : *triggers)
+          if (trigger.id == id && trigger.kind == location::Trigger::Kind::Signalling &&
+              (trigger.event == location::Event::FunctionalAliasActivation ||
+               trigger.event == location::Event::FunctionalAliasDeactivation))
+            return true;
+      return false;
+    };
+    if (std::any_of(report.triggers.begin(), report.triggers.end(), alias_trigger))
+      report.location.functional_alias = alias;
+  }
   const auto body = location::to_xml(report, location::Service::Mcptt);
   const auto target = location_server_.empty() ? service() : location_server_;
   sip_.request("MESSAGE", target, mcptt_location_mime, body,

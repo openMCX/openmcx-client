@@ -53,6 +53,7 @@ void Client::functional_alias_command(const std::string &arguments) {
   if ((action != "activate" && action != "takeover" && action != "deactivate") || aliases.empty() || !authorized_)
     throw std::runtime_error("usage: fa activate|takeover|deactivate <alias>...");
   if (action == "takeover") require_profile({"allow-takeover-functional-alias-other-user"});
+  if (action == "deactivate") check_manual_alias_deactivation(aliases); // TS 24.379 clause 9A.2.1.2 (third paragraph)
 
   // TS 24.379 clause 9A.2.1.1: the status determination for the user before the status change.
   if (!alias_status_answered_) {

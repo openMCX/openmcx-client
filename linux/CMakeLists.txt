@@ -119,3 +119,58 @@ target_include_directories(test_transport_key_config PRIVATE src/client/core)
 target_compile_options(test_transport_key_config PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_transport_key_config PRIVATE mcx_core)
 add_test(NAME transport_key_config COMMAND test_transport_key_config)
+
+# Every XML body the MCPTT client builds (src/client/core/bodies.hpp and the protocol library), validated against its
+# schema: TS 24.379 annex F and the schemas it builds on, vendored in tests/schemas from the conformance suite.
+add_executable(test_xml_schemas tests/test_xml_schemas.cpp)
+target_include_directories(test_xml_schemas PRIVATE src/client/core)
+target_compile_options(test_xml_schemas PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_xml_schemas PRIVATE mcx_core)
+add_test(NAME xml_schemas COMMAND test_xml_schemas ${CMAKE_CURRENT_SOURCE_DIR}/tests/schemas)
+
+# The SIP REFER requests of an ad hoc group call over a pre-established session (src/client/core/adhoc_refer.hpp; TS
+# 24.379 clauses 17.2.2.2.1, 17.2.3.2.1, 17.2.5.2.1), read back with the protocol library's REFER parser.
+add_executable(test_adhoc_refer tests/test_adhoc_refer.cpp)
+target_include_directories(test_adhoc_refer PRIVATE src/client/core)
+target_compile_options(test_adhoc_refer PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_adhoc_refer PRIVATE mcx_core)
+add_test(NAME adhoc_refer COMMAND test_adhoc_refer)
+
+# The MCPTT client's internal states and cached data that no capture shows (TS 24.379 clauses 6.2.8.1.18, 6.2.8.1.22,
+# 6.2.8.1.23, 6.2.8.1.25, 6.2.8.1.26, 11.1.6.2.2.5, 17.2.2.2.1), through the rules of src/client/core/client_rules.hpp.
+add_executable(test_internal_states tests/test_internal_states.cpp)
+target_include_directories(test_internal_states PRIVATE src/client/core)
+target_compile_options(test_internal_states PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME internal_states COMMAND test_internal_states)
+
+# Unit tests that drive the Client itself (its TS 24.379 states, stored data and timers; docs/STEP4_UNIT_TESTS.md):
+# the client's own sources, compiled unchanged into a library, linked with the recording SIP engine stand-in of
+# tests/fake_sip_engine.cpp in place of openmcx-server's SipEngine (and with the parts of mcx_sip the client uses
+# that are not the engine).
+get_target_property(MCX_CLIENT_SOURCES mcx-client SOURCES)
+list(REMOVE_ITEM MCX_CLIENT_SOURCES src/client/core/main.cpp)
+add_library(mcx_client_under_test STATIC ${MCX_CLIENT_SOURCES})
+target_include_directories(mcx_client_under_test PUBLIC src/client/core)
+target_link_libraries(mcx_client_under_test PUBLIC mcx_core mcx_keying mcx_ims_aka)
+add_library(mcx_sip_without_engine STATIC
+    ${OPENMCX_SERVER_DIR}/src/media/ice.cpp ${OPENMCX_SERVER_DIR}/src/media/stun.cpp
+    ${OPENMCX_SERVER_DIR}/src/sip_common/sip_common.cpp ${OPENMCX_SERVER_DIR}/src/common/runtime.cpp
+    ${OPENMCX_SERVER_DIR}/src/common/multicast.cpp ${OPENMCX_SERVER_DIR}/src/security/key_client.cpp
+    ${OPENMCX_SERVER_DIR}/src/security/xfrm.cpp tests/fake_sip_engine.cpp)
+target_include_directories(mcx_sip_without_engine PRIVATE ${OPENMCX_SERVER_DIR}/src/sip_common
+    ${OPENMCX_SERVER_DIR}/src/media)
+target_link_libraries(mcx_sip_without_engine PUBLIC mcx_core mcx_keying mcx_ims_aka)
+foreach(feature emergency_states private_states group_states rest_states)
+    add_executable(test_${feature} tests/test_${feature}.cpp)
+    target_compile_options(test_${feature} PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_${feature} PRIVATE mcx_client_under_test mcx_sip_without_engine mcx_client_under_test
+        Threads::Threads)
+    add_test(NAME ${feature} COMMAND test_${feature})
+    set_tests_properties(${feature} PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
+# TS 24.379 clause 12.1.1.1 p1 and TS 24.281 clause 11.2.1.1 p1: no emergency alert on a preconfigured-use-only group.
+add_executable(test_alert_preconfigured tests/test_alert_preconfigured.cpp)
+target_compile_options(test_alert_preconfigured PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_alert_preconfigured PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME alert_preconfigured COMMAND test_alert_preconfigured)

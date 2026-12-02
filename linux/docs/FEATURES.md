@@ -58,6 +58,36 @@ has it: the lab scenarios run each server feature through this client.
   `refresh-reinvite` go as a re-INVITE in the session's dialog (to the URI identifying the session) with the session's
   negotiated SDP; the participating function's priority re-INVITE in that dialog (clause 6.3.3.1.6) is answered with
   the session's media and sets the group's or, in a private call, the MEPP priority state
+- Ad hoc group calls over the pre-established session (TS 24.379 clauses 17.2.2.2.1, 17.2.2.2.2, 17.2.3.2.1,
+  17.2.4.2.1, 17.2.5.2.1, 6.2.8.1.26): with an established session not in use, the same commands as on demand go
+  over it, as the other calls do (`mcptt.calls_over_pre_established`, default true; a broadcast ad hoc call, which
+  clause 17.2.2.2.1 does not have, stays on demand): `adhoc [emergency|imminent] <MCPTT ID|functional alias>...`,
+  `adhoc [emergency|imminent] criteria <criteria>` and `adhoc alert-group` send the REFER of clause 17.2.2.2.1 (a
+  resource list of entries with the two Accept-Contact header fields, or the MCPTT-Info with the criteria, named by
+  the Refer-To's cid URL; the MCPTT-Info, an SDP offer with an implicit floor request and the location as bodies of
+  the REFER; Require "multiple-refer", Target-Dialog, the Contact's MCPTT feature tags), `hangup` leaves (REFER
+  "BYE", clause 6.2.4.2), `adhoc-release` releases for all (REFER "BYE" with Reason "User requested release"),
+  `rejoin` rejoins (Refer-To the session identity with the MCPTT-Info in its hname "body"); a re-INVITE offering an
+  ad hoc call is answered as on demand (clause 17.2.2.1.2), and the priority re-INVITE of the participating function
+  sets the ad hoc priority states (clause 6.2.8.1.26; status `adhoc_priority_states`: MEAGC, MEAG, MIAGC, MIAG, also
+  for on-demand calls, clauses 6.2.8.1.21 to 6.2.8.1.27). Clause 17.2.2.2.1 asks for
+  `<allow-adhoc-group-call-support>` "true" in the MCPTT service configuration, else the call is refused
+  (`last_call_failure`); `mcptt.adhoc_support` `"assume"` is a lab aid for a configuration management server that does
+  not write the element (default `"service-config"`)
+- Rejoin of a prearranged group call within the pre-established session (TS 24.379 clause 10.1.1.2.4.2): with an
+  established session not in use, `rejoin` of a left prearranged (or broadcast) group call sends the REFER of clause
+  10.1.1.2.2.1 whose Refer-To is the MCPTT session identity with the MCPTT-Info (`<session-type>` "prearranged") in
+  its hname "body" and the two Accept-Contact header fields, without SDP offer; the call comes with the Connect. A
+  chat group call's `rejoin`, and any rejoin without a usable session, stays the on-demand INVITE to the session
+  identity (clause 10.1.1.2.4.1)
+- Application priority (`<user-requested-priority>`, TS 24.379 annex F.1): `app-priority <n>|none` (or
+  `mcptt.user_requested_priority` from the start; status `app_priority`) requests the application priority n, sent
+  "if the MCPTT user has requested an application priority" in the MCPTT-Info of group, chat, private and
+  first-to-answer calls (on demand and over the pre-established session), ad hoc group calls, emergency alerts, ad
+  hoc group emergency alerts and regroup creations (clauses 10.1.1.2.1.1 14) f), 10.1.2.2.1.1 13) f), 10.1.2.2.2.1
+  3) c) ii) E), 11.1.1.2.1.1 14) c) ii) C), 15) b) iii), 11.1.1.2.2.1 8) c) ii) H), 12.1.1.1 4) e), 12.1A.1.1 4) e),
+  16.2.1.1 6) c), 16.3.1.1, 17.2.2.1.1 10) d) ii), 17.2.2.2.1 12) c) ii)); the `<used-priority>` the controlling
+  function returns is not acted on (clause 17.2.2.1.2: "may perform further actions outside the scope")
 - Location reporting and requests, emergency alert areas and group geographic areas, SEAL location reporting
   (TS 24.545)
 - End-to-end protection: media and floor control (GMK, PCK), XML signalling confidentiality and integrity

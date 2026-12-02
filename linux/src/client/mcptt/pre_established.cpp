@@ -12,12 +12,35 @@
 // RFC 8839, RFC 3311.
 
 #include "../core/client.hpp"
+#include "../core/adhoc_refer.hpp"
 
 #include "mcx/refer.hpp"
 
 #include <arpa/inet.h>
 
 namespace mcx {
+
+namespace {
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.2.2.2.1 2) and 3) (prearranged: clause 10.1.1.2.2.1; private and ambient listening: clauses
+// 11.1.1.2.2.1 8), 11.1.6.2.2.1) with RFC 5366: the resource list the Refer-To names, one <entry> per target whose
+// "uri" is the target with the headers portion of refer_entry_uri (the Accept-Contact or answer mode header fields and
+// the hname "body"). Built here rather than by refer_resource_list_part, which bounds every entry URI at 4096
+// characters as it bounds a conference URI: the entry carrying the SDP offer, the MCPTT-Info and the location-info of
+// an implicit floor request (3) c) i) to iii)), both XML bodies encrypted (clause 6.6.2.1), exceeds it, and the
+// request was refused locally ("invalid conference URI"). RFC 3261 and RFC 5366 bound no URI; the participating
+// function's parser (parse_pre_established_refer) bounds the entry's target only.
+BodyPart pre_session_refer_list(const std::vector<ReferEntry> &entries, const std::string &content_id,
+                                std::string_view boundary) {
+  if (entries.empty() || entries.size() > 64) throw std::runtime_error("REFER resource list of 1 to 64 entries");
+  std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><resource-lists "
+                    "xmlns=\"urn:ietf:params:xml:ns:resource-lists\"><list>";
+  for (const auto &entry : entries) out += "<entry uri=\"" + xml_escape(refer_entry_uri(entry, boundary)) + "\"/>";
+  out += "</list></resource-lists>";
+  if (out.size() > 65536) throw std::runtime_error("REFER resource list too large"); // the protocol body bound
+  return {resource_lists_mime, out, content_id};
+}
+} // namespace
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 8.2.1 step 1 (RFC 8445 section 5.1.1.1): the client's ICE agent, controlling, with host
@@ -206,12 +229,14 @@ void Client::pre_session_release_command() {
 // call: 488 without an acceptable offer (step 1; parse_sdp refuses an offer without the MCPTT speech codec), otherwise
 // 200 (OK) with the answer (step 2 a, clause 6.2.2): the session's media, the offered floor priority taken (TS 24.380
 // clause 14.3.3), the implicit floor request kept, and the ICE attributes. Clause 8.4.1.2: its BYE, with no call over
-// the session, is answered 200 (OK) (step 2 b); the dialog's end releases the media plane resources.
+// the session, is answered 200 (OK) (step 2 b); the dialog's end releases the media plane resources. Clause
+// 11.1.6.2.2.4: its INFO with a <release-reason> (pre_session_info).
 std::optional<SipResponse> Client::pre_session_request(const SipMessage &message) {
   if (!pre_session_ || message.dialog_id != pre_session_->dialog) return std::nullopt;
   SipResponse response;
   response.status_code = 200;
   if (message.method == "BYE") return response;
+  if (message.method == "INFO") return pre_session_info(message);
   if (message.method != "INVITE" && message.method != "UPDATE") {
     response.status_code = 405;
     return response;
@@ -242,13 +267,92 @@ std::optional<SipResponse> Client::pre_session_request(const SipMessage &message
   // session and pre-established sessions") sets the MEPP state, a group call's the group's priority state (clause
   // 10.1.2.2.1.2; clause 6.3.3.1.6 at the participating function). The offered floor priority is the call's (TS
   // 24.380 clause 14.3.3).
+  // TS 24.379 clause 17.2.2.2.1 (re-INVITE steps 1 to 5): a re-INVITE in the session targeted by this client's REFER
+  // for an emergency or imminent peril ad hoc group call: 1) clause 6.2.8.1.26 (the MCPTT-Info's <adhoc-emergency-ind>
+  // and <imminentperil-ind>), 2) its Resource-Priority checked (reported), 3) to 5) 200 (OK) with an SDP answer based
+  // upon the parameters already negotiated for the session. Any other re-INVITE during an ad hoc call over the session
+  // is answered so as well, its states unchanged.
+  if (message.method == "INVITE" && call_over_pre_session() && message.remote_media && call_type_ == "adhoc") {
+    // Clause 6.2.8.1.26 applies to the re-INVITE whatever it carries: the participating function's (clause
+    // 6.3.2.1.8.10) has an SDP offer and the Resource-Priority only, so no <adhoc-emergency-ind> or <imminentperil-ind>
+    // (absent: the request granted, 1) a), 2) a)).
+    // Re-INVITE step 1) for an emergency or imminent peril request (clause 6.2.8.1.26; 2) b) with its NOTE: the
+    // imminent peril request denied, the call goes on at the emergency level), step 2) its Resource-Priority.
+    const auto info = adhoc_priority_ != "normal" && info_part != message.parts.end() ? parse_mcptt_info(info_part->body)
+                                                                                      : McpttInfo{};
+    const auto outcome =
+        client_rules::adhoc_priority_reinvite(adhoc_states_, adhoc_priority_, info.adhoc_emergency, info.imminent_peril,
+                                              get_header(message.headers, "Resource-Priority"));
+    adhoc_states_ = outcome.states;
+    adhoc_priority_ = outcome.priority;
+    local_.floor_priority = message.remote_media->floor_priority;
+    pre_session_->local.floor_priority = message.remote_media->floor_priority;
+    response.local_media = pre_session_->local;
+    event("pre_session_priority_reinvite",
+          {{"resource_priority", outcome.resource_priority.value_or("")},
+           {"adhoc", true},
+           {"meagc", client_rules::meagc_name(adhoc_states_.meagc)},
+           {"miagc", client_rules::miagc_name(adhoc_states_.miagc)}});
+    return response;
+  }
   if (message.method == "INVITE" && call_over_pre_session() && message.remote_media) {
-    if (info_part != message.parts.end()) {
-      const auto info = parse_mcptt_info(info_part->body);
-      if (call_type_ == "private")
+    // TS 24.379 clause 11.1.1.2.2.1 (re-INVITE steps): the re-INVITE in the session targeted by this client's REFER
+    // for an emergency private call ("MEPC 2: emergency-pc-requested", clause 6.2.8.3.2).
+    const bool private_emergency_refer = call_type_ == "private" && mepc_ == 2;
+    if (info_part != message.parts.end() || !pre_refer_priority_.empty() || private_emergency_refer) {
+      const auto info = info_part != message.parts.end() ? parse_mcptt_info(info_part->body) : McpttInfo{};
+      if (private_emergency_refer) {
+        // 2) a) i) "MEPP 2: in-progress" if not already set; ii) "MEPC 3: emergency-pc-granted"; iii) from "MPEA 2:
+        // emergency-alert-confirm-pending": A) <alert-ind> "true" or none: "MPEA 3: emergency-alert-initiated"; B)
+        // "false": "MPEA 1: no-alert".
+        mepp_ = 2;
+        mepc_ = 3;
+        if (mpea_ == 2) {
+          mpea_ = info.alert != false ? 3 : 1;
+          if (mpea_ == 3)
+            private_alerts_.insert(user());
+          else
+            private_alerts_.erase(user());
+        }
+        event("private_priority_status", {{"mepp", mepp_name(mepp_)}, {"alerts", private_alerts_}});
+      } else if (call_type_ == "private") {
         update_private_priority(info);
-      else
+      } else if (const auto requested = std::exchange(pre_refer_priority_, std::string{}); !requested.empty()) {
+        // TS 24.379 clause 6.2.8.1.16: the re-INVITE for this client's REFER of an emergency or imminent peril call.
+        McpttInfo granted = info;
+        if (requested == "emergency") {
+          // 1) a) no <emergency-ind> or "true", and no <imminentperil-ind>: i) "MEG 2: in-progress", ii) "MEGC 3:
+          // emergency-call-granted".
+          if (info.emergency != false && !info.imminent_peril) {
+            granted.emergency = true;
+            emergency_call_granted_ = true;
+          }
+          // 1) b) from "MEA 2": i) <alert-ind> "true" or none: "MEA 3"; ii) "false": "MEA 1".
+          if (alert_pending_ == "call") {
+            alert_pending_.clear();
+            own_alert_initiated_ = info.alert != false;
+            if (own_alert_initiated_)
+              alerts_.insert(user());
+            else
+              alerts_.erase(user());
+            granted.alert.reset(); // this client's own alert, set above
+          }
+        } else if (info.imminent_peril != false) {
+          granted.imminent_peril = true; // 2) a) <imminentperil-ind> "true" or none: ii) "MIG 2: in-progress"
+        } else if (info.emergency == true) {
+          granted.emergency = true; // 2) b) <imminentperil-ind> "false", <emergency-ind> "true": "MEG 2: in-progress"
+        }
+        update_priority(granted, parse_emergency_location_parts(message.parts));
+      } else {
         update_priority(info, parse_emergency_location_parts(message.parts));
+        // TS 24.379 clauses 10.1.1.2.1.6 3) b) ii) B) and 10.1.2.2.1.2 3) b) ii) B) ("covers both on-demand session
+        // and pre-established sessions"): <originated-by> this user's MCPTT ID: "MEA 1: no-alert".
+        if (info.emergency == false && info.alert == false && !info.originated_by.empty() &&
+            info.originated_by == user()) {
+          own_alert_initiated_ = false;
+          alert_pending_.clear();
+        }
+      }
     }
     local_.floor_priority = message.remote_media->floor_priority;
     pre_session_->local.floor_priority = message.remote_media->floor_priority;
@@ -271,6 +375,47 @@ std::optional<SipResponse> Client::pre_session_request(const SipMessage &message
   event("pre_session_offer_answered",
         {{"method", message.method},
          {"floor_priority", answer.floor_priority ? Json(*answer.floor_priority) : Json(nullptr)}});
+  return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request in the session's dialog with the g.3gpp.mcptt-info package
+// (annex J.2) whose MCPTT-Info has a <release-reason>: the participating function releasing the ambient listening
+// call over the session (clause 11.1.6.3.2.3). 1) the listened-to user gets no indication; 2) the listening user is
+// told the call is being terminated (event ambient_call_terminating, with the reason); 3) 200 (OK); 4) clause
+// 11.1.6.2.2.5 follows when the media plane releases the call keeping the session (TS 24.380 clause 9.2.2.4.5, the
+// Disconnect: pre_session_message, then call_state clears the cached role and type), the reason kept for it. Any
+// other INFO in the session's dialog is refused (405) as before.
+SipResponse Client::pre_session_info(const SipMessage &message) {
+  SipResponse response;
+  const auto package = std::string(get_header(message.headers, "Info-Package"));
+  const auto reason = package == "g.3gpp.mcptt-info" ? message_info(message).release_reason : std::string();
+  const bool ambient_over_session = ambient_ && call_over_pre_session() && ambient_->dialog == dialog_;
+  const auto outcome =
+      client_rules::ambient_release_info(package, reason, ambient_over_session ? ambient_->role : std::string());
+  if (!outcome) {
+    // TS 24.379 clause 10.1.2.2.2.1 p8 (chat) and clause 10.1.1.2.2.1 (prearranged, the same paragraph): "On receiving
+    // a SIP INFO request where the Request-URI contains an MCPTT session ID identifying an ongoing group session, the
+    // MCPTT client shall follow the actions specified in clause 6.2.8.1.13": a group call over the session has no
+    // dialog of its own (its "pre-call-..." identifier), so the dialog of clause 6.2.8.1.13 ("within the dialog of the
+    // SIP request for a priority group call") is the session's, in which the participating function sends the call's
+    // requests (its re-INVITEs, clause 6.3.2.1.8.5). An INFO there with the g.3gpp.mcptt-info package and one or more
+    // of <alert-ind>, <imminentperil-ind> and <emergency-ind> is answered 200 (OK) (1)) and settles the states (2) to
+    // 4), priority_notice).
+    if (package == "g.3gpp.mcptt-info" && call_over_pre_session() && call_type_ != "private" &&
+        call_type_ != "ambient") {
+      const auto info = message_info(message);
+      if (info.alert || info.emergency || info.imminent_peril) return priority_notice(message);
+    }
+    response.status_code = 405;
+    return response;
+  }
+  response.status_code = outcome->status;
+  if (outcome->keep_reason) ambient_->release_reason = reason;
+  if (outcome->indicate)
+    event("ambient_call_terminating", {{"type", ambient_->type}, {"peer", ambient_->peer}, {"release_reason", reason}});
+  else // no user indication (item 1), or no ambient call over the session: recorded only
+    event("ambient_release_info", {{"role", ambient_over_session ? ambient_->role : ""}, {"release_reason", reason}});
   return response;
 }
 
@@ -379,8 +524,11 @@ std::string Client::pre_session_refer_call(const std::vector<std::string> &targe
   for (const auto &header : headers)
     if (header.name == "Resource-Priority") refer_headers.push_back(header); // clause 10.1.2.2.2.1 steps 5 and 7
   const auto call = "pre-call-" + random_id();
-  sip_.refer(session.uri, {refer_resource_list_part(entries, content_id, "mcx-entry")}, refer_headers,
-             [this, call](const SipResponse &response) {
+  // TS 24.379 clause 11.1.1.2.2.1: the user a private call's REFER calls (a 480 "175 call is forwarded" waits for
+  // the forwarding request of the call).
+  const auto called = call_type_ == "private" && targets.size() == 1 ? targets.front() : std::string{};
+  sip_.refer(session.uri, {pre_session_refer_list(entries, content_id, "mcx-entry")}, refer_headers,
+             [this, call, called](const SipResponse &response) {
                if (dialog_ != call || !pre_session_) return;
                if (response.status_code / 100 == 2) {
                  // TS 24.379 clause 11.1.6.2.2.3 step 1 b: an ambient listening call's release indicator.
@@ -395,8 +543,20 @@ std::string Client::pre_session_refer_call(const std::vector<std::string> &targe
                  status_["last_call_failure"] = {{"status", response.status_code},
                                                  {"warning", std::string(get_header(response.headers, "Warning"))}};
                  failure("call setup over the pre-established session: " + std::to_string(response.status_code));
-                 report_followup(false); // TS 24.379 clause 11.1.7.2.2: a remotely initiated call failed
+                 const auto warning = get_header(response.headers, "Warning");
+                 const bool forwarded =
+                     response.status_code == 480 &&
+                     (client_rules::has_warning(warning, 175) || client_rules::has_warning(warning, 191));
+                 // TS 24.379 clause 11.1.7.2.2 (11.1.8.2.2, 11.1.9.2.2, 10.1.5.2.2): the follow-up's own call failed;
+                 // not a follow-up that arrived during this call and has not placed its call yet. Clause 11.1.9.2.2
+                 // (11.1.8.2.2, 11.1.7.2.2 the same): a 480 "175 call is forwarded" or "191 call forwarding due to
+                 // migration" to it is a success.
+                 if (followup_ && followup_->placed) report_followup(forwarded);
                  clear_call_state();
+                 // TS 24.379 clause 11.1.1.2.2.1 (480 "175 call is forwarded" 1), 2)): wait for the forwarding
+                 // request.
+                 if (response.status_code == 480 && client_rules::has_warning(warning, 175))
+                   await_forwarding_request(called);
                }
                pre_session_status();
              });
@@ -405,22 +565,87 @@ std::string Client::pre_session_refer_call(const std::vector<std::string> &targe
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 6.2.4.2 (clause 10.1.1.2.3.2): the user leaves the call keeping the session: REFER outside a
-// dialog to the session's identity with Refer-To the MCPTT session identity and method "BYE", Refer-Sub "false",
-// Supported "norefersub", Target-Dialog (steps 2 to 10). On its 2xx: 'U: Pre-established session not in use' and the
-// call ends (TS 24.380 clause 9.2.2.4.6).
-void Client::pre_session_leave() {
+// TS 24.379 clause 10.1.1.2.4.2: the user rejoins the ongoing prearranged group call within the pre-established
+// session: the REFER outside a dialog of clause 10.1.1.2.2.1 (clause 10.1.2.2.2.1) to the session's identity (step 1)
+// whose Refer-To is 1) the MCPTT session identity to rejoin with 2) the Content-Type and the hname "body" holding the
+// MCPTT-Info, <session-type> "prearranged", in its headers portion (adhoc_refer::prearranged_rejoin_headers; clause
+// 6.6.2.1: the XML in the URI encrypted under the CSK, as the entries of the group call REFERs have it); steps 5 and 7
+// the Resource-Priority of `headers` (an emergency or imminent peril group state "MEG 2"/"MIG 2", clauses 6.2.8.1.2,
+// 6.2.8.1.12); To the URI of the session's INVITE (TS 37.579-1 table 5.5.2.12-1). No SDP offer (step 3 c) i)): a
+// rejoin is no implicit floor request (TS 24.380 clause 6.2.1 item 2) and the session's parameters stay. On the 2xx:
+// the media plane (TS 24.380 clause 9.2.2.3.5, 'U: Pre-established session in use', the Connect follows); on a 4xx to
+// 6xx: the user is told (last_call_failure).
+std::string Client::pre_session_rejoin(const McpttInfo &info, const std::vector<SipHeader> &headers) {
+  auto &session = *pre_session_;
+  const auto ids = sip_.dialog_identifiers(session.dialog);
+  if (!ids) throw std::runtime_error("the pre-established session's dialog is gone");
+  pre_session_implicit_ = false;
+  local_.floor_ssrc = session.local.floor_ssrc;
+  const auto body = mcptt_info_xml(info);
+  const auto in_uri = xml_protection() ? xmlsec::encrypt(body, xml_key(), mcptt_xml_profile()) : body;
+  auto refer_headers = adhoc_refer::prearranged_rejoin_headers(session_uri_, in_uri, *ids);
+  refer_headers.push_back(
+      {"To", "<" + cfg_.at("mcptt").value("pre_established_uri", service() + ";mcptt-pre-established") + ">"});
+  for (const auto &header : headers)
+    if (header.name == "Resource-Priority") refer_headers.push_back(header); // clause 10.1.2.2.2.1 steps 5 and 7
+  const auto call = "pre-call-" + random_id();
+  sip_.refer(session.uri, {}, refer_headers, [this, call](const SipResponse &response) {
+    if (dialog_ != call || !pre_session_) return;
+    if (response.status_code / 100 == 2) {
+      pre_session_->control->call_refer_accepted(); // 2xx step 1 (TS 24.380 clause 9.2.2.3.5)
+      event("pre_session_refer_accepted", {{"status", response.status_code}, {"rejoin", true}});
+    } else if (response.status_code >= 300) {
+      status_["last_call_failure"] = {{"status", response.status_code},
+                                      {"warning", std::string(get_header(response.headers, "Warning"))}};
+      failure("call rejoin over the pre-established session: " + std::to_string(response.status_code));
+      clear_call_state();
+    }
+    pre_session_status();
+  });
+  event("pre_session_refer_sent", {{"call", call}, {"session_identity", session_uri_}, {"rejoin", true}});
+  return call;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.4.2 (clause 10.1.1.2.3.2, clause 17.2.4.2.1): the user leaves the call keeping the session:
+// REFER outside a dialog to the session's identity with Refer-To the MCPTT session identity and method "BYE",
+// Refer-Sub "false", Supported "norefersub", Target-Dialog (steps 2 to 10). release_for_all: TS 24.379 clause
+// 17.2.3.2.1, the release of the ad hoc group session for all, the same REFER (clause 6.2.5.2 steps 2 to 9) with the
+// Reason header field "SIP;cause=200;text="User requested release"" (adhoc_refer::release_refer_headers). On its 2xx:
+// 'U: Pre-established session not in use' and the call ends (TS 24.380 clause 9.2.2.4.6).
+//
+// release_reason (TS 24.379 clause 11.1.1.2.2.1 p10 1)a)iv)D): the release of clause 11.1.3.1.2.1 -> clause 6.2.5.2,
+// with "I) [...] in the SIP BYE request an application/vnd.3gpp.mcptt-info+xml MIME body containing a <release-reason>
+// element"): the BYE is the one the REFER asks for, so the MCPTT-Info goes as the body of that BYE: the Content-Type and
+// the hname "body" in the headers portion of the Refer-To URI (RFC 3261 section 19.1.1, RFC 3515 section 2.1; clause
+// 6.6.2.1: the XML in the URI encrypted under the CSK, as a rejoin's is) - and as a body of the REFER as well. The
+// call's MCPTT session identity is known from its Connect (TS 24.380 clause 9.2.2.3.5); a call released before it (the
+// re-INVITE of a first-to-answer call comes first) is named by the pre-established session's identity.
+void Client::pre_session_leave(bool release_for_all, const std::string &release_reason) {
   if (!pre_session_) return clear_call_state();
   const auto ids = sip_.dialog_identifiers(pre_session_->dialog);
-  if (!ids || session_uri_.empty()) return clear_call_state();
-  auto headers = pre_established_refer_headers(bye_refer_to(session_uri_), *ids);
+  const bool connected = status_.value("call_state", "") == "active" && !session_uri_.empty();
+  const auto identity = release_reason.empty() || connected ? session_uri_ : pre_session_->uri;
+  if (!ids || identity.empty()) return clear_call_state();
+  std::vector<BodyPart> parts;
+  std::string refer_to = bye_refer_to(identity);
+  if (!release_reason.empty()) {
+    McpttInfo info;
+    info.release_reason = release_reason;
+    const auto body = mcptt_info_xml(info);
+    const auto in_uri = xml_protection() ? xmlsec::encrypt(body, xml_key(), mcptt_xml_profile()) : body;
+    refer_to = adhoc_refer::bye_refer_to_with_body(identity, in_uri);
+    parts = {{mcptt_mime, in_uri}};
+  }
+  auto headers = release_for_all ? adhoc_refer::release_refer_headers(identity, *ids)
+                                 : pre_established_refer_headers(refer_to, *ids);
   headers.push_back({"To", "<" + cfg_.at("mcptt").value("pre_established_uri", service() + ";mcptt-pre-established") +
                                ">"});
   const auto call = dialog_;
-  sip_.refer(pre_session_->uri, {}, headers, [this, call](const SipResponse &response) {
+  sip_.refer(pre_session_->uri, parts, headers, [this, call, release_for_all](const SipResponse &response) {
     if (response.status_code < 200) return;
     if (pre_session_) pre_session_->control->leave_refer_accepted();
-    event("pre_session_call_left", {{"status", response.status_code}});
+    event("pre_session_call_left", {{"status", response.status_code}, {"release_for_all", release_for_all}});
     if (dialog_ == call) call_state(call, SipCallState::disconnected, response.status_code);
     pre_session_status();
   });
@@ -474,8 +699,10 @@ void Client::pre_session_message(const PreEstablishedMessage &message) {
          {"ack_required", message.ack_required},
          {"session_identity", message.session_identity}});
   if (message.type == PreEstablishedMessageType::Connect) {
-    const bool own_call = call_over_pre_session() &&
-                          (status_.value("call_state", "") == "calling" || std::exchange(pre_session_answering_, false));
+    // This client's own call: shown as "calling", or set up without indication (own_setup_hidden_: a locally
+    // initiated ambient listening call, a silent remotely initiated private call).
+    const bool own_call = call_over_pre_session() && (status_.value("call_state", "") == "calling" || own_setup_hidden_ ||
+                                                      std::exchange(pre_session_answering_, false));
     auto answer = own_call || dialog_.empty() ? PreEstablishedReasonCode::Accepted : PreEstablishedReasonCode::Busy;
     // TS 24.380 clause 9.2.2.3.2 with TS 24.379 clause 11.1.1.2.1.2 step 4: a private call offered by Connect with
     // end-to-end security brings the caller's PCK in the PCK I_MESSAGE field (TS 24.380 clause 8.3.3.10); one that
@@ -501,8 +728,14 @@ void Client::pre_session_message(const PreEstablishedMessage &message) {
     const auto outcome = control.receive_disconnect(message);
     if (outcome.acknowledge) pre_session_send(*outcome.acknowledge);
     // TS 24.380 clause 9.2.2.3.4: a Disconnect in place of the Connect: the call over the session failed.
-    if (call_over_pre_session() && status_.value("call_state", "") == "calling") report_followup(false);
-    if (call_over_pre_session()) call_state(dialog_, SipCallState::disconnected, 200);
+    // Only the follow-up whose call this is: a forwarding request for this very call (TS 24.379 clause 11.1.9.2.2,
+    // sent by the participating function as the call is forwarded, clause 11.1.1.3.2) comes before its Disconnect and
+    // has not placed its own call yet.
+    if (call_over_pre_session() && (status_.value("call_state", "") == "calling" || own_setup_hidden_) && followup_ &&
+        followup_->placed)
+      report_followup(false);
+    // A copy: call_state takes a view, and ending the call clears dialog_.
+    if (call_over_pre_session()) call_state(std::string(dialog_), SipCallState::disconnected, 200);
   }
   pre_session_status();
 }
@@ -526,6 +759,9 @@ void Client::pre_session_connected(const PreEstablishedMessage &connect) {
       private_peer_ = connect.invited_user;
       event("first_to_answer_answered", {{"called_party", private_peer_}, {"pre_established", true}});
     }
+    // TS 24.379 clause 17.2.2.2.1 (2xx step 3): the ad hoc group identity, when the REFER's 2xx did not give it, as
+    // the Connect's MCPTT Group Identity (TS 24.380 clause 8.3.3.4).
+    if (call_type_ == "adhoc" && call_group_.empty()) call_group_ = connect.group_identity;
   } else {
     // A call offered to this client over the session (TS 24.379 clause 10.1.1.2.2.2 by Connect, automatic
     // commencement): it takes the session's media.
@@ -562,9 +798,36 @@ void Client::pre_session_connected(const PreEstablishedMessage &connect) {
   // TS 24.379 clause 11.1.7.2.2 ("upon completion of the procedures of clause 11.1.1.2.2.1"): the outcome of a
   // remotely initiated, transferred or forwarded private call set up over the session (report_followup).
   if (followup_ && call_type_ == "private" && followup_->target == private_peer_) report_followup(true);
+  // TS 24.379 clause 10.1.5.2.2 p2 ("Upon completion of the procedures of [...] clause 10.1.1.2.2.1"): the outcome of
+  // the group call placed over the session for a remotely initiated group call request (the on-demand call's is
+  // reported on its final response, invite_group_call). A failure (the REFER refused, a Disconnect in place of the
+  // Connect) is reported where it comes (pre_session_refer_call, pre_session_message).
+  if (followup_ && followup_->placed && followup_->kind == "remote-group" &&
+      (call_type_ == "prearranged" || call_type_ == "chat"))
+    report_followup(true);
   event("pre_session_call_connected",
         {{"session_identity", connect.session_identity}, {"group", connect.group_identity}});
   call_state(dialog_, SipCallState::confirmed, 200);
+  // TS 24.379 clause 17.2.2.2.1 (2xx step 2): the security related information comes with the REFER's 2xx, which the
+  // participating function sends after the Connect (clause 17.3.2.2.1, 2xx steps 1 to 3): the check waits for it.
+  if (call_type_ != "adhoc") return;
+  if (adhoc_setup_ && !client_rules::adhoc_setup_connected(*adhoc_setup_)) return;
+  adhoc_pre_session_security();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 17.2.2.2.1 (2xx step 2) with clause 17.2.2.1.1 step 10 c) iii): this client's protected ad hoc call
+// over the session, once both its Connect and its REFER's 2xx (or, for a call offered by re-INVITE, clause 17.2.2.2.2,
+// the offer) are in, is keyed with the GMK of the preconfigured group the controlling function named; without it (or
+// its GMK) the call cannot be keyed and is left (clause 17.2.4.2.1), as the on-demand call ends.
+void Client::adhoc_pre_session_security() {
+  adhoc_setup_.reset();
+  if (!protected_media() || !adhoc_security_group_.empty()) return;
+  call_failure("no preconfigured group for the end-to-end security of the ad hoc call",
+               {{"group", call_group_}, {"command", "adhoc"}, {"pre_established", true}});
+  schedule([this, call = dialog_] {
+    if (dialog_ == call) pre_session_leave();
+  });
 }
 
 //------------------------------------------------------------------------------
@@ -581,6 +844,33 @@ SipResponse Client::pre_session_call_offer(const SipMessage &message) {
   }
   const auto info = message_info(message, mcptt_service);
   const bool private_call = info.session_type == "private";
+  // TS 24.379 clause 17.2.2.2.2: a re-INVITE offering an ad hoc group call: clause 17.2.2.1.2 read for the re-INVITE
+  // (as incoming_adhoc): an offer naming no ad hoc group (<mcptt-calling-group-id>, step 8)), naming the user itself
+  // as the caller, or with both the emergency and the imminent peril indications is refused (step 1) c)), and step 7:
+  // with protected media, the security related information of the <preconfigured-group-id> (its GMK), else refused;
+  // each with a reject code and a clause 4.4.2 warning text (step 2)). The inviting user's MCPTT ID
+  // (<mcptt-calling-user-id>) is only displayed ("may", step 5b)): an offer without it is not refused for it. The
+  // Connect that follows the 200 (OK) confirms the call (pre_session_connected); the conference event package
+  // subscription after it is mcptt.conference_auto_subscribe's, as for every call ("may", clause 10.1.3.1).
+  const bool adhoc = info.session_type == "adhoc";
+  if (adhoc) {
+    if (info.calling_group.empty() || (!info.calling_user.empty() && info.calling_user == user()) ||
+        (info.adhoc_emergency == true && info.imminent_peril == true)) {
+      response.status_code = 488;
+      response.headers = {{"Warning", adhoc_invalid_warning}};
+      event("adhoc_call_refused", {{"pre_established", true}, {"reason", "mcptt-info"}});
+      return response;
+    }
+    call_group_ = info.calling_group;
+    if (protected_media() && !use_adhoc_security(info.preconfigured_group_id)) {
+      call_group_.clear();
+      restore_group_key();
+      response.status_code = 488;
+      response.headers = {{"Warning", adhoc_security_warning}};
+      event("adhoc_call_refused", {{"pre_established", true}, {"reason", "security"}});
+      return response;
+    }
+  }
   // TS 24.379 clause 11.1.1.2.2.2 with clause 11.1.1.2.1.2 step 4: a private call's offer carries the caller's PCK.
   std::optional<keying::KeyMessage> key;
   if (private_call && protected_media()) {
@@ -599,8 +889,15 @@ SipResponse Client::pre_session_call_offer(const SipMessage &message) {
   floor_sequence_.reset();
   floor_timers_ = participant_timers();
   call_type_ = private_call ? "private"
+               : adhoc ? "adhoc"
                : info.session_type == "chat" ? "chat" : info.broadcast == true ? "broadcast" : "prearranged";
-  call_group_ = private_call || info.calling_group == group() ? std::string{} : info.calling_group;
+  call_group_ = adhoc ? info.calling_group
+                : private_call || info.calling_group == group() ? std::string{} : info.calling_group;
+  if (adhoc) {
+    adhoc_priority_ = info.adhoc_emergency == true ? "emergency" : info.imminent_peril == true ? "imminent" : "normal";
+    adhoc_broadcast_ = info.broadcast == true;
+    status_["adhoc_broadcast"] = adhoc_broadcast_;
+  }
   auto answer = pre_session_->local;
   answer.floor_priority = message.remote_media->floor_priority;
   // TS 24.379 clause 11.1.3.1.2.2: an offer without a media-floor control section, a call without floor control.
@@ -649,10 +946,31 @@ SipResponse Client::pre_session_call_offer(const SipMessage &message) {
     });
     return response;
   }
+  // TS 24.379 clause 17.2.2.2.2 with clause 17.2.2.1.2 9) a): a re-INVITE with an Answer-Mode "Auto" while the
+  // client answers calls automatically: the automatic commencement procedures (clause 6.2.3.1.2), the 200 (OK) at
+  // once. Without it (clause 6.3.2.2.6.3 NOTE 1: a re-INVITE "cannot include an Answer-Mode header field [...] so
+  // Manual Answer is implied") or "Manual", the user's answer (step 10)).
+  const bool automatic = adhoc && answer_mode_value(get_header(message.headers, "Answer-Mode")) == "Auto" &&
+                         cfg_.at("mcptt").value("answer_mode", "auto") != "manual";
+  if (adhoc)
+    event("adhoc_call_incoming", {{"group_id", info.calling_group},
+                                  {"calling_user", info.calling_user},
+                                  {"pre_established", true},
+                                  {"commencement", automatic ? "automatic" : "manual"}});
   event("group_call_incoming", {{"group", info.calling_group},
                                 {"calling_user", info.calling_user},
-                                {"commencement", "manual"},
+                                {"commencement", automatic ? "automatic" : "manual"},
                                 {"pre_established", true}});
+  if (automatic) {
+    // As the user's answer (answer_command): TS 24.380 clause 9.2.2.3.6, the 200 (OK) to the re-INVITE puts the
+    // session in use; the Connect follows.
+    pending_answer_.reset();
+    pre_session_reinvite_.reset();
+    pre_session_->control->call_reinvite_answered();
+    pre_session_answering_ = true;
+    status_["call_state"] = "answering";
+    return accepted;
+  }
   response.deferred = true; // TS 37.579-1 table 5.3.5.3-1 step 3a1: 100 (Trying), then the user's answer
   return response;
 }

@@ -61,7 +61,9 @@ void Client::command(const std::string &command_line) {
 
 //------------------------------------------------------------------------------
 // Command: run one control command:
-//   emergency|imminent on|off, imminent off <group>, emergency on|off alert, alert on|off [<user>]: priority changes and emergency alerts
+//   emergency|imminent on|off, imminent off <group>, emergency on|off alert (a group: emergency off alert, the
+//     emergency and the user's own alert cancelled together, clauses 6.2.8.1.3 and 12.1.1.5 6)), alert on|off [<user>]:
+//     priority changes and emergency alerts
 //     (TS 24.379 clause 10.1.1.2.1.3 to clause 10.1.1.2.1.5, clause 11.1.1.2.1.4, clause 11.1.1.2.1.5, clause 12.1.1.1,
 //     clause 12.1.1.2);
 //   regroup create|users|remove: regroup using a preconfigured group (clause 16.2.1.1, clause 16.3.1.1,
@@ -99,6 +101,10 @@ void Client::run_command(const std::string &cmd) {
     // TS 24.379 clauses 7.2.3, 7.2.4, 9.2.1.2 to 9.2.1.6 (core/settings_affiliation.cpp).
     std::istringstream words(cmd.substr(verb.size()));
     procedures_command(mcptt_service, verb, words);
+  } else if (cmd == "emergency off alert" && call_type_ != "private") {
+    // TS 24.379 clause 6.2.8.1.3 (third case; clauses 10.1.1.2.1.4 2), 10.1.2.2.1.3) in a group call, clause 12.1.1.5
+    // 6) with no call ongoing: the user cancels the group's emergency and, with it, this user's own emergency alert.
+    change_priority(true, false, {}, false, true);
   } else if (cmd == "emergency on alert" || cmd == "emergency off alert") {
     if (call_type_ != "private") throw std::runtime_error("use 'alert on|off' for group emergency alerts");
     change_private_priority(cmd.starts_with("emergency on"), true);
@@ -281,6 +287,13 @@ void Client::run_command(const std::string &cmd) {
   } else if (cmd == "next-answer-floor-ssrc offered") {
     // Test aid: the next group call answer allocates the offer's floor SSRC (incoming_group).
     answer_offered_floor_ssrc_ = true;
+  } else if (cmd.starts_with("app-priority ")) {
+    // TS 24.379 clauses 10.1.1.2.1.1 14) f), 10.1.2.2.2.1 3) c) ii) E), 11.1.1.2.1.1, 12.1.1.1 4) e), 12.1A.1.1,
+    // 16.2.1.1, 16.3.1.1, 17.2.2.1.1, 17.2.2.2.1 12) c) ii) (client_rules::application_priority): "app-priority <n>"
+    // requests the application priority n for the requests that follow (<user-requested-priority>), "app-priority
+    // none" none.
+    app_priority_ = client_rules::application_priority(cmd.substr(13));
+    event("app_priority_set", {{"value", app_priority_ ? Json(*app_priority_) : Json(nullptr)}});
   } else if (cmd == "next-floor-ssrc previous") {
     // Test aid: the next group or chat call offers the floor SSRC of the previous call (invite_group_call).
     reuse_floor_ssrc_ = true;
@@ -426,6 +439,7 @@ void Client::select_group(const std::string &cmd) {
   monitored_state_.erase(selected);
   emergency_ = imminent_ = false;
   alerts_.clear();
+  own_alert_initiated_ = false;
   alert_pending_.clear();
   status_["alert_locations"] = Json::object();
   desired_affiliation_ = true;
@@ -465,6 +479,7 @@ void Client::answer_command(const std::string &cmd) {
     response.local_media->key_mgmt = local_.key_mgmt;
     bind_private_key(key, false);
   }
+  if (response.status_code / 100 == 2) callback_call_answered(); // TS 24.379 clause 11.1.5.2.3
   if (auto transaction = std::exchange(pre_session_reinvite_, std::nullopt)) {
     // TS 24.380 clause 9.2.2.3.6: the 200 (OK) to the re-INVITE puts the session in use; the Connect follows.
     sip_.respond(*transaction, response);
@@ -514,6 +529,11 @@ void Client::group_call_command(const std::string &cmd) {
   info.session_type = chat ? "chat" : "prearranged";
   info.request_uri = group();
   info.client_id = client_id();
+  // TS 24.379 clause 10.1.1.2.1.1 14) f) (prearranged), clause 10.1.2.2.1.1 13) f) (chat), clause 10.1.2.2.2.1 3) c)
+  // ii) E) (within the pre-established session, clause 10.1.1.2.2.1 for a prearranged call and clause 10.1.1.2.4.2 for
+  // its rejoin), clause 17.2.2.2.1 12) c) ii) (an ad hoc rejoin within the session, clause 17.2.5.2.1): the application
+  // priority the user requested.
+  request_app_priority(info);
 
   // TS 24.379 clause 10.1.1.2.1.1 step 14d and clause 10.1.2.2.1.1 step 13d: the constituent group this call on a
   // regroup is placed from, in <associated-group-id>; the function of that group passes it on to the controlling
@@ -525,7 +545,10 @@ void Client::group_call_command(const std::string &cmd) {
   if (followup_ && !followup_->reported && followup_->kind == "remote-group" && followup_->target == group())
     info.remotely_initiated_call_request = true;
   // TS 24.379 clause 10.1.2.2.1.1: a chat join may carry emergency or imminent peril.
-  if (emergency || (!chat && alerts_.contains(user()))) {
+  // TS 24.379 clause 10.1.1.2.1.1 1): with this user's own emergency alert outstanding (the MCPTT emergency state set),
+  // a group call is an emergency group call; an alert the server notifies in this user's name (another client of the
+  // user, clause 12.1.3.4) is not this client's (client_rules::own_alert_after_notice).
+  if (client_rules::group_call_emergency(emergency, chat, own_alert_initiated_)) {
     info.emergency = true;
     info.alert = false;
     emergency_state_ = true; // TS 24.379 clause 6.2.8.1.1 1): the MCPTT emergency state
@@ -538,7 +561,7 @@ void Client::group_call_command(const std::string &cmd) {
   if (with_alert) {
     try {
       require_priority_right("alert", group());
-      if (alerts_.contains(user()) || !alert_pending_.empty())
+      if (own_alert_initiated_ || !alert_pending_.empty())
         throw std::runtime_error("an emergency alert of this user is already outstanding");
       info.alert = true;
     } catch (const std::runtime_error &error) {
@@ -616,6 +639,29 @@ bool Client::calls_allowed_on(const std::string &group) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 12.1.1.1 p1 (TS 24.281 clause 11.2.1.1 p1 for MCVideo): "Upon receiving a request from the [...]
+// user to send an [...] emergency alert to the indicated [...] group shall determine whether the group document
+// contains a <list-service> element that contains a <preconfigured-group-use-only> element. If [it] exists and is set
+// to the value "true", then the [...] client: 1) should indicate to the [...] user that alerts are not allowed on the
+// indicated group; and 2) shall skip the remainder of this procedure." The indication is the status and event
+// alert_not_allowed {group, reason, service}; the request fails and nothing is sent. The group document is the one
+// calls_allowed_on() reads; one that cannot be read leaves the decision to the server (403 with warning 168, TS
+// 24.379 clause 4.4.2), so that an emergency alert is not lost to a group management server out of reach.
+void Client::require_alerts_allowed_on(const std::string &group, const char *service) {
+  bool allowed = true;
+  try {
+    allowed = calls_allowed_on(group);
+  } catch (const std::exception &) {
+    allowed = true;
+  }
+  if (allowed) return;
+  const Json refusal = {{"group", group}, {"reason", "preconfigured-group-use-only"}, {"service", service}};
+  status_["alert_not_allowed"] = refusal;
+  event("alert_not_allowed", refusal);
+  throw std::runtime_error("alerts are not allowed on the indicated group " + group);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 (e.g. clause 10.1.1.2.1.1 1) "should indicate to the MCPTT user"): a call of this user's that the client
 // did not place, with the reason: status and event last_call_failure {reason, ...details, time_ms}.
 void Client::call_failure(const std::string &reason, const Json &details) {
@@ -641,11 +687,22 @@ void Client::invite_group_call(const std::string &cmd, bool chat, McpttInfo &inf
   local_.floor_ssrc = std::exchange(reuse_floor_ssrc_, false) && previous ? previous : random_ssrc();
   local_.queueing = cfg_.at("mcptt").value("floor_queue", false);
   if (cmd == "rejoin" && session_uri_.empty()) throw std::runtime_error("no previous session identity");
+  emergency_call_granted_ = false;
   const bool adhoc_rejoin = cmd == "rejoin" && last_call_type_ == "adhoc";
+  // TS 24.379 clause 17.2.5.2.1: an ad hoc group call is rejoined within the pre-established session when one is
+  // usable (as calls are set up over it), after the check of clause 17.2.2.2.1 (first paragraph).
+  const bool adhoc_rejoin_over_pre_session = adhoc_rejoin && pre_session_usable();
+  // TS 24.379 clause 17.2.5.1.1 (on demand) and clause 17.2.5.2.1 follow clauses 17.2.2.1.1 and 17.2.2.2.1, whose
+  // first paragraph (steps 1) and 2)) skips the procedure without <allow-adhoc-group-call-support> "true".
+  if (adhoc_rejoin) require_adhoc_service_support(adhoc_rejoin_over_pre_session);
   if (adhoc_rejoin) {
     // TS 24.379 clause 17.2.5.1.1: rejoin the ad hoc session by its session identity.
     info.session_type = "adhoc";
     info.request_uri = last_call_group_;
+    // Clause 17.2.2.1.1 p3 10) c) iii) (clause 17.2.2.2.1 the same, for the REFER): "if end-to-end security needs to
+    // be established for the MCPTT adhoc group session, the <end-to-end-security> element set to "true"", as for the
+    // call's setup (adhoc_call).
+    if (protected_media()) info.end_to_end_security = true;
     info.emergency.reset();
     info.alert.reset();
     info.imminent_peril.reset();
@@ -661,28 +718,76 @@ void Client::invite_group_call(const std::string &cmd, bool chat, McpttInfo &inf
   auto parts = info_parts(info);
   // TS 24.379 clause 6.2.8.1.1 3) b): an emergency alert with the call carries the location of clause 6.2.9.1.
   const bool with_alert = info.alert == true;
-  if (with_alert) parts.push_back({mcptt_location_mime, emergency_location_xml(configured_emergency_location())});
+  if (with_alert) parts.push_back({mcptt_location_mime, emergency_alert_location_xml()});
   // TS 24.379 clauses 10.1.1.2.2.1 and 10.1.2.2.2.1: with an established pre-established session not in use (and
   // mcptt.calls_over_pre_established, by default true), the call is set up over it with a REFER.
+  if (adhoc_rejoin_over_pre_session) {
+    // Clause 17.2.5.2.1 follows clause 17.2.2.2.1, whose step 10 applies to "an MCPTT adhoc group call [originated
+    // while] the MCPTT emergency state is already set": clause 6.2.8.1.21 (<adhoc-emergency-ind> "true", MEAGC 2 and
+    // MEAG 4, the emergency Resource-Priority). The emergency state is the user's (annex G.1); the call's own states
+    // were reset when it was left (clause 6.2.8.1.27).
+    std::vector<SipHeader> rejoin_headers;
+    adhoc_priority_ = "normal";
+    if (emergency_state_) {
+      info.adhoc_emergency = true;
+      McpttInfo level;
+      level.emergency = true;
+      rejoin_headers = priority_headers(level);
+      adhoc_priority_ = "emergency";
+      adhoc_states_ = client_rules::adhoc_priority_requested({}, "emergency");
+    }
+    invite_with_implicit(false, true, [&] { dialog_ = adhoc_pre_session_rejoin(info, rejoin_headers); });
+    status_["last_call_failure"] = nullptr;
+    status_["call_state"] = "calling";
+    return;
+  }
+  // TS 24.379 clause 10.1.1.2.4.2: "Upon receiving a request from an MCPTT user to rejoin an ongoing MCPTT call within
+  // the pre-established session", the REFER whose Refer-To is the MCPTT session identity to rejoin (as calls are set
+  // up over a usable session, clause 10.1.1.2.2.1). A chat group call is joined, not rejoined (clause 10.1.2.2.2.1):
+  // its "rejoin" stays the on-demand one of clause 10.1.1.2.4.1.
+  if (cmd == "rejoin" && !adhoc_rejoin && last_call_type_ != "chat" && pre_session_usable()) {
+    invite_with_implicit(false, true, [&] { dialog_ = pre_session_rejoin(info, headers); });
+    status_["last_call_failure"] = nullptr;
+    status_["call_state"] = "calling";
+    return;
+  }
   if (cmd != "rejoin" && !adhoc_rejoin && pre_session_usable()) {
     invite_with_implicit(implicit.requested, true, [&] {
       dialog_ = pre_session_refer_call({info.request_uri}, with_talking_location(parts, implicit.requested),
                                        refer_accept_contacts(), headers, local_.implicit_request);
     });
+    // TS 24.379 clause 6.2.8.1.16 (clauses 10.1.1.2.2.1, 10.1.2.2.2.1): the REFER of an emergency ("MEGC 2") or
+    // imminent peril ("MIGC 2") call; its alert "MEA 2: emergency-alert-confirm-pending" (clause 6.2.8.1.1 3)) until
+    // the participating function's re-INVITE for it.
+    pre_refer_priority_ = info.emergency == true ? "emergency" : info.imminent_peril == true ? "imminent" : "";
+    if (with_alert) {
+      alert_pending_ = "call";
+      alert_pending_group_ = info.request_uri;
+    }
     status_["last_call_failure"] = nullptr;
     status_["call_state"] = "calling";
     return;
   }
   const bool emergency_request = info.emergency == true, imminent_request = info.imminent_peril == true;
+  const bool remotely_initiated = info.remotely_initiated_call_request == true;
   invite_with_implicit(implicit.requested, true, [&] {
     dialog_ = sip_.invite(
         cmd == "rejoin" ? session_uri_ : service(), offer_media(), with_talking_location(parts, implicit.requested),
-        [this, emergency_request, imminent_request](const SipResponse &response) {
+        [this, emergency_request, imminent_request, remotely_initiated,
+         group = info.request_uri](const SipResponse &response) {
           // TS 24.379 clauses 6.2.8.1.4 and 6.2.8.1.5: the alert sent with the call is initiated ("MEA 3") on a 2xx,
           // and back to "MEA 1: no-alert" on a refusal.
-          if (response.status_code >= 200 && alert_pending_ == "call") {
+          // TS 24.379 clause 6.2.8.1.4 1) b): a 2xx with warning 149 (the SIP INFO request of clause 6.2.8.1.13
+          // pending) leaves the alert "MEA 2"; the INFO settles it (priority_notice).
+          if (emergency_request && response.status_code >= 200 && response.status_code < 300)
+            emergency_call_granted_ = true; // clause 6.2.8.1.4 1) c): "MEGC 3: emergency-call-granted"
+          if (response.status_code >= 200 && alert_pending_ == "call" &&
+              !(response.status_code < 300 && info_pending(response))) {
             alert_pending_.clear();
-            if (response.status_code < 300) alerts_.insert(user());
+            if (response.status_code < 300) {
+              alerts_.insert(user());
+              own_alert_initiated_ = true;
+            }
           }
           if (response.status_code >= 200 && response.status_code < 300) {
             remember_session(response.headers);
@@ -706,6 +811,16 @@ void Client::invite_group_call(const std::string &cmd, bool chat, McpttInfo &inf
             status_["last_call_failure"] = {{"status", response.status_code},
                                             {"warning", std::string(get_header(response.headers, "Warning"))}};
             failure("call setup: " + std::to_string(response.status_code));
+          }
+          // TS 24.379 clause 10.1.1.2.1.1 p5: a 403 "120 user is not affiliated to this group" to the INVITE sent with
+          // <remotely-initiated-call-request-ind> "true": the affiliation (1)), whose outcome decides whether the
+          // session is initiated again (4)) or the rest skipped (2) A), 3) B)); the remotely initiated call's outcome
+          // waits for it (remote_call_affiliate).
+          if (response.status_code == 403 && remotely_initiated && followup_ && !followup_->reported &&
+              followup_->kind == "remote-group" &&
+              client_rules::has_warning(get_header(response.headers, "Warning"), 120)) {
+            schedule([this, group] { remote_call_affiliate(group); });
+            return;
           }
           // TS 24.379 clause 10.1.5.2.2: report the outcome of a remotely initiated group call.
           if (response.status_code >= 200 && followup_ && followup_->kind == "remote-group")
@@ -858,6 +973,12 @@ void Client::monitor_command(const std::string &cmd) {
   if (groups.size() > 16) throw std::runtime_error("at most 16 groups are monitored");
   if (selected_priority_ && std::find(groups.begin(), groups.end(), call_group_) == groups.end())
     throw std::runtime_error("the call's group stays monitored until the call ends");
+  // TS 24.379 clause 9.2.1.2 (third paragraph): a monitored group left out is a manual de-affiliation, suppressed for a
+  // group a rule affiliated while its manual de-affiliation is locked.
+  std::vector<std::string> dropped;
+  for (const auto &monitored : monitored_groups_)
+    if (std::find(groups.begin(), groups.end(), monitored) == groups.end()) dropped.push_back(monitored);
+  check_manual_deaffiliation(dropped);
   monitored_groups_ = groups;
   for (auto entry = monitored_state_.begin(); entry != monitored_state_.end();)
     entry = std::find(groups.begin(), groups.end(), entry.key()) == groups.end() ? monitored_state_.erase(entry)

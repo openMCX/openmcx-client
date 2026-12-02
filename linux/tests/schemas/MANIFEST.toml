@@ -1,0 +1,253 @@
+# The XML schemas the verifier validates the UE's XML bodies against (mcvc/xsd.py), with their sources and pins.
+#
+# Every file is pinned by file_sha256 (tests/test_xsd.py fails when a file changes without its pin).
+# A 3GPP file is the schema block number `block` of the clause text of TS <spec> V<version> clause <clause>, as the
+# spec graph DB holds it, pinned by clause_sha256 (the SHA-256 of that whole clause text): a spec update shows as a
+# changed clause hash (tests/test_xsd.py, skipped without the DB; tools/xsd-vendor.py check / extract).
+# An IETF file is the schema of section `section` of the RFC at `url`, a W3C file the file at `url`, an OMA file the
+# OMA's published file (its notices kept); source_sha256 pins the downloaded document.
+# The files are verbatim. The corrections a schema needs to compile are in corrections.toml (applied when the
+# schema is loaded) and listed in SPEC_DEFECTS.md.
+#
+# Licences: 3GPP schemas are reproduced from the 3GPP Technical Specifications (copyright the 3GPP Organizational
+# Partners; ETSI publication) for testing conformance to those specifications. IETF schemas are code components of
+# the RFCs, available under the IETF Trust Legal Provisions (https://trustee.ietf.org/license-info). W3C schemas are
+# under the W3C Software License, as their headers say. OMA schemas carry the OMA use agreement in their headers
+# (copies allowed with the notices retained).
+
+[[schema]]
+file = "24.379/F.1.2.xsd"
+namespace = "urn:3gpp:ns:mcpttInfo:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.1.2"
+block = 1
+clause_sha256 = "0c5e4e71769f0421d44d9bf534058f2c3dab932b7073052e977fa0416de62139"
+file_sha256 = "20fb0e2b5296ac01fa7a28a033029aa4ab5b1fc059b53258d370cc4746751f82"
+
+[[schema]]
+file = "24.379/F.3.2.xsd"
+namespace = "urn:3gpp:ns:mcpttLocationInfo:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.3.2"
+block = 1
+clause_sha256 = "3b598ad9af4459b25b5c5723697a5929a26eee0865ac388ec42255f0fb1b32bf"
+file_sha256 = "50742015734d8311df64b7f6fd447c1eaf797e0a857368b85c796bb9d87a09c8"
+
+[[schema]]
+file = "24.379/F.4.2.xsd"
+namespace = "urn:3gpp:ns:affiliationCommand:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.4.2"
+block = 1
+clause_sha256 = "a784fa0359b5734dc73ce0639c69bf04128719997f828a506dd91060b53f9d39"
+file_sha256 = "59a2b3cc092035340f045eb3f1ad005d6919f6efe5ce89f7691ebd2321ee7c1b"
+
+[[schema]]
+file = "24.379/F.5.2.xsd"
+namespace = "urn:3gpp:ns:mcpttFloorRequest:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.5.2"
+block = 1
+clause_sha256 = "3f377278a4dbaf83e09c8cf92250f3c745913391c0bbf3a1546fd6b0545d5a29"
+file_sha256 = "cba5a7c650638716a9f1d72be200606e3ea7bed6e29b73ac3d9f2e82c79afc53"
+
+[[schema]]
+file = "24.379/F.6.2.xsd"
+namespace = "urn:3gpp:ns:mcpttSignedDoc:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.6.2"
+block = 1
+clause_sha256 = "36e2a9132951929611bd2c39760de391e219172b7a0e6a71379e82f7bde65fd6"
+file_sha256 = "e275b1b10cef869889097731831759c244c17cba411e085e912b405d789b6d41"
+
+[[schema]]
+file = "24.379/mcxcommonregroup.xsd"
+included_by = "24.379/F.7.2.xsd"
+namespace = "urn:3gpp:ns:preconfiguredRegroup:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.7.2"
+block = 1
+clause_sha256 = "0c468c6cdd7673009aea760800295eb0d8e2ad23e92f5271e7ee7c0a9c5a0340"
+file_sha256 = "381f0fe4510cec2a6cbcc43dcae2024536b5051ce06baec5cd3a65e3042c1c57"
+
+[[schema]]
+file = "24.379/F.7.2.xsd"
+namespace = "urn:3gpp:ns:preconfiguredRegroup:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "F.7.2"
+block = 2
+clause_sha256 = "0c468c6cdd7673009aea760800295eb0d8e2ad23e92f5271e7ee7c0a9c5a0340"
+file_sha256 = "04cf8109042de0ac372e2fc73b4de6ff2298d98f0d905945efa841757952761b"
+
+[[schema]]
+file = "24.379/7.4.1.2.2.xsd"
+namespace = "urn:3gpp:mcsSettings:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "7.4.1.2.2"
+block = 1
+clause_sha256 = "ea8e3d8554ea5ac731030f526df782ac332b21db071eedd7597a4721c4e897da"
+file_sha256 = "51b3e468550f2a299f18e032cfaf562de50613fc5264bacc4978c9801028b997"
+
+[[schema]]
+file = "24.379/9.3.1.2.xsd"
+namespace = "urn:3gpp:ns:mcpttPresInfo:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "9.3.1.2"
+block = 1
+clause_sha256 = "8ccd6612b58223b9e5f3e9b4cff3fa49c073de06f395d1b5fb8af7501daaf94e"
+file_sha256 = "457ba11c6edbf70a0b3eeaf91323b8574ba8ae1faf6d826891a269631118d01b"
+
+[[schema]]
+file = "24.379/9A.3.1.2.xsd"
+namespace = "urn:3gpp:ns:mcpttPresInfoFA:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "9A.3.1.2"
+block = 1
+clause_sha256 = "9cb4487ec1c68d881b3d5920c678f89190bbd9163d02b4af2b80a011d5c1ee6f"
+file_sha256 = "078f82b869fac9cc59d2f308f98eeec42fda5cd95fe18bea8b20a0dac354812d"
+
+[[schema]]
+file = "24.379/17.5.2.xsd"
+namespace = "urn:3gpp:ns:mcpttResLists:1.0"
+spec = "24.379"
+version = "19.7.0"
+clause = "17.5.2"
+block = 1
+clause_sha256 = "3d7606d2112e4f61117d5a4068fbcdf3f76522fbc83fdc6ca1b9ef70bc02abe6"
+file_sha256 = "200988d126dd972e672e5de36f77f928735e43a9e1a9a5256eecabdf1941dff5"
+
+[[schema]]
+file = "24.481/7.2.4.2.xsd"
+namespace = "urn:3gpp:ns:mcpttGroupInfo:1.0"
+spec = "24.481"
+version = "19.3.0"
+clause = "7.2.4.2"
+block = 1
+clause_sha256 = "e7ac7231c486d77d73b2bd1e878b37b8769ea409bd93dc8b0cd2acf99a2c48fa"
+file_sha256 = "6738e9c39532ada6b1e0e3f1fb307b5c2077706929360e4fe95eb5344cdbc024"
+
+[[schema]]
+file = "24.481/7.3.3.xsd"
+namespace = "urn:3gpp:ns:mcpttGMOP:1.0"
+spec = "24.481"
+version = "19.3.0"
+clause = "7.3.3"
+block = 1
+clause_sha256 = "137b81a2edf561781379ff31ec94be66767f1304b52256379e28cc4eea60a111"
+file_sha256 = "8c3359b0e8af230e7238f7969c911715efb2363c1cabf01da55f496c27a70c96"
+
+[[schema]]
+file = "24.481/7.7.4.2.xsd"
+namespace = "urn:3gpp:ns:mcpttGKTP:1.0"
+spec = "24.481"
+version = "19.3.0"
+clause = "7.7.4.2"
+block = 1
+clause_sha256 = "c2bf91a635f514576c055c0716a68cee43b5dc5fd821864480ba4e00825c8627"
+file_sha256 = "9971d29804e8e870826b75667d378831407f9b01b0799bbe7edab231e446f5e9"
+
+[[schema]]
+file = "ietf/rfc4826-resource-lists.xsd"
+namespace = "urn:ietf:params:xml:ns:resource-lists"
+origin = "ietf"
+url = "https://www.rfc-editor.org/rfc/rfc4826.txt"
+section = "3.2.  Schema"
+source_sha256 = "cc6bd28e116663eb8d60cb606c1715ebc3787f8b1359a16005f62eb215c0a04b"
+file_sha256 = "23d31537a5c788873280a80e12ac56b3009861602ef150f9f7d810731d0c247a"
+
+[[schema]]
+file = "ietf/rfc4661-simple-filter.xsd"
+namespace = "urn:ietf:params:xml:ns:simple-filter"
+origin = "ietf"
+url = "https://www.rfc-editor.org/rfc/rfc4661.txt"
+section = "7.  XML Schema for Filter Criteria"
+source_sha256 = "85d89efcb4e8585b6bbfc3b2b76430956eda58225c5b436b3652a65030c233eb"
+file_sha256 = "9c99c6f22946256fe82d4f7c213a0672e5060c59ae8189336f9d716e24b93cd4"
+
+[[schema]]
+file = "ietf/rfc3863-pidf.xsd"
+namespace = "urn:ietf:params:xml:ns:pidf"
+origin = "ietf"
+url = "https://www.rfc-editor.org/rfc/rfc3863.txt"
+section = "4.4.  XML Schema Definitions"
+source_sha256 = "b39126eb25230333c453e62fceb865754bc2f939641763e598f11e87e7c9997f"
+file_sha256 = "e36c3a7be70f850a6458cffa484554da924f27f9ded72542072075b707c07c63"
+
+[[schema]]
+file = "ietf/rfc4354-poc-settings.xsd"
+namespace = "urn:oma:params:xml:ns:poc:poc-settings"
+origin = "ietf"
+url = "https://www.rfc-editor.org/rfc/rfc4354.txt"
+section = "6.1.  XML Schema"
+source_sha256 = "9c491f8a5dfba162ebcbdba7d1121d178c6117fdab7fafd1dda9f3e44f7dfd1a"
+file_sha256 = "dc6cbdbb83b198810a8f780b10f99b8db90c105b2951dd17507d830e91d9cea0"
+
+[[schema]]
+file = "ietf/rfc4745-common-policy.xsd"
+namespace = "urn:ietf:params:xml:ns:common-policy"
+origin = "ietf"
+url = "https://www.rfc-editor.org/rfc/rfc4745.txt"
+section = "13.  XML Schema Definition"
+source_sha256 = "d7b342927766535e6664365d632ae045ee86a10f7c6703ad4f08abfcff68a393"
+file_sha256 = "c7bd814f8727cf66398006b6815fdd234fcbefd589142d9bb03a47e4b3c0b808"
+
+[[schema]]
+file = "w3c/xenc-schema.xsd"
+namespace = "http://www.w3.org/2001/04/xmlenc#"
+origin = "w3c"
+url = "https://www.w3.org/TR/xmlenc-core/xenc-schema.xsd"
+source_sha256 = "c5301a890b0265a705f0806269aa37345aa47d7245a78900b941af65290b16fa"
+file_sha256 = "c5301a890b0265a705f0806269aa37345aa47d7245a78900b941af65290b16fa"
+
+[[schema]]
+file = "w3c/xmldsig-core-schema.xsd"
+namespace = "http://www.w3.org/2000/09/xmldsig#"
+origin = "w3c"
+url = "https://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd"
+source_sha256 = "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d"
+file_sha256 = "d102ad3df7664c307e0c2c776ba4a90513b1969974d8a940bae1a77f9f21e15d"
+
+[[schema]]
+file = "w3c/xml.xsd"
+namespace = "http://www.w3.org/XML/1998/namespace"
+origin = "w3c"
+url = "https://www.w3.org/2001/xml.xsd"
+source_sha256 = "61960fb3131e38022caad5360e2f33a3382578ab3c80cd58bd74320ede61b20c"
+file_sha256 = "61960fb3131e38022caad5360e2f33a3382578ab3c80cd58bd74320ede61b20c"
+
+[[schema]]
+file = "oma/poc_listService-v1_0.xsd"
+namespace = "urn:oma:xml:poc:list-service"
+origin = "oma"
+url = "http://www.openmobilealliance.org/tech/profiles/poc_listService-v1_0.xsd"
+copied_from = "openmcx-server services/internal/common/schemas/poc_listService-v1_0.xsd (OMA-SUP-XSD_poc_listService-V1_0_2-20090922-A)"
+source_sha256 = "69434e93d687e3ba80309ed8d0d54ebde08daea4738c0f0136224518e3712a82"
+file_sha256 = "69434e93d687e3ba80309ed8d0d54ebde08daea4738c0f0136224518e3712a82"
+
+[[schema]]
+file = "oma/xdm_extensions-v1_0.xsd"
+namespace = "urn:oma:xml:xdm:extensions"
+origin = "oma"
+url = "http://www.openmobilealliance.org/tech/profiles/xdm_extensions-v1_0.xsd"
+copied_from = "openmcx-server services/internal/common/schemas/xdm_extensions-v1_0.xsd"
+source_sha256 = "61fe49694a8ae11effba586f3bacfab823e33648ac9a0b66f35b1c0010554d09"
+file_sha256 = "61fe49694a8ae11effba586f3bacfab823e33648ac9a0b66f35b1c0010554d09"
+
+[[schema]]
+file = "oma/xdm_rsrclst_uriusage-V1_0.xsd"
+namespace = "urn:oma:xml:xdm:resource-list:oma-uriusage"
+origin = "oma"
+url = "http://www.openmobilealliance.org/tech/profiles/xdm_rsrclst_uriusage-V1_0.xsd"
+copied_from = "openmcx-server services/internal/common/schemas/xdm_rsrclst_uriusage-V1_0.xsd"
+source_sha256 = "c1c4227d96afc615bb50985c6f9dd9d06eddd682bce599e27a386a08a9d6d2d2"
+file_sha256 = "c1c4227d96afc615bb50985c6f9dd9d06eddd682bce599e27a386a08a9d6d2d2"

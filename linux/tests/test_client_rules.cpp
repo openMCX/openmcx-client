@@ -30,6 +30,26 @@ void check(bool ok, const char *what) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 annex F.1.2 (<user-requested-priority>, xs:nonNegativeInteger) and clauses 10.1.1.2.1.1 14) f), 17.2.2.2.1
+// 12) c) ii) and the like ("the user provided value"): the value of the "app-priority" command.
+void test_application_priority() {
+  using mcx::client_rules::application_priority;
+  check(application_priority("0") == 0u, "app-priority 0");
+  check(application_priority("15") == 15u, "app-priority 15");
+  check(application_priority("999999999") == 999999999u, "app-priority, nine digits");
+  check(!application_priority("none"), "app-priority none: no request");
+  for (const char *bad : {"", "-1", "+3", "1.5", "x", "1234567890", " 3"}) {
+    bool thrown = false;
+    try {
+      (void)application_priority(bad);
+    } catch (const std::invalid_argument &) {
+      thrown = true;
+    }
+    check(thrown, "app-priority: not a non-negative integer of at most nine digits, refused");
+  }
+}
+
+//------------------------------------------------------------------------------
 // The part of an SDS or FD NOTIFICATION message the notifier rule reads.
 struct Notice {
   std::optional<std::string> sender;
@@ -749,7 +769,159 @@ void test_extension_controller_psi() {
   check(extension_controller_psi(false, "", psi).empty(), "a release without a stored PSI carries none either");
 }
 
+//------------------------------------------------------------------------------
+// TS 24.379 annex G.5 with clauses 12.1.1.3 1), 2) b) and 10.1.1.2.1.1 1), 2): the client's own emergency alert, and
+// whether a group call is an emergency group call.
+void test_own_alert() {
+  using mcx::client_rules::group_call_emergency;
+  using mcx::client_rules::own_alert_after_notice;
+  const std::string me = "sip:alice.mcptt@example.org", other = "sip:bob.mcptt@example.org";
+  // a notice of an alert in this user's name (another client of the user, or kept by the server, clause 12.1.3.4)
+  check(!own_alert_after_notice(false, true, std::nullopt, me, me), "12.1.1.3 1): a notice in our name is only shown");
+  check(!own_alert_after_notice(false, true, true, me, me), "12.1.1.3 1), 3): nor with <emergency-ind> true");
+  check(own_alert_after_notice(true, true, std::nullopt, other, me), "another user's alert leaves ours");
+  check(!own_alert_after_notice(true, false, std::nullopt, me, me), "12.1.1.3 2) b): our alert cancelled: MEA 1");
+  check(own_alert_after_notice(true, false, std::nullopt, other, me), "another user's alert cancelled leaves ours");
+  check(own_alert_after_notice(true, false, true, me, me), "<alert-ind> false with <emergency-ind> true: kept");
+  check(own_alert_after_notice(true, std::nullopt, false, me, me), "no <alert-ind>: kept");
+  // 10.1.1.2.1.1 1): requested, or the MCPTT emergency state set by our own outstanding alert; else 2) imminent peril
+  check(group_call_emergency(true, false, false) && group_call_emergency(true, true, false), "requested emergency");
+  check(group_call_emergency(false, false, true), "10.1.1.2.1.1 1): our own alert outstanding: emergency");
+  check(!group_call_emergency(false, false, false), "10.1.1.2.1.1 2): no own alert: imminent peril or normal call");
+  check(!group_call_emergency(false, true, true), "a chat join stays as requested");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 12.1.1.3 2) b) with annex G.1 / G.5: the user's own alert cancelled by an authorised user, another
+// user's alert cancelled, and the receipt of the user's own cancel (clause 12.1.1.2 1)).
+void test_alert_notice_effect() {
+  using mcx::client_rules::alert_notice_effect;
+  const std::string me = "sip:alice.mcptt@example.org", other = "sip:bob.mcptt@example.org",
+                    dispatcher = "sip:dispatch.mcptt@example.org";
+  // our alert (MEA 3) cancelled by the dispatcher: <alert-ind> false, <originated-by> us, from the dispatcher
+  auto e = alert_notice_effect(true, false, std::nullopt, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other,
+        "12.1.1.3 2) b), G.1: authorised cancel of our alert: MEA 1, MCPTT emergency state cleared, user told");
+  e = alert_notice_effect(true, false, false, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other, "2) b) with <emergency-ind> false (2) c))");
+  e = alert_notice_effect(true, false, true, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other, "2) b) whatever <emergency-ind> says");
+  // no alert of ours outstanding: nothing to clear (the MCPTT emergency state is not the alert's)
+  e = alert_notice_effect(false, false, std::nullopt, false, me, dispatcher, me);
+  check(!e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "no own alert: the emergency state stays");
+  // another user's alert cancelled: ours and our emergency state stay
+  e = alert_notice_effect(true, false, std::nullopt, false, other, dispatcher, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "another user's alert cancelled: ours kept");
+  e = alert_notice_effect(true, false, false, false, other, dispatcher, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "... also with <emergency-ind> false");
+  e = alert_notice_effect(true, false, std::nullopt, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "... without <originated-by> (originator B)");
+  // the receipt of our own cancel (12.1.1.2 1)): MEA 1 and the MCPTT emergency state cleared; not a third party's
+  e = alert_notice_effect(true, false, std::nullopt, true, "", me, me);
+  check(!e.own_alert && e.clear_emergency && !e.cancelled_by_other, "12.1.1.2 1) a), b): our own cancel");
+  e = alert_notice_effect(true, false, std::nullopt, true, me, me, me);
+  check(!e.own_alert && e.clear_emergency && !e.cancelled_by_other, "... naming ourselves in <originated-by>");
+  // notices of alerts in progress never touch our state (P.3.5)
+  e = alert_notice_effect(false, true, std::nullopt, false, "", me, me);
+  check(!e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "12.1.1.3 1): a notice in our name only shown");
+  e = alert_notice_effect(true, true, std::nullopt, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "another user's alert leaves ours");
+  e = alert_notice_effect(true, std::nullopt, false, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "no <alert-ind>: kept");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request with a <release-reason> in the pre-established session's dialog.
+void test_ambient_release_info() {
+  using mcx::client_rules::ambient_release_info;
+  const std::string reason = "call-request-for-listened-to-client";
+  check(!ambient_release_info("", reason, "listening"), "11.1.6.2.2.4: an INFO without the g.3gpp.mcptt-info package");
+  check(!ambient_release_info("g.3gpp.mcvideo-info", reason, "listening"), "11.1.6.2.2.4: another Info-Package");
+  check(!ambient_release_info("g.3gpp.mcptt-info", "", "listening"), "11.1.6.2.2.4: no <release-reason>");
+  const auto listening = ambient_release_info("g.3gpp.mcptt-info", reason, "listening");
+  check(listening && listening->status == 200, "11.1.6.2.2.4 3): 200 (OK) to the listening user's INFO");
+  check(listening && listening->indicate, "11.1.6.2.2.4 2): the listening user is told the call is being terminated");
+  check(listening && listening->keep_reason, "11.1.6.2.2.4 4): the reason kept for clause 11.1.6.2.2.5");
+  const auto listened_to = ambient_release_info("g.3gpp.mcptt-info", reason, "listened-to");
+  check(listened_to && listened_to->status == 200, "11.1.6.2.2.4 3): 200 (OK) to the listened-to user's INFO");
+  check(
+      listened_to && !listened_to->indicate,
+      "TS 24.379 11.1.6.2.2.4 p1 1): the listened-to user's INFO with a <release-reason>: no indication that the call "
+      "is being terminated");
+  check(listened_to && listened_to->keep_reason, "11.1.6.2.2.4 4): the listened-to user's reason kept");
+  const auto no_call = ambient_release_info("g.3gpp.mcptt-info", "administrator-action", "");
+  check(no_call && no_call->status == 200 && !no_call->indicate && !no_call->keep_reason,
+        "11.1.6.2.2.4 3): 200 (OK) without an ambient call over the session, nothing else");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 6.2.8.1.21 to 6.2.8.1.27: the priority ad hoc group call states (annex G.14 to G.18).
+void test_adhoc_priority_states() {
+  using mcx::client_rules::AdhocPriorityStates;
+  using namespace mcx::client_rules;
+  const auto emergency = adhoc_priority_requested({}, "emergency");
+  check(emergency.meagc == 2 && emergency.meag == 4, "6.2.8.1.21 3), 4): MEAGC 2, MEAG 4");
+  const auto imminent = adhoc_priority_requested({}, "imminent");
+  check(imminent.miagc == 2 && imminent.miag == 4, "6.2.8.1.25 1)b), c): MIAGC 2, MIAG 4");
+  check(adhoc_priority_requested({1, 2, 1, 1}, "imminent").miagc == 1,
+        "6.2.8.1.25 1): not in MEAG 1 (the group in an emergency): no imminent peril request");
+  check(adhoc_priority_requested({}, "normal") == AdhocPriorityStates{}, "a normal call leaves the states");
+  // 6.2.8.1.26: the re-INVITE in the pre-established session
+  auto s = adhoc_pre_priority_reinvite(emergency, std::nullopt, std::nullopt);
+  check(s.meag == 2 && s.meagc == 3, "6.2.8.1.26 1)a)i), ii): no indications: MEAG 2, MEAGC 3");
+  s = adhoc_pre_priority_reinvite(emergency, true, std::nullopt);
+  check(s.meag == 2 && s.meagc == 3, "6.2.8.1.26 1)a): <adhoc-emergency-ind> \"true\": MEAG 2, MEAGC 3");
+  s = adhoc_pre_priority_reinvite(emergency, false, std::nullopt);
+  check(s == emergency, "6.2.8.1.26 1)a): <adhoc-emergency-ind> \"false\" grants nothing");
+  s = adhoc_pre_priority_reinvite(emergency, true, false);
+  check(s == emergency, "6.2.8.1.26 1)a): an <imminentperil-ind> present grants nothing");
+  s = adhoc_pre_priority_reinvite(imminent, std::nullopt, std::nullopt);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.26 2)a)i), ii): no <imminentperil-ind>: MIAGC 3, MIAG 2");
+  s = adhoc_pre_priority_reinvite(imminent, std::nullopt, true);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.26 2)a): <imminentperil-ind> \"true\": MIAGC 3, MIAG 2");
+  s = adhoc_pre_priority_reinvite(imminent, true, false);
+  check(s.meag == 2 && s.miagc == 1 && s.miag == 1,
+        "6.2.8.1.26 2)b): <imminentperil-ind> \"false\", <adhoc-emergency-ind> \"true\": MEAG 2 (denied: MIAGC 1)");
+  check(adhoc_pre_priority_reinvite({}, true, true) == AdhocPriorityStates{},
+        "6.2.8.1.26: no request outstanding, no change");
+  // 6.2.8.1.22 (on demand) and 6.2.8.1.23
+  s = adhoc_priority_granted(emergency);
+  check(s.meag == 2 && s.meagc == 3 && s.miagc == 1 && s.miag == 1, "6.2.8.1.22 1)a) to c)");
+  s = adhoc_priority_granted(imminent);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.22 2)a), b)");
+  check(adhoc_priority_refused(emergency) == AdhocPriorityStates{}, "6.2.8.1.23 1)a), b): MEAGC 1, MEAG 1");
+  check(adhoc_priority_refused(imminent) == AdhocPriorityStates{}, "6.2.8.1.23 2)a), b): MIAG 1, MIAGC 1");
+  // 6.2.8.1.27
+  check(adhoc_priority_released(emergency) == AdhocPriorityStates{}, "6.2.8.1.27 1)a), b)");
+  check(adhoc_priority_released(imminent) == AdhocPriorityStates{}, "6.2.8.1.27 2)a), b)");
+  check(adhoc_priority_released(adhoc_pre_priority_reinvite(emergency, std::nullopt, std::nullopt)) ==
+            AdhocPriorityStates{},
+        "6.2.8.1.27 3)a), b): a granted emergency call: MEAG 1, MEAGC 1");
+  check(adhoc_priority_released(adhoc_pre_priority_reinvite(imminent, std::nullopt, std::nullopt)) ==
+            AdhocPriorityStates{},
+        "6.2.8.1.27 4)a), b): a granted imminent peril call: MIAG 1, MIAGC 1");
+  check(meagc_name(3) == "MEAGC 3: emergency-call-granted" && miag_name(4) == "MIAG 4: confirm-pending",
+        "annex G.14, G.18: the state names");
+  // 17.2.2.2.1 first paragraph
+  check(!adhoc_service_allows(std::nullopt, "service-config"), "17.2.2.2.1: no service configuration read: not allowed");
+  check(!adhoc_service_allows(false, "service-config"), "17.2.2.2.1: <allow-adhoc-group-call-support> absent or false");
+  check(adhoc_service_allows(true, "service-config"), "17.2.2.2.1: <allow-adhoc-group-call-support> \"true\"");
+  check(adhoc_service_allows(false, "assume"), "mcptt.adhoc_support \"assume\" (lab aid)");
+  // 17.2.2.2.1 2xx steps 1, 2 with 17.3.2.2.1 2xx steps 1 to 3: the Connect before the REFER's 2xx (as the
+  // participating function sends them) and the other way round: the security check once, on the second arrival.
+  AdhocPreSessionSetup connect_first;
+  check(!adhoc_setup_connected(connect_first), "17.3.2.2.1: the Connect first: the check waits for the 2xx");
+  check(adhoc_setup_answered(connect_first), "17.2.2.2.1 2xx step 2: the 2xx after the Connect: check now");
+  check(!adhoc_setup_answered(connect_first) && !adhoc_setup_connected(connect_first), "checked once");
+  AdhocPreSessionSetup answer_first;
+  check(!adhoc_setup_answered(answer_first), "the 2xx first: the check waits for the Connect");
+  check(adhoc_setup_connected(answer_first), "the Connect after the 2xx: check now");
+}
+
 int main() {
+  test_application_priority();
+  test_alert_notice_effect();
+  test_own_alert();
   test_call_floor_ssrcs();
   test_floor_multiplexing();
   test_call_key_group();
@@ -776,6 +948,8 @@ int main() {
   test_sds_payloads();
   test_pre_established_parts();
   test_pre_priority_states();
+  test_adhoc_priority_states();
+  test_ambient_release_info();
   test_extension_controller_psi();
   if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
   return failures ? 1 : 0;

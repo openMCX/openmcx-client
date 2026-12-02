@@ -159,18 +159,7 @@ std::pair<std::string, std::string> Client::affiliation_subscribe_body() {
   info.request_uri = user();
   info.client_id = client_id();
   auto parts = info_parts(info);
-  parts.push_back(
-      {"application/simple-filter+xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                                        "<filter-set xmlns=\"urn:ietf:params:xml:ns:simple-filter\"><ns-bindings>"
-                                        "<ns-binding prefix=\"pidf\" urn=\"urn:ietf:params:xml:ns:pidf\"/>"
-                                        "<ns-binding prefix=\"mcpttPI10\" urn=\"urn:3gpp:ns:mcpttPresInfo:1.0\"/>"
-                                        "</ns-bindings><filter id=\"" +
-                                            random_id().substr(0, 12) +
-                                            "\"><what><include>"
-                                            "//pidf:presence/pidf:tuple[@id=&quot;" +
-                                            xml_escape(client_id()) +
-                                            "&quot;]"
-                                            "</include></what></filter></filter-set>"});
+  parts.push_back({"application/simple-filter+xml", client_filter_xml(mcptt_service)});
   auto boundary = "mcx-" + random_id();
   return {"multipart/mixed; boundary=" + boundary, multipart_body(parts, boundary)};
 }
@@ -322,19 +311,22 @@ void Client::next_register() {
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.1.3: the affiliation status determination procedure: SUBSCRIBE to this user's affiliation
-// status, Expires 4294967295 (step 4). The initial subscription is followed by the key subscriptions.
-void Client::subscribe_affiliation(bool initial) {
+// status, Expires 4294967295 (step 4). The initial subscription is followed by the key subscriptions. granted, when
+// given, learns whether the subscription was granted (clause 10.1.4.2.2 step 1 b) waits for it).
+void Client::subscribe_affiliation(bool initial, std::function<void(bool)> granted) {
   auto [type, body] = affiliation_subscribe_body();
   subscription_ = sip_.subscribe(
       service(), "presence", 4294967295u, {{"P-Preferred-Service", mcptt_icsi}, {"Accept", "application/pidf+xml"}},
-      [this, initial](const SipResponse &response) {
+      [this, initial, granted = std::move(granted)](const SipResponse &response) {
         if (response.status_code < 200) return;
         if (response.status_code != 200) {
           failure("affiliation subscription: " + std::to_string(response.status_code));
+          if (granted) granted(false);
           return;
         }
         subscription_granted(response, subscription_expires_, subscription_refresh_at_);
         if (initial) schedule([this] { subscribe_keys(); });
+        if (granted) granted(true);
       },
       type, body);
 }
@@ -399,12 +391,22 @@ void Client::refresh_affiliation_subscription(bool mcvideo) {
 // PUBLISH (presence).
 void Client::affiliate() {
   if (!desired_affiliation_ || !authorized_ || group().empty()) return;
+  const auto previous_pid = mcptt_sent_pid_;
   auto [type, body] = publish_body(true);
+  // TS 24.379 clause 10.1.4.2.2 step 1 c): the PUBLISH of step 1 a) sent anew (after a 412, RFC 3903 section 5) has a
+  // new <p-id>; the NOTIFY a remote group selection waits for names that one.
+  if (auto &pending = mcptt_procedures_.selection_pending;
+      pending.is_object() && !previous_pid.empty() && pending.value("p_id", std::string{}) == previous_pid)
+    pending["p_id"] = mcptt_sent_pid_;
+  // TS 24.379 clause 10.1.1.2.1.1 p5 3): the same for the affiliation a remotely initiated call refused 403 "120"
+  // waits for.
+  if (remote_call_affiliation_ && !previous_pid.empty() && remote_call_affiliation_->p_id == previous_pid)
+    remote_call_affiliation_->p_id = mcptt_sent_pid_;
   // TS 24.379 clause 9.2.1.2: the MCPTT ICSI in P-Preferred-Service, as for every MCPTT PUBLISH.
   std::vector<SipHeader> headers{{"P-Preferred-Service", mcptt_icsi}, {"Event", "presence"}, {"Expires", "4294967295"}};
   const bool refresh = !affiliation_etag_.empty();
   if (refresh) headers.push_back({"SIP-If-Match", affiliation_etag_});
-  sip_.publish(service(), type, body, headers, [this, refresh](const SipResponse &response) {
+  sip_.publish(service(), type, body, headers, [this, refresh, pid = mcptt_sent_pid_](const SipResponse &response) {
     if (response.status_code < 200) return;
     if (response.status_code != 200) {
       failure("affiliation publication: " + std::to_string(response.status_code));
@@ -414,6 +416,9 @@ void Client::affiliate() {
       if (refresh && response.status_code == 412) {
         affiliation_etag_.clear();
         schedule([this] { affiliate(); });
+      } else if (remote_call_affiliation_ && remote_call_affiliation_->p_id == pid) {
+        // TS 24.379 clause 10.1.1.2.1.1 p5 2): the procedures of clause 9.2.1.2 not successful.
+        remote_call_affiliation_outcome(pid, false, false);
       }
       return;
     }

@@ -501,9 +501,13 @@ void Client::mcvideo_authorize(const std::string &token) {
 
 //------------------------------------------------------------------------------
 // TS 24.281 clause 8.2.1.3: the affiliation status determination procedure: SUBSCRIBE to this user's affiliation
-// status at the MCVideo server.
-void Client::mcvideo_subscribe() {
-  if (!mcvideo_authorized_ || !mcvideo_subscription_.empty()) return;
+// status at the MCVideo server. granted, when given, learns whether the subscription was granted (clause 9.2.4.2.2
+// step 1 b) waits for it); false at once when no subscription can be made now.
+void Client::mcvideo_subscribe(std::function<void(bool)> granted) {
+  if (!mcvideo_authorized_ || !mcvideo_subscription_.empty()) {
+    if (granted) granted(!mcvideo_subscription_.empty());
+    return;
+  }
   mcvideo_status_known_ = false;
   // Step 2: the mcvideo-info with <mcvideo-request-uri> set to this user's MCVideo ID; step 7: the groups of this user
   // at this client, restricted with a simple-filter body (clause 8.3.2.2).
@@ -516,15 +520,17 @@ void Client::mcvideo_subscribe() {
   mcvideo_subscription_ = sip_.subscribe(
       mcvideo_service_uri(), "presence", 4294967295u,
       {{"P-Preferred-Service", mcvideo_service.icsi}, {"Accept", "application/pidf+xml"}},
-      [this](const SipResponse &response) {
+      [this, granted = std::move(granted)](const SipResponse &response) {
         if (response.status_code < 200) return;
         if (response.status_code >= 300) {
           mcvideo_subscription_.clear();
           failure("MCVideo affiliation subscription: " + std::to_string(response.status_code));
+          if (granted) granted(false);
           return;
         }
         // TS 24.281 clause 8.2.1.3 step 4 (Expires 4294967295); refreshed before the granted end.
         subscription_granted(response, mcvideo_subscription_expires_, mcvideo_subscription_refresh_at_);
+        if (granted) granted(true);
       },
       type, body);
 }

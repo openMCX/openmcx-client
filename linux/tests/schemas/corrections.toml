@@ -1,0 +1,25 @@
+# The minimum corrections that make the verbatim schemas of MANIFEST.toml compile (XML Schema 1.0). mcvc/xsd.py
+# applies them when it loads the schemas; the checked-in .xsd files stay as the spec prints them. Each `old` must occur
+# exactly once in its file (tests/test_xsd.py). SPEC_DEFECTS.md lists these and the defects that need no correction.
+
+[[correction]]
+id = "XSD-1"
+file = "24.379/F.5.2.xsd"
+clause = "TS 24.379 V19.7.0 F.5.2"
+defect = """The global (top-level) element <mcptt-floor-request> carries minOccurs="1" maxOccurs="2". XML Schema 1.0 \
+part 1 3.3.2 does not allow minOccurs/maxOccurs on a top-level element declaration (they belong to a particle): \
+the schema does not compile."""
+correction = "minOccurs and maxOccurs removed from the global element declaration (they constrain nothing there)."
+old = '''<xs:element name="mcptt-floor-request" type="mcpttfloor:mcptt-floor-request-Type" minOccurs="1"
+maxOccurs="2"/>'''
+new = '''<xs:element name="mcptt-floor-request" type="mcpttfloor:mcptt-floor-request-Type"/>'''
+
+[[correction]]
+id = "XSD-2"
+file = "24.379/17.5.2.xsd"
+clause = "TS 24.379 V19.7.0 17.5.2"
+defect = """The element declaration <functional-alias> carries use="optional". "use" is an attribute of \
+<xs:attribute>, not of <xs:element> (XML Schema 1.0 part 1 3.3.2): the schema does not compile."""
+correction = 'use="optional" removed (an element child of <entry> is optional through the RFC 4826 wildcard anyway).'
+old = '''<xs:element name="functional-alias" type="xs:anyURI" use="optional"/>'''
+new = '''<xs:element name="functional-alias" type="xs:anyURI"/>'''

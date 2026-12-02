@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+targetNamespace="urn:3gpp:ns:preconfiguredRegroup:1.0"
+xmlns:mcpttrgrp="urn:3gpp:ns:preconfiguredRegroup:1.0"
+attributeFormDefault="unqualified" elementFormDefault="qualified">
+
+  <!-- The schema includes the common type definitions from TS 24.379 clause F.7.2-->
+  <xs:include schemaLocation="mcxcommonregroup.xsd"/>
+
+  <!-- root XML element -->
+  <xs:element name="mcpttregroup" type="mcpttrgrp:mcpttregroup-Type" id="info"/>
+
+  <xs:complexType name="mcpttregroup-Type">
+    <xs:sequence>
+      <xs:element name="mcpttregroup-Params" type="mcpttrgrp:mcpttregroup-ParamsType"
+minOccurs="0"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcpttrgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+  <xs:complexType name="mcpttregroup-ParamsType">
+    <xs:sequence>
+      <xs:element name="preconfig-group-id" type="mcpttrgrp:preconfig-group-Type"/>
+      <xs:element name="mcptt-regroup-uri" type="mcpttrgrp:mcptt-regroup-uri-Type"/>
+      <xs:element name="groups-for-regroup" type="mcpttrgrp:groups-for-regroup-Type" minOccurs="0"/>
+      <xs:element name="users-for-regroup" type="mcpttrgrp:users-for-regroup-Type" minOccurs="0"/>
+      <xs:element name="regroup-action" type="xs:string"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcpttrgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+  <xs:complexType name="mcptt-regroup-uri-Type">
+    <xs:sequence>
+      <xs:element type="xs:anyURI" name="mcptt-regroup-uri"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcpttrgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+</xs:schema>

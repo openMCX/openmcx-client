@@ -18,32 +18,31 @@
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), IETF RFC 6665, RFC 4354, RFC 3856,
 // RFC 3903, RFC 3428, RFC 4661.
 
+#include "bodies.hpp"
 #include "client.hpp"
+
+#include <regex>
 
 namespace mcx {
 
 namespace {
 constexpr const char *forever = "4294967295";
 
+// TS 24.379 clause 9.3.1.2 3) and 5): the "id" of each <tuple> of a per-user affiliation PIDF (the client ID of the
+// client it describes), in document order; the elements are read by parse_affiliation, which checks them.
+std::vector<std::string> pidf_tuple_ids(std::string_view xml) {
+  static const std::regex tuple(R"re(<(?:[A-Za-z_][\w.\-]*:)?tuple\b[^>]*?\bid\s*=\s*(?:"([^"]*)"|'([^']*)'))re");
+  std::vector<std::string> ids;
+  const std::string text(xml);
+  for (std::sregex_iterator match(text.begin(), text.end(), tuple), end; match != end; ++match)
+    ids.push_back((*match)[1].matched ? (*match)[1].str() : (*match)[2].str());
+  return ids;
+}
+
 // TS 24.379 annex F.4 (TS 24.281 annex F.4): the MIME type of the affiliation command of the service:
 // application/vnd.3gpp.mcptt-affiliation-command+xml or application/vnd.3gpp.mcvideo-affiliation-command+xml.
 std::string affiliation_command_mime(const ServiceProfile &service) {
   return std::string("application/vnd.3gpp.") + service.info_prefix + "-affiliation-command+xml";
-}
-
-// TS 24.379 annex F.4 (TS 24.281 annex F.4): a <command-list> with the groups to affiliate to or de-affiliate from.
-std::string affiliation_command_xml(const std::vector<std::string> &affiliate, const std::vector<std::string> &leave) {
-  std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                    "<command-list xmlns=\"urn:3gpp:ns:affiliationCommand:1.0\">";
-  const auto list = [&xml](const char *name, const std::vector<std::string> &groups) {
-    if (groups.empty()) return;
-    xml += std::string("<") + name + ">";
-    for (const auto &group : groups) xml += "<group>" + xml_escape(group) + "</group>";
-    xml += std::string("</") + name + ">";
-  };
-  list("affiliate", affiliate);
-  list("de-affiliate", leave);
-  return xml + "</command-list>";
 }
 
 // The body of the given type of a message, single or one of its parts (RFC 2046 multipart/mixed); empty when there
@@ -114,15 +113,7 @@ bool Client::change_affiliation(const ServiceProfile &service, const std::vector
 // to this client: the "pidf" and the service's presence bindings ("mcpttPI10", "mcvideoPI10"), one <filter> (an id, no
 // uri or domain) including this client's tuple (item 7 B: //pidf:presence/pidf:tuple[@id="<client ID>"]).
 std::string Client::client_filter_xml(const ServiceProfile &service) const {
-  const bool video = service.service == Service::mcvideo;
-  return std::string("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                     "<filter-set xmlns=\"urn:ietf:params:xml:ns:simple-filter\"><ns-bindings>"
-                     "<ns-binding prefix=\"pidf\" urn=\"urn:ietf:params:xml:ns:pidf\"/>") +
-         (video ? "<ns-binding prefix=\"mcvideoPI10\" urn=\"urn:3gpp:ns:mcvideoPresInfo:1.0\"/>"
-                : "<ns-binding prefix=\"mcpttPI10\" urn=\"urn:3gpp:ns:mcpttPresInfo:1.0\"/>") +
-         "</ns-bindings><filter id=\"" + random_id().substr(0, 12) +
-         "\"><what><include>//pidf:presence/pidf:tuple[@id=&quot;" + xml_escape(client_id()) +
-         "&quot;]</include></what></filter></filter-set>";
+  return bodies::client_filter_xml(service, client_id(), random_id().substr(0, 12));
 }
 
 //------------------------------------------------------------------------------
@@ -356,7 +347,7 @@ void Client::target_affiliation_command(const ServiceProfile &service, const std
     // P-Preferred-Service (step 3) and the affiliation command of annex F.4 (step 4).
     auto parts = info_parts(info, service);
     parts.push_back({affiliation_command_mime(service),
-                     affiliation_command_xml(affiliate ? std::vector{group} : std::vector<std::string>{},
+                     bodies::affiliation_command_xml(affiliate ? std::vector{group} : std::vector<std::string>{},
                                              affiliate ? std::vector<std::string>{} : std::vector{group})});
     const auto [type, body] = message_body(parts, std::string(service.name) + "-" + random_id());
     // MCVideo: also the Accept-Contact of its calls (mcvideo_call_headers); TS 24.379 asks P-Preferred-Service only.
@@ -524,17 +515,37 @@ SipResponse Client::extra_notify(const ServiceProfile &service, const SipMessage
   const auto body = part_of(message, "application/pidf+xml");
   if (body.empty()) return response;
   try {
-    auto affiliation = parse_affiliation(body);
+    // TS 24.379 clause 9.2.1.3: "the affiliation status of the MCPTT user for each MCPTT group at the MCPTT client(s)
+    // in the MIME body": one <tuple> per client of the user (clause 9.3.1.2 3)), each read for its client ID.
+    const auto ids = pidf_tuple_ids(body);
+    std::vector<Affiliation> clients;
+    if (ids.size() > 1)
+      for (const auto &id : ids) clients.push_back(parse_affiliation(body, id));
+    else
+      clients.push_back(parse_affiliation(body));
     // Clause 9.2.1.2 5) c): a later mandatory-mode request carries the groups the targeted user is interested in at
     // its client: those notified "deaffiliating" (clause 9.3.1.2) are not.
-    std::vector<std::string> groups;
-    for (std::size_t index = 0; index < affiliation.groups.size(); ++index)
-      if (client_rules::counts_as_affiliated(index < affiliation.statuses.size() ? affiliation.statuses[index] : ""))
-        groups.push_back(affiliation.groups[index]);
-    affiliation.groups = groups;
-    affiliation.statuses.clear();
-    state.target_affiliations[subject] = affiliation;
-    event(service_key(service, "target_affiliation"), {{"target", subject}, {"groups", affiliation.groups}});
+    std::map<std::string, std::vector<std::string>> per_client;
+    for (auto &affiliation : clients) {
+      std::vector<std::string> groups;
+      for (std::size_t index = 0; index < affiliation.groups.size(); ++index)
+        if (client_rules::counts_as_affiliated(index < affiliation.statuses.size() ? affiliation.statuses[index] : ""))
+          groups.push_back(affiliation.groups[index]);
+      affiliation.groups = groups;
+      affiliation.statuses.clear();
+      per_client[affiliation.client_id] = groups;
+    }
+    // The client a mandatory-mode request targets (clause 9.2.1.2 5) d)): the one targeted before, while it is still
+    // notified, else the first.
+    const auto previous = state.target_affiliations.find(subject);
+    auto chosen = clients.begin();
+    if (previous != state.target_affiliations.end())
+      for (auto each = clients.begin(); each != clients.end(); ++each)
+        if (each->client_id == previous->second.client_id) chosen = each;
+    state.target_affiliations[subject] = *chosen;
+    state.target_client_groups[subject] = per_client;
+    event(service_key(service, "target_affiliation"),
+          {{"target", subject}, {"groups", chosen->groups}, {"clients", per_client}});
   } catch (const std::exception &error) {
     event(service_key(service, "target_affiliation_unread"), {{"target", subject}, {"reason", error.what()}});
   }
@@ -621,8 +632,11 @@ void Client::procedures_status(const ServiceProfile &service) {
   status_[service_key(service, "affiliation_command")] = state.affiliation_command;
   status_[service_key(service, "group_dynamic_data")] = state.gdd;
   Json targets = Json::object();
-  for (const auto &[target, affiliation] : state.target_affiliations)
+  for (const auto &[target, affiliation] : state.target_affiliations) {
     targets[target] = {{"client_id", affiliation.client_id}, {"groups", affiliation.groups}};
+    if (const auto clients = state.target_client_groups.find(target); clients != state.target_client_groups.end())
+      targets[target]["clients"] = clients->second;
+  }
   status_[service_key(service, "target_affiliations")] = targets;
 }
 

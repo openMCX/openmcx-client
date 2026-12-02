@@ -100,9 +100,11 @@ void Client::selection_outcome(const ServiceProfile &service, const McpttInfo &i
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 10.1.4.2.2 (TS 24.281 clause 9.2.4.2.2): the target client handles a group selection change
-// request: 1) with <affiliation-required> "true", affiliate to the group in <mcptt-calling-group-id> first (clause
-// 9.2.1.2) and await the NOTIFY with the PUBLISH's <p-id> (clause 9.2.1.3); 2) then (or with no affiliation required)
-// change the selected group, and 3) answer.
+// request: 1) with <affiliation-required> "true", a) affiliate to the group in <mcptt-calling-group-id> (clause
+// 9.2.1.2), b) subscribe to the affiliation status (clause 9.2.1.3) when no such subscription is in force, and c) await
+// the NOTIFY with the PUBLISH's <p-id>; 2) then (or with no affiliation required) change the selected group, and 3)
+// answer. Every path ends in the answer of step 3) (selection_answer), "fail" when the affiliation or the change
+// fails.
 void Client::selection_requested(const ServiceProfile &service, const McpttInfo &info) {
   auto &procs = procedures(service);
   const auto group = info.calling_group;
@@ -114,6 +116,52 @@ void Client::selection_requested(const ServiceProfile &service, const McpttInfo 
   event(service_key(service, "group_selection_received"), procs.selection);
   if (group.empty() || info.calling_user.empty()) return selection_answer(service, false);
   if (!affiliate) return selection_affiliated(service, true);
+  // Step 1 b): "if the MCPTT client has not already invoked the procedures of clause 9.2.1.3": no subscription to
+  // this user's affiliation status in force (never made, or ended): subscribe first, then affiliate.
+  if (!selection_subscribed(service)) return selection_subscribe(service, group);
+  selection_publish(service, group);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.4.2.2 step 1 b) (TS 24.281 clause 9.2.4.2.2): whether the client's own affiliation status
+// subscription (clause 9.2.1.3, TS 24.281 clause 8.2.1.3) is in force: one made and not ended (a terminating NOTIFY
+// or a refused SUBSCRIBE clears its dialog). An ended subscription no longer delivers the NOTIFY step 1 c) waits for,
+// so the procedure counts as invoked only while its subscription lasts.
+bool Client::selection_subscribed(const ServiceProfile &service) const {
+  return service.service == Service::mcvideo ? !mcvideo_subscription_.empty() : !subscription_.empty();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.4.2.2 step 1 b) (TS 24.281 clause 9.2.4.2.2): invoke clause 9.2.1.3 (an initial SUBSCRIBE,
+// Expires 4294967295, steps 1 to 7), then step 1 a) once the subscription is granted. The order: the NOTIFY of step
+// 1 c), with the PUBLISH's <p-id>, goes to the subscriptions the server holds when it handles the PUBLISH (clause
+// 9.2.2.2.5), so the subscription comes first. A refused subscription: step 1 a) still affiliates, but no NOTIFY can
+// tell the outcome of step 1 c): the affiliation is taken as failed and the answer says "fail" (step 3) e) ii) C) I)).
+void Client::selection_subscribe(const ServiceProfile &service, const std::string &group) {
+  procedures(service).selection_pending = {{"group", group}, {"p_id", ""}, {"subscribing", true}};
+  auto granted = [this, &service, group](bool subscribed) {
+    const auto &pending = procedures(service).selection_pending;
+    if (!pending.is_object() || !pending.value("subscribing", false) || pending.value("group", std::string{}) != group)
+      return;
+    procedures(service).selection_pending = nullptr;
+    selection_publish(service, group);
+    if (!subscribed) selection_affiliated(service, false);
+  };
+  try {
+    if (service.service == Service::mcvideo)
+      mcvideo_subscribe(granted);
+    else
+      subscribe_affiliation(false, granted);
+  } catch (const std::exception &error) {
+    failure(std::string("remote group selection: affiliation subscription: ") + error.what());
+    granted(false);
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.4.2.2 step 1 a) (TS 24.281 clause 9.2.4.2.2): the affiliation, then the wait for step 1 c);
+// nothing to wait for when the client is affiliated to the group already, a failure when it cannot ask.
+void Client::selection_publish(const ServiceProfile &service, const std::string &group) {
   try {
     if (!selection_affiliate(service, group)) selection_affiliated(service, true);
   } catch (const std::exception &) {
@@ -148,7 +196,8 @@ bool Client::selection_affiliate(const ServiceProfile &service, const std::strin
 void Client::selection_affiliation_notified(const ServiceProfile &service, const std::string &publication_id,
                                             bool group_affiliated) {
   const auto &pending = procedures(service).selection_pending;
-  if (!pending.is_object()) return;
+  // Still subscribing (step 1 b)): no PUBLISH of step 1 a) sent yet, nothing of it to learn.
+  if (!pending.is_object() || pending.value("subscribing", false)) return;
   if (!publication_id.empty() && publication_id != pending.value("p_id", std::string{})) return;
   schedule([this, &service, group_affiliated] { selection_affiliated(service, group_affiliated); });
 }
