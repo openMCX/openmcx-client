@@ -1492,8 +1492,10 @@ private:
   // Take an accepted private or first-to-answer call as this client's call (TS 24.379 clause 11.1.1.2.1.2).
   void adopt_incoming_private(const SipMessage &message, const McpttInfo &info,
                               const std::optional<keying::KeyMessage> &key, bool first_to_answer);
-  // Name this dialog in the answer to a call announcing a transfer (TS 24.379 clause 6.2.3.2.1).
-  void name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info);
+  // Name this dialog in the answer to a call (or [reinvite]: a re-INVITE, clause 11.1.1.2.1.3 5A)) announcing a
+  // transfer (TS 24.379 clause 6.2.3.2.1).
+  void name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info,
+                            bool reinvite = false);
 
   SipResponse incoming_ambient(const SipMessage &message, const McpttInfo &info);
 

@@ -605,6 +605,23 @@ void test_remote_selection_affiliation_subscription() {
     check(selection_response_outcome(before) == "success",
           "TS 24.379 10.1.4.2.2 1)c), 3): the NOTIFY naming the PUBLISH sent anew: the response, \"success\"");
   }
+  {
+    // The NOTIFY with the PUBLISH's <p-id> leaves the group out: per clause 9.3.1.2 7) the per-user affiliation
+    // information has an <affiliation> element for each group the user is interested in at the client, so a group
+    // not listed is not affiliated (9.2.1.3): the affiliation was not successful (1 c)), the response says "fail".
+    auto c = selection_client();
+    c->subscription_ = "affiliation-dialog";
+    const auto before = mcx::fake_sip::sent().size();
+    c->incoming(server_request(*c, "MESSAGE", selection_request_info()));
+    drain(*c);
+    harness::answer_last("PUBLISH", harness::response(200, {{"SIP-ETag", "etag-1"}}));
+    c->affiliation_notify(
+        affiliation_notification(*c, c->subscription_, c->mcptt_sent_pid_, {"sip:north@mcx.test"}));
+    drain(*c);
+    check(selection_response_outcome(before) == "fail",
+          "TS 24.379 10.1.4.2.2 1)c), 3)e)ii)C)I) with 9.3.1.2 7): the NOTIFY with the <p-id> not listing the group: "
+          "the affiliation failed, the response with \"fail\"");
+  }
 }
 
 //------------------------------------------------------------------------------

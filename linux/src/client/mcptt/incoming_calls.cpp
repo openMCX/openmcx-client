@@ -764,8 +764,10 @@ SipResponse Client::affiliation_notify(const SipMessage &message) {
   if (const auto &pending = mcptt_procedures_.selection_pending;
       pending.is_object() && !affiliation.publication_id.empty()) {
     const auto group = pending.value("group", std::string{});
+    // A group left out of the per-user affiliation information is not affiliated (clause 9.3.1.2 7)).
     selection_affiliation_notified(mcptt_service, affiliation.publication_id,
-                                   client_rules::counts_as_affiliated(affiliation_statuses_.value(group, "")));
+                                   affiliation_statuses_.contains(group) &&
+                                       client_rules::counts_as_affiliated(affiliation_statuses_.value(group, "")));
   }
   return response;
 }
@@ -838,13 +840,19 @@ SipResponse Client::incoming_clear_invite(const SipMessage &message) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 11.1.1.2.1.3: the other party upgraded or cancelled the emergency private call.
+// TS 24.379 clause 11.1.1.2.1.3: a re-INVITE for the existing private call. Items 1) and 2) apply only "if" its
+// MCPTT-Info carries <emergency-ind> (the other party upgraded or cancelled the emergency private call); item 5)
+// "shall accept the SIP re-INVITE request" whatever else it carries: a re-INVITE without <emergency-ind>, such as the
+// transferring user's of clause 11.1.8.2.3 3) a) (<transfer-announced-ind> "true", item 5A)) or a hold (RFC 5359
+// section 2.1), is accepted as well. Refused (488): one with no SDP offer to answer (items 6), 7)), or whose MCPTT-Info
+// does not name this private call (another user, a group, a non-private session type, an imminent peril call).
 SipResponse Client::private_call_reinvite(const SipMessage &message) {
   SipResponse response;
   response.status_code = 200;
   auto info = message_info(message);
-  if (!message.remote_media || !remote_ || info.request_uri != user() || info.session_type != "private" ||
-      !info.calling_group.empty() || !info.emergency || info.imminent_peril) {
+  if (!message.remote_media || !remote_ || (!info.request_uri.empty() && info.request_uri != user()) ||
+      (!info.session_type.empty() && info.session_type != "private" && info.session_type != "first-to-answer") ||
+      !info.calling_group.empty() || info.imminent_peril) {
     response.status_code = 488;
     return response;
   }
@@ -859,7 +867,14 @@ SipResponse Client::private_call_reinvite(const SipMessage &message) {
   }
   update_private_priority(info);
   response.local_media = answer_media(*message.remote_media);
-  name_transfer_dialog(response, message, info);
+  // RFC 3264 section 6.1: the answer to a "sendonly" offer (a hold, RFC 5359 section 2.1) is "recvonly", to a
+  // "recvonly" one "sendonly", to an "inactive" one "inactive".
+  const auto &offered = message.remote_media->direction;
+  response.local_media->direction = offered == "sendonly"   ? "recvonly"
+                                     : offered == "recvonly" ? "sendonly"
+                                     : offered == "inactive" ? "inactive"
+                                                             : response.local_media->direction;
+  name_transfer_dialog(response, message, info, true);
   return response;
 }
 
@@ -1133,17 +1148,24 @@ void Client::adopt_incoming_private(const SipMessage &message, const McpttInfo &
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.2.3.1.1 step 7a, clause 6.2.3.2.1 and clause 11.1.1.2.1.3 step 5A: the answer to a call
 // announcing a transfer names this dialog (Call-ID, the caller's from-tag and our to-tag). It is the only MCPTT
-// information a 200 (OK) of the MCPTT client carries; the invitation's is not echoed.
-void Client::name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info) {
+// information a 200 (OK) of the MCPTT client carries; the invitation's is not echoed. An initial INVITE's to-tag is
+// known once the stack answers (dialog_parts); a re-INVITE's dialog has its tags already (its 200 (OK) carries the
+// to-tag this client set), and the stack's answer to a re-INVITE offer takes the parts only.
+void Client::name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info,
+                                  bool reinvite) {
   if (info.service.contains("transfer-announced-ind") && info.service.at("transfer-announced-ind") == "true") {
-    response.parts.clear();
-    response.dialog_parts = [call_id = message.call_id](std::string_view local, std::string_view remote) {
+    const auto value = [call_id = message.call_id](std::string_view local, std::string_view remote) {
       McpttInfo named;
       // TS 24.379 annex F.1.3 ad): "the Call-ID [...], the from-tag, and the to-tag [...] The delimiter [...] is the
       // semicolon (;)".
       named.service["replaces-header-value"] = call_id + ";" + std::string(remote) + ";" + std::string(local);
       return info_parts(named);
     };
+    response.parts.clear();
+    if (const auto ids = reinvite ? sip_.dialog_identifiers(message.dialog_id) : std::nullopt)
+      response.parts = value(ids->local_tag, ids->remote_tag);
+    else
+      response.dialog_parts = value;
   }
 }
 

@@ -359,6 +359,12 @@ void Client::change_private_priority(bool enable, bool with_alert, const std::st
   require_priority_right(enable ? "emergency-private" : "emergency-private-cancel", private_peer_);
   // TS 24.379 clause 11.1.1.2.1.5 with clause 6.2.8.3.2 3): an unauthorised alert leaves the upgrade without it.
   if (with_alert && enable) with_alert = private_alert_authorised(private_peer_);
+  // TS 24.379 clause 6.2.8.3.6, first case: with "MPEA 1: no-alert" the user's own alert is not cancelled with the
+  // call (<emergency-ind> "false" only, the MCPTT emergency state cleared), whatever the user asked about it.
+  if (with_alert && !enable && other_alert.empty() && mpea_ == 1) {
+    event("emergency_alert_cancel_dropped", {{"reason", "MPEA 1: no-alert"}});
+    with_alert = false;
+  }
   if (with_alert && !enable) require_priority_right("private-alert-cancel", private_peer_);
   McpttInfo info;
   info.session_type = "private";
@@ -489,9 +495,17 @@ void Client::change_priority(bool emergency, bool enabled, const std::string &ot
   // 6) (no call ongoing).
   const bool alert_outstanding = own_alert_initiated_ || alert_pending_ == "call";
   bool cancel_own_alert = false;
+  if (own_alert && (!emergency || enabled || third_party))
+    throw std::runtime_error("only an emergency cancel can cancel the alert");
+  // With "MEA 1: no-alert" there is no alert of the user's to cancel: clause 6.2.8.1.3's first case applies whatever
+  // the user asked about the alert (<emergency-ind> "false" only, the MCPTT emergency state cleared, "MEG 3"); clause
+  // 10.1.1.2.1.4 1) (clause 12.1.1.5 1) out of a call) skips the request only for a user not authorised to cancel the
+  // emergency. Out of a call, clause 12.1.1.5 6) has no alert originated by the user to add.
+  if (own_alert && !alert_outstanding) {
+    event("emergency_alert_cancel_dropped", {{"reason", "MEA 1: no-alert"}});
+    own_alert = false;
+  }
   if (own_alert) {
-    if (!emergency || enabled || third_party) throw std::runtime_error("only an emergency cancel can cancel the alert");
-    if (!alert_outstanding) throw std::runtime_error("no emergency alert of this user to cancel");
     // Clause 6.2.8.1.3 2) and 3): the alert cancel when authorised (clause 6.2.8.1.6), else the user is told and the
     // emergency alone is cancelled.
     try {

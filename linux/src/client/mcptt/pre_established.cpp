@@ -317,6 +317,8 @@ std::optional<SipResponse> Client::pre_session_request(const SipMessage &message
         event("private_priority_status", {{"mepp", mepp_name(mepp_)}, {"alerts", private_alerts_}});
       } else if (call_type_ == "private") {
         update_private_priority(info);
+        // Clause 11.1.1.2.1.3 5A) (over the session too): a <transfer-announced-ind> "true" names this dialog.
+        name_transfer_dialog(response, message, info, true);
       } else if (const auto requested = std::exchange(pre_refer_priority_, std::string{}); !requested.empty()) {
         // TS 24.379 clause 6.2.8.1.16: the re-INVITE for this client's REFER of an emergency or imminent peril call.
         McpttInfo granted = info;

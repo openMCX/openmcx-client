@@ -302,6 +302,21 @@ void test_emergency_private_call_cancel() {
   c->change_private_priority(false, true);
   check(c->mepp_ == 3 && !c->emergency_state_, "TS 24.379 6.2.8.3.6 4), 5) (third case) with MPEA 2");
   check(c->mpea_ == 4, "TS 24.379 6.2.8.3.6 2)b) (third case): MPEA 2 -> MPEA 4: emergency-alert-cancel-pending");
+
+  // The user asks to cancel the call and the alert with "MPEA 1: no-alert" (the alert ended by an INFO): the first
+  // case applies: 1) <emergency-ind> "false" only, 2) the MCPTT emergency state cleared, 3) "MEPP 3"; MPEA stays 1.
+  c = authorised_client();
+  in_private_call(*c, 3, 2, 1);
+  c->emergency_state_ = true;
+  c->run_command("emergency off alert");
+  const auto *reinvite = mcx::fake_sip::count("re-INVITE") ? mcx::fake_sip::last("re-INVITE") : nullptr;
+  std::string text = reinvite ? reinvite->body : std::string{};
+  if (reinvite)
+    for (const auto &part : reinvite->parts) text += "\n" + part.body;
+  check(reinvite && text.find("emergency-ind") != std::string::npos && text.find("alert-ind") == std::string::npos,
+        "TS 24.379 6.2.8.3.6 1) (first case): MPEA 1: the re-INVITE without <alert-ind>");
+  check(c->mepp_ == 3 && !c->emergency_state_ && c->mpea_ == 1,
+        "TS 24.379 6.2.8.3.6 2), 3) (first case): MEPP 3, the MCPTT emergency state cleared, MPEA 1 kept");
 }
 
 //------------------------------------------------------------------------------
@@ -514,6 +529,122 @@ void test_private_call_reinvite() {
   check(reinvite(*c, false, false, carol).status_code == 200, "11.1.1.2.1.3 5): the downgrade accepted");
   check(c->mpea_ == 3 && c->mepc_ == 1,
         "TS 24.379 11.1.1.2.1.3 2)a)iii)B), 2)c): <originated-by> another user: MPEA 3 kept; MEPC 3 -> MEPC 1");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.1.2.1.3 ("covers both on-demand session and pre-established sessions"), items 5) and 5A) for a
+// re-INVITE without <emergency-ind> (items 1) and 2) apply only "if" it carries one): "5) shall accept the SIP
+// re-INVITE request and generate a SIP 200 (OK) response [...]; 5A) shall, if the incoming SIP re-INVITE request
+// contains a <transfer-announced-ind> element set to a value of "true" in the <anyExt> element [...], set the value of
+// the <replaces-header-value> element [...] to the following value: The Call-ID header field, and the value of the
+// from-tag [...] contained in the incoming SIP INVITE request. The value of the to-tag is the one set by the MCPTT
+// client in the 200 (OK) response." The re-INVITE is the transferring user's of clause 11.1.8.2.3 3) a) (i): the
+// <transfer-announced-ind> "true"; ii): "an SDP offer with the media parameters as currently established").
+void test_private_call_reinvite_transfer() {
+  const auto transfer_info = [] {
+    McpttInfo info;
+    info.session_type = "private";
+    info.request_uri = alice;
+    info.calling_user = bob;
+    info.service["transfer-announced-ind"] = "true";
+    return info;
+  };
+  // The <replaces-header-value> of the 200 (OK) (annex F.1.3 ad): Call-ID, from-tag and to-tag, ";"-delimited). The
+  // stack's answer to a re-INVITE offer carries the response's parts only (not dialog_parts); the dialog's tags are
+  // the fake engine's dialog_identifiers ("local-tag": this client's to-tag, "remote-tag": the re-INVITE's from-tag).
+  const auto replaces = [](const SipResponse &answer) -> std::string {
+    for (const auto &part : answer.parts) {
+      const auto info = mcx::parse_mcptt_info(part.body);
+      if (const auto value = info.service.find("replaces-header-value"); value != info.service.end())
+        return value->second;
+    }
+    return {};
+  };
+  const auto reinvite = [](Client &c, const McpttInfo &info) {
+    auto message = request("INVITE", info, "private-dialog");
+    message.remote_media = *c.remote_;
+    return c.private_call_reinvite(message);
+  };
+  {
+    auto c = authorised_client();
+    in_private_call(*c, 1, 1, 1);
+    const auto answer = reinvite(*c, transfer_info());
+    check(answer.status_code == 200 && answer.local_media,
+          "TS 24.379 11.1.1.2.1.3 p2 5): a re-INVITE without <emergency-ind> (<transfer-announced-ind> true) accepted, "
+          "200 (OK) with an SDP answer");
+    check(replaces(answer) == "private-dialog;remote-tag;local-tag",
+          "TS 24.379 11.1.1.2.1.3 p2 5A): <transfer-announced-ind> true: <replaces-header-value> Call-ID;from-tag of the "
+          "re-INVITE;to-tag of the 200 (OK)");
+    check(c->mepp_ == 1 && c->mepc_ == 1 && c->mpea_ == 1,
+          "TS 24.379 11.1.1.2.1.3 p2 1), 2): no <emergency-ind>: the emergency states unchanged");
+  }
+  {
+    // An emergency private call (MEPP 2) transferred: still in progress, the states unchanged.
+    auto c = authorised_client();
+    in_private_call(*c, 3, 2, 3);
+    const auto answer = reinvite(*c, transfer_info());
+    check(answer.status_code == 200 && !replaces(answer).empty() && c->mepp_ == 2 && c->mepc_ == 3 && c->mpea_ == 3,
+          "TS 24.379 11.1.1.2.1.3 p2 5), 5A): the emergency private call's transfer re-INVITE accepted, MEPP 2 kept");
+  }
+  {
+    // No <transfer-announced-ind> (or "false"): accepted, no <replaces-header-value>.
+    auto c = authorised_client();
+    in_private_call(*c, 1, 1, 1);
+    auto info = transfer_info();
+    info.service.clear();
+    auto answer = reinvite(*c, info);
+    check(answer.status_code == 200 && replaces(answer).empty(),
+          "TS 24.379 11.1.1.2.1.3 p2 5), 5A): no <transfer-announced-ind>: accepted, no <replaces-header-value>");
+    info.service["transfer-announced-ind"] = "false";
+    answer = reinvite(*c, info);
+    check(answer.status_code == 200 && replaces(answer).empty(),
+          "TS 24.379 11.1.1.2.1.3 p2 5), 5A): <transfer-announced-ind> false: accepted, no <replaces-header-value>");
+  }
+  {
+    // RFC 3264 section 6.1 with RFC 5359 section 2.1: a hold ("sendonly") answered "recvonly".
+    auto c = authorised_client();
+    in_private_call(*c, 1, 1, 1);
+    auto message = request("INVITE", transfer_info(), "private-dialog");
+    message.remote_media = *c->remote_;
+    message.remote_media->direction = "sendonly";
+    const auto answer = c->private_call_reinvite(message);
+    check(answer.status_code == 200 && answer.local_media && answer.local_media->direction == "recvonly",
+          "TS 24.379 11.1.1.2.1.3 p2 5), 6): a hold re-INVITE accepted, the answer recvonly (RFC 3264 6.1)");
+  }
+  {
+    // Still refused (488): a re-INVITE that names another call, or changes the media as currently established.
+    auto c = authorised_client();
+    in_private_call(*c, 1, 1, 1);
+    auto info = transfer_info();
+    info.request_uri = carol;
+    check(reinvite(*c, info).status_code == 488, "11.1.1.2.1.3: a re-INVITE for another user refused");
+    info = transfer_info();
+    info.calling_group = "sip:group@mcx.test";
+    check(reinvite(*c, info).status_code == 488, "11.1.1.2.1.3: a re-INVITE naming a group refused");
+    info = transfer_info();
+    info.session_type = "prearranged";
+    check(reinvite(*c, info).status_code == 488, "11.1.1.2.1.3: a re-INVITE of a group session type refused");
+    auto message = request("INVITE", transfer_info(), "private-dialog");
+    message.remote_media = *c->remote_;
+    message.remote_media->audio_port += 2;
+    check(c->private_call_reinvite(message).status_code == 488,
+          "11.1.8.2.3 3)a)ii): a re-INVITE changing the media as currently established refused");
+  }
+  {
+    // Over the pre-established session (the private call by REFER, clause 11.1.1.2.2.1).
+    auto c = authorised_client();
+    with_pre_session(*c);
+    c->private_call(bob + " auto");
+    check(mcx::fake_sip::count("REFER") == 1 && c->call_over_pre_session(),
+          "11.1.1.2.2.1: the private call goes over the pre-established session (REFER)");
+    harness::answer_last("REFER", harness::response(200));
+    auto message = request("INVITE", transfer_info(), "pre-session-dialog");
+    message.remote_media = server_media(*c);
+    const auto answer = c->pre_session_request(message);
+    check(answer && answer->status_code == 200 && replaces(*answer) == "pre-session-dialog;remote-tag;local-tag",
+          "TS 24.379 11.1.1.2.1.3 p2 5), 5A), 7): over the pre-established session: accepted, <replaces-header-value> "
+          "Call-ID;from-tag;to-tag");
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -2217,6 +2348,7 @@ int main() {
       {"third_party_cancel", test_third_party_cancel},
       {"private_priority_info", test_private_priority_info},
       {"private_call_reinvite", test_private_call_reinvite},
+      {"private_call_reinvite_transfer", test_private_call_reinvite_transfer},
       {"first_to_answer_mepp", test_first_to_answer_mepp},
       {"callback_requesting_entry", test_callback_requesting_entry},
       {"callback_target_entry", test_callback_target_entry},

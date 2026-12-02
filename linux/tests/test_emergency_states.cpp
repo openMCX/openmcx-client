@@ -864,7 +864,8 @@ void test_combined_emergency_alert_cancel() {
           "TS 24.379 6.2.8.1.3 (third case) 2)a): the re-INVITE with <alert-ind> false");
     check(c->alert_pending_ == "cancel", "TS 24.379 6.2.8.1.3 p5 2)b): MEA 4: Emergency-alert-cancel-pending");
     check(!c->emergency_state_, "TS 24.379 6.2.8.1.3 p5 2)c): the MCPTT emergency state cleared");
-    check(c->emergency_ && c->priority_pending_, "TS 24.379 6.2.8.1.3 (third case) 4): MEG 3: cancel-pending");
+    check(c->emergency_ && c->priority_pending_,
+          "TS 24.379 6.2.8.1.3 p5 4) (third case): MEG 3: cancel-pending (authorised alert cancel)");
     harness::answer_last("re-INVITE", harness::response(200));
     check(!c->emergency_, "TS 24.379 10.1.1.2.1.4 p4 2): MEG 1: no-emergency");
     check(mea1(*c) && !c->alerts_.contains(me),
@@ -890,6 +891,27 @@ void test_combined_emergency_alert_cancel() {
     harness::answer_last("re-INVITE", harness::response(403));
     check(mea3(*c), "TS 24.379 10.1.1.2.1.4 p6 3): no <alert-ind>: the MEA state reverts (MEA 3)");
     check(c->emergency_, "TS 24.379 10.1.1.2.1.4 p6 1): MEG 2: in-progress");
+  }
+  {
+    // The third case without the right to cancel the alert (clause 6.2.8.1.6: <allow-cancel-emergency-alert> not in
+    // the user profile): 2) does not apply, 3) the user is told; 1) and 4) apply all the same.
+    auto c = group_client();
+    make_active(*c);
+    alert_on(*c);
+    c->cfg_["mcptt"]["enforce_profile_ruleset"] = true;
+    c->profile_loaded_ = true;
+    c->profile_actions_.erase("allow-cancel-emergency-alert");
+    c->run_command("emergency off alert");
+    const auto *reinvite = mcx::fake_sip::count("re-INVITE") ? mcx::fake_sip::last("re-INVITE") : nullptr;
+    const auto text = reinvite ? carried(reinvite) : std::string{};
+    check(reinvite && has_flag(text, "emergency-ind", false) && text.find("alert-ind") == std::string::npos,
+          "TS 24.379 6.2.8.1.3 p5 1), 2): not authorised: the re-INVITE with <emergency-ind> false, no <alert-ind>");
+    check(c->alert_pending_ != "cancel" && c->own_alert_initiated_,
+          "TS 24.379 6.2.8.1.3 p5 2)b): not authorised: no MEA 4, the alert kept");
+    check(c->status_.contains("emergency_alert_cancel_not_authorised"),
+          "TS 24.379 6.2.8.1.3 p5 3): the user told they are not authorised to cancel the alert");
+    check(c->emergency_ && c->priority_pending_,
+          "TS 24.379 6.2.8.1.3 p5 4): MEG 3: cancel-pending (alert cancel not authorised)");
   }
   {
     // The second case: the call only, the alert outstanding: no <alert-ind>, the MCPTT emergency state left set.
@@ -924,17 +946,49 @@ void test_combined_emergency_alert_cancel() {
     check(!c->emergency_state_, "TS 24.379 12.1.1.5 p3 3)b): the MCPTT emergency state cleared");
   }
   {
-    // Without an alert of this user's outstanding the combined request is refused locally.
+    // "MEA 1: no-alert" (the user's alert ended, e.g. by the INFO of clause 6.2.8.1.13 with <alert-ind> "false"), the
+    // user asking to cancel the emergency and the alert: clause 10.1.1.2.1.4 skips the re-INVITE only for a user not
+    // authorised (item 1)); its item 2) takes clause 6.2.8.1.3, whose first case ("MEGC 3" and "MEA 1") applies: 1)
+    // <emergency-ind> "false" (no <alert-ind>), 2) the MCPTT emergency state cleared, 3) "MEG 3: cancel-pending".
     auto c = group_client();
     make_active(*c);
     c->emergency_ = true;
+    c->emergency_state_ = true;
+    c->emergency_call_granted_ = true;
+    check(mea1(*c), "the setup: MEA 1: no-alert");
     bool refused = false;
     try {
       c->run_command("emergency off alert");
     } catch (const std::exception &) {
       refused = true;
     }
-    check(refused && mcx::fake_sip::count("re-INVITE") == 0, "6.2.8.1.3: no alert of the user's (MEA 1): refused");
+    const auto *reinvite = mcx::fake_sip::count("re-INVITE") ? mcx::fake_sip::last("re-INVITE") : nullptr;
+    const auto text = reinvite ? carried(reinvite) : std::string{};
+    check(!refused && reinvite, "TS 24.379 10.1.1.2.1.4 1), 2): MEA 1, an authorised user: the re-INVITE is sent");
+    check(has_flag(text, "emergency-ind", false) && text.find("alert-ind") == std::string::npos,
+          "TS 24.379 6.2.8.1.3 (first case) 1): <emergency-ind> false, no <alert-ind>");
+    check(!c->emergency_state_, "TS 24.379 6.2.8.1.3 (first case) 2): the MCPTT emergency state cleared");
+    check(c->emergency_ && c->priority_pending_ && c->alert_pending_ != "cancel",
+          "TS 24.379 6.2.8.1.3 (first case) 3): MEG 3: cancel-pending, no MEA 4");
+    if (reinvite) harness::answer_last("re-INVITE", harness::response(200));
+    check(!c->emergency_ && mea1(*c), "TS 24.379 10.1.1.2.1.4 p4 2): MEG 1: no-emergency, MEA 1 kept");
+  }
+  {
+    // The same with no call ongoing (clause 12.1.1.5): no alert originated by the user to add (item 6)): the MESSAGE
+    // with <emergency-ind> "false" only, no "MEA 4" (item 8)).
+    auto c = group_client();
+    c->emergency_ = true;
+    c->emergency_state_ = true;
+    bool refused = false;
+    try {
+      c->run_command("emergency off alert");
+    } catch (const std::exception &) {
+      refused = true;
+    }
+    const auto text = refused ? std::string{} : carried(mcx::fake_sip::last("MESSAGE"));
+    check(!refused && has_flag(text, "emergency-ind", false) && text.find("alert-ind") == std::string::npos,
+          "TS 24.379 12.1.1.5 5)b), 6): MEA 1: <emergency-ind> false, no <alert-ind>");
+    check(c->alert_pending_ != "cancel", "TS 24.379 12.1.1.5 8): no <alert-ind>: no MEA 4");
   }
 }
 
