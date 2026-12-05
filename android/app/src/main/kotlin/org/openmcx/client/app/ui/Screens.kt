@@ -940,7 +940,7 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
         Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(when {
-                    call.ambientRole == "listening" -> "Ambient listening"
+                    call.ambientRole == "listening" -> call.terminating?.let { "Ambient listening: being terminated ($it)" } ?: "Ambient listening"
                     call.ambientRole == "listened-to" -> "Ambient listening: you are heard"
                     call.service == "transfer" -> "Transferred call"
                     call.service == "forwarding" -> "Forwarded call"

@@ -341,6 +341,18 @@ class McxClient(
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
+    /** TS 24.379 §17.2.2.1.1 p1: whether the MCPTT service configuration allows ad hoc group calls (null: not read). */
+    @Volatile var mcpttAdhocSupported: Boolean? = null
+
+    /**
+     * TS 24.379 §17.2.2.1.1 p1 (§17.2.5.1.1, the rejoin, follows it; §17.2.2.2.1 p1 over the session): whether ad hoc
+     * group calls are allowed, from the MCPTT service configuration read at login, else read now; one that cannot be
+     * read allows none (as the Linux client, and this client's MCVideo).
+     */
+    suspend fun mcpttAdhocSupport(): Boolean {
+        if (mcpttAdhocSupported == null) tokens?.accessToken?.let { readServiceConfiguration("mcptt", it) }
+        return mcpttAdhocSupported ?: false
+    }
     /** The GMS group documents fetched at login, by group ID. */
     @Volatile var groupDocuments: Map<String, GroupDocument> = emptyMap()
         private set
@@ -856,6 +868,7 @@ class McxClient(
     private suspend fun readServiceConfiguration(service: String, token: String) {
         runCatching { documents.serviceConfiguration(service, token) }
             .mapCatching { text ->
+                if (service == "mcptt") mcpttAdhocSupported = ServiceConfig.adhocSupport(text)
                 if (service == "mcptt") mcpttFloorQueue = ServiceConfig.floorQueue(text)
                 serviceProtection = serviceProtection + (service to ServiceConfig.signallingProtection(text))
                 if (service == "mcdata") mcdataTxLimits = runCatching { org.openmcx.client.mcdata.McdataTxLimits.parse(text) }
@@ -1770,6 +1783,15 @@ class McxClient(
      * alias comes in the status NOTIFY. A take-over carries <take-over> only for the aliases offered as
      * `take-over-possible` (step 6 d); the others are asked for as activations, and taken over once the NOTIFY offers them.
      */
+    /**
+     * The user's own alias request ([aliasRequest]): TS 24.379 §9A.2.1.2 p3 (TS 24.282 §22.2.1.2, TS 24.281 §20.2.1.2),
+     * a deactivation of an alias that a met location criterion activated and locks is suppressed, the user told.
+     */
+    suspend fun userAliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
+        if (action == "deactivate") locationRules.checkUserDeactivation(service, aliases)
+        aliasRequest(action, aliases, service)
+    }
+
     suspend fun aliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
         require(action in setOf("activate", "takeover", "deactivate") && aliases.isNotEmpty()) { "usage: activate|takeover|deactivate <alias>..." }
         val channel = aliasChannels[service] ?: throw IllegalStateException("${service.name} not provisioned")
@@ -1919,6 +1941,20 @@ class McxClient(
         droppedGroups[service] = droppedGroups[service].orEmpty() - join.toSet() + part.filter { it in base }
         event("${service.name} affiliation change: affiliate $join, de-affiliate $part")
         reaffiliate(service)
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.1.1 p5 1) to 3): a call to [group] refused 403 "120 user is not affiliated to this group". The
+     * server has just said the user is not affiliated, so what this client believed is set aside: the PUBLISH of
+     * §9.2.1.2 goes out whatever it was, and true only when a NOTIFY after it (§9.2.1.3) says the user is affiliated;
+     * false when the PUBLISH fails, no such NOTIFY comes, or [group] is not one this client wants.
+     */
+    suspend fun affiliateAfterRefusal(service: McService, group: String): Boolean {
+        val subscription = subscriptions[service] ?: return false
+        if (group !in wantedGroups(service)) return false
+        subscription.affiliations = subscription.affiliations - group
+        return runCatching { reaffiliate(service) }.onFailure { event("${service.name} affiliation after a 403 \"120\": ${it.message}") }
+            .isSuccess && Affiliation.counts(subscription.affiliations[group])
     }
 
     /** The affiliation PUBLISH of [service]'s wanted groups while up: the phase returns to what it was ("ready"). */

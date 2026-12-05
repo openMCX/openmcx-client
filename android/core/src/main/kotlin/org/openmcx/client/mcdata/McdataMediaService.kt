@@ -21,6 +21,7 @@ import org.openmcx.client.msrp.MsrpListener
 import org.openmcx.client.msrp.MsrpMessage
 import org.openmcx.client.msrp.MsrpSession
 import org.openmcx.client.sip.Dialog
+import org.openmcx.client.sip.InviteAccept
 import org.openmcx.client.sip.NameAddr
 import org.openmcx.client.sip.ServerTransaction
 import org.openmcx.client.sip.SipRequest
@@ -100,6 +101,8 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
     override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
         val request = ua.newRequest("INVITE", mcdata.psi, NameAddr(mcdata.psi))
         headers.forEach { (k, v) -> request.headers.add(k, v) }
+        if (headers.none { it.first.equals("Accept", ignoreCase = true) })
+            request.headers.add("Accept", InviteAccept.of(McdataInfo.CONTENT_TYPE))
         val (type, body) = Multipart.encode(parts)
         request.headers.add("Content-Type", type)
         val invite = SipRequest(request.method, request.uri, request.headers, body)

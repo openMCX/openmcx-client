@@ -31,6 +31,14 @@ void Client::require_profile(std::initializer_list<const char *> actions) const 
 }
 
 //------------------------------------------------------------------------------
+// Helper: TS 24.379 clauses 11.1.1.2.1.2 2), 11.1.6.2.1.2 2) a) ii) and 17.2.2.1.2 2): whether the MCPTT user profile
+// read at start-up authorises the user to restrict the reason for failure (<allow-failure-restriction>, TS 24.484
+// clause 8.3.2), so that a refused call is answered 480 without a warning text.
+bool Client::failure_restricted() const {
+  return profile_loaded_ && profile_actions_.contains("allow-failure-restriction");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.2.8 (the authorisation of priority requests from the MCPTT user profile, TS 24.484 clause 8.3.2;
 // with mcptt.enforce_profile_ruleset and the profile read): an unauthorised request is refused before anything is
 // sent (the command fails: "should indicate to the MCPTT user that they are not authorised"). request:

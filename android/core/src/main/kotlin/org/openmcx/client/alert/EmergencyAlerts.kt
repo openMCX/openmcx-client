@@ -15,6 +15,7 @@ import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
 import org.openmcx.client.location.LocationService
 import org.openmcx.client.mcdata.McdataInfo
+import org.openmcx.client.mcptt.FunctionalAliasRules
 import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcvideo.EmergencyLocation
 import org.openmcx.client.mcvideo.McvideoInfo
@@ -115,6 +116,13 @@ class EmergencyAlerts(
     }
     var serviceGroupAlert: ServiceGroupAlert? = null
 
+    /**
+     * TS 24.379 §6.2.9.1 2) c) (TS 24.281 §6.2.9.1): the Emergency <Report> of an alert as the location reporting
+     * configuration's <EmergencyLocationInformation> asks for it (LocationClient.emergencyAlertReport); null without
+     * one, when the alert carries the coordinate (2) d)).
+     */
+    var emergencyReport: (() -> String?)? = null
+
     /** The client's own authorisation of an ad hoc group emergency alert ([cancel]: its cancellation); throws when refused. */
     var authoriseAdhoc: (suspend (cancel: Boolean) -> Unit)? = null
 
@@ -136,7 +144,10 @@ class EmergencyAlerts(
                          val alertReceived: Boolean? = null, val adhocAlert: Boolean? = null, val adhocAlertReceived: Boolean? = null,
                          val criteria: String? = null, val alertArea: Boolean? = null, val groupArea: Boolean? = null,
                          val associatedGroup: String? = null, val reqType: String? = null,
-                         val emergency: Boolean? = null, val imminentPeril: Boolean? = null)
+                         val emergency: Boolean? = null, val imminentPeril: Boolean? = null, val functionalAlias: String? = null)
+
+    private fun Fields.withAlias(alias: String) = Fields(requestUri, callingUser, callingGroup, clientId, alert, originatedBy,
+        alertReceived, adhocAlert, adhocAlertReceived, criteria, alertArea, groupArea, associatedGroup, reqType, emergency, imminentPeril, alias)
 
     private val infoType = when (service) {
         LocationService.MCPTT -> McpttInfo.CONTENT_TYPE; LocationService.MCDATA -> McdataInfo.CONTENT_TYPE; LocationService.MCVIDEO -> McvideoInfo.CONTENT_TYPE
@@ -144,10 +155,10 @@ class EmergencyAlerts(
 
     private fun encode(f: Fields): String = when (service) {
         LocationService.MCPTT -> McpttInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy,
-            adhocAlert = f.adhocAlert, participantCriteria = f.criteria).encode()
+            adhocAlert = f.adhocAlert, participantCriteria = f.criteria, functionalAlias = f.functionalAlias).encode()
         LocationService.MCDATA -> McdataInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy).encode()
         LocationService.MCVIDEO -> McvideoInfo(requestUri = f.requestUri, clientId = f.clientId, adhocAlert = f.adhocAlert,
-            participantCriteria = f.criteria, reqType = f.reqType).encode()
+            participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
     }
 
     private fun decode(text: String): Fields = when (service) {
@@ -163,7 +174,7 @@ class EmergencyAlerts(
         }
         LocationService.MCVIDEO -> McvideoInfo.parse(text).let {
             Fields(it.requestUri, it.callingUserId, it.callingGroupId, it.clientId, adhocAlert = it.adhocAlert,
-                adhocAlertReceived = it.adhocAlertReceived, criteria = it.participantCriteria,
+                originatedBy = it.originatedBy, adhocAlertReceived = it.adhocAlertReceived, criteria = it.participantCriteria,
                 alertArea = it.emergencyAlertArea, groupArea = it.groupGeoArea, associatedGroup = it.associatedGroupId)
         }
     }
@@ -176,8 +187,15 @@ class EmergencyAlerts(
         request.headers.add("P-Preferred-Service", icsi)
         if (service != LocationService.MCDATA) request.headers.add("Accept-Contact", "*;+g.3gpp.${service.lower};require;explicit")
         request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(icsi)}\";require;explicit")
-        val parts = mutableListOf(Part(infoType, encode(fields).toByteArray()))
-        if (location != null) parts += Part(service.mime, location.encode(service).toByteArray())
+        // TS 24.379 §12.1.1.1 4) d), §12.1.1.2 4) d), §12.1A.1.1 4) d), §12.1A.1.2 4) d) (TS 24.281 §11.2.1.1, §12.1A.1.x):
+        // the active functional alias the user uses, if any (MCData has no such element in its alert).
+        val alias = when (service) {
+            LocationService.MCPTT -> FunctionalAliasRules.presented(client.aliases.value)
+            LocationService.MCVIDEO -> client.aliasesOf(McService.MCVIDEO).value.let { s -> s.inUse?.takeIf { it in s.active } }
+            LocationService.MCDATA -> null
+        }
+        val parts = mutableListOf(Part(infoType, encode(if (alias != null) fields.withAlias(alias) else fields).toByteArray()))
+        if (location != null) parts += Part(service.mime, (emergencyReport?.invoke() ?: location.encode(service)).toByteArray())
         // §6.5: a cancellation carries one body, sent as itself; an alert with its location, multipart/mixed.
         val (type, body) = Multipart.body(parts)
         request.headers.add("Content-Type", type)
@@ -197,6 +215,12 @@ class EmergencyAlerts(
     suspend fun send(group: String, on: Boolean, location: EmergencyLocation?, originatedBy: String? = null) {
         check(groupAlerts) { "the ${service.lower} group alert is the service's own" }
         require(originatedBy == null || !on) { "only a cancellation names another user's alert" }
+        // TS 24.379 §12.1.1.1 p1 1), 2): no alert on a group whose document says <preconfigured-group-use-only>: the user
+        // is told and nothing is sent (the cancellation has no such condition). A document not read yet is read now; one
+        // that cannot be read leaves it to the server.
+        if (on && service == LocationService.MCPTT &&
+            (client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
+            throw AlertError("emergency alerts are not allowed on the preconfigured group $group")
         if (on && location == null) throw AlertError("an emergency alert needs this phone's location")
         val response = message(Fields(requestUri = group, clientId = client.config.clientId, alert = on,
             originatedBy = originatedBy?.takeIf { it != userId }), if (on) location else null)
@@ -207,6 +231,28 @@ class EmergencyAlerts(
         } else _alerts.value = _alerts.value - key(originatedBy, group)
         event("alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancelled"}" +
             (originatedBy?.let { " (of $it)" } ?: "") + ": ${response.status}")
+    }
+
+    /**
+     * TS 24.379 §12.1.1.1 4) a) i): the group of an MCPTT emergency alert the user profile's <EmergencyAlert> sets: A)
+     * its "DedicatedGroup", or B) its "UseCurrentlySelectedGroup" entry when no group is [selected]; null when the
+     * selected group is the target (ii)).
+     */
+    fun alertTarget(selected: String?): String? {
+        if (service != LocationService.MCPTT) return null
+        val (info, uri) = client.profile?.emergencyAlertEntry ?: return null
+        return uri?.takeIf { info == "DedicatedGroup" || (info == "UseCurrentlySelectedGroup" && selected == null) }
+    }
+
+    /**
+     * TS 24.379 §6.2.8.1.3 third case, §10.1.1.2.1.4 (2xx) 4): this user's alert on [group] cancelled with the emergency
+     * of a group call (the re-INVITE of McpttService.setPriority): "MEA 1: no-alert", the emergency state cleared.
+     */
+    fun ownAlertCancelledWithCall(group: String) {
+        if (group !in _alerting.value) return
+        _alerting.value = _alerting.value - group
+        emergencyState -= group
+        event("alert on $group cancelled with the call's emergency")
     }
 
     /**
@@ -257,8 +303,14 @@ class EmergencyAlerts(
         event("ad hoc alert ${own.group} criteria now $criteria: ${response.status}")
     }
 
-    /** §12.1A.1.2: cancel this user's ad hoc alert, addressed to the group the server gave it (4) a)). */
-    suspend fun cancelAdhoc() {
+    /**
+     * §12.1A.1.2: cancel this user's ad hoc alert, addressed to the group the server gave it (4) a)); with [originator]
+     * (MCPTT), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
+     * group of that user's alerts this client was notified of (§12.1A.1.3 1)). This user's own ad hoc alert state is
+     * left as it is (7) applies to a request without <originated-by>).
+     */
+    suspend fun cancelAdhoc(originator: String? = null, group: String? = null) {
+        if (originator != null && originator != userId) return cancelAdhocOf(originator, group)
         val own = _adhoc.value ?: throw AlertError("no ad hoc alert to cancel")
         // §12.1A.1.2 1), 2): an unauthorised cancellation (§6.2.8.1.19) is not sent.
         if (!adhocAuthorised(cancel = true)) throw AlertError("cancelling ad hoc group emergency alerts is not allowed for this user")
@@ -267,6 +319,22 @@ class EmergencyAlerts(
         if (!response.isSuccess) throw failure("ad hoc alert ${own.group} cancel", response)
         _adhoc.value = null
         event("ad hoc alert ${own.group} cancelled: ${response.status}")
+    }
+
+    private suspend fun cancelAdhocOf(originator: String, named: String?) {
+        if (service != LocationService.MCPTT) throw AlertError("cancelling another user's ad hoc alert is the MCPTT procedure here")
+        // §12.1A.1.2 1), 2) (§6.2.8.1.19): any cancellation, of this user's alert or of another user's, needs the right.
+        if (!adhocAuthorised(cancel = true)) throw AlertError("cancelling ad hoc group emergency alerts is not allowed for this user")
+        val group = named ?: _alerts.value.values.filter { it.adhoc && it.user == originator }.mapNotNull { it.group }.distinct().let {
+            when (it.size) {
+                1 -> it.single()
+                0 -> throw AlertError("no ad hoc alert of $originator known: name the ad hoc group")
+                else -> throw AlertError("several ad hoc alerts of $originator: name the ad hoc group")
+            }
+        }
+        val response = message(Fields(requestUri = group, clientId = client.config.clientId, adhocAlert = false, originatedBy = originator), null)
+        if (!response.isSuccess) throw failure("ad hoc alert $group of $originator cancel", response)
+        event("ad hoc alert $group of $originator cancel requested: ${response.status}")
     }
 
     // Receiving.
@@ -292,6 +360,23 @@ class EmergencyAlerts(
             }
         }
         return true
+    }
+
+    /**
+     * An alert cancelled in a call re-INVITE rather than by MESSAGE (TS 24.379 §10.1.1.2.1.6 3) b) ii) B),
+     * §10.1.2.2.1.2 3) b) ii) B)): [originator]'s alert on [group], cancelled by [by]; this user's own alert when
+     * [originator] is this user.
+     */
+    fun cancelledInCall(group: String, originator: String, by: String?) =
+        groupAlert(Fields(callingUser = by, callingGroup = group, alert = false, originatedBy = originator), null)
+
+    /**
+     * A group call's emergency or imminent peril indications (an INVITE, re-INVITE or INFO of the call, McpttService):
+     * the group's state as a notification sets it (§10.1.1.2.1.6, §10.1.2.2.1.6, §6.2.8.1.13 3)).
+     */
+    fun callIndication(group: String, user: String?, emergency: Boolean?, imminent: Boolean?) {
+        if (emergency == null && imminent == null) return
+        groupState(Fields(callingGroup = group, callingUser = user, emergency = emergency, imminentPeril = imminent))
     }
 
     private fun groupAlert(info: Fields, location: EmergencyLocation?) {
@@ -322,7 +407,10 @@ class EmergencyAlerts(
         val group = info.callingGroup ?: info.requestUri ?: return
         val before = _groupStates.value[group] ?: GroupPriorityState()
         onGroupState?.invoke(group, info.callingUser, info.emergency, info.imminentPeril)
-        val after = before.copy(emergency = info.emergency ?: before.emergency, imminentPeril = info.imminentPeril ?: before.imminentPeril,
+        // §6.2.8.1.13 3) a) i) (and the NOTE of §6.3.3.1.6 step 3) d)): the emergency state takes over from an imminent
+        // peril state, which ends ("MIG 1: no-imminent-peril") even when <imminentperil-ind> is absent.
+        val imminent = if (info.emergency == true) false else info.imminentPeril ?: before.imminentPeril
+        val after = before.copy(emergency = info.emergency ?: before.emergency, imminentPeril = imminent,
             by = info.callingUser ?: before.by, at = System.currentTimeMillis())
         _groupStates.value = if (!after.emergency && !after.imminentPeril) _groupStates.value - group else _groupStates.value + (group to after)
         event("$group: " + listOfNotNull(info.emergency?.let { if (it) "emergency in progress" else "emergency cancelled" },
@@ -339,6 +427,26 @@ class EmergencyAlerts(
             return
         }
         val user = info.callingUser ?: return
+        if (!on) {
+            // §12.1A.1.3: a cancellation; with <originated-by>, of that user's alert by an authorised user (NOTE 2).
+            val originator = info.originatedBy ?: user
+            if (originator == userId) {
+                // 2) b): this user's own alert cancelled by an authorised user: "AH-MEA 1: no-adhoc-alert".
+                if (user != userId && _adhoc.value != null) {
+                    val own = _adhoc.value!!
+                    _adhoc.value = null
+                    event("own ad hoc alert ${own.group} cancelled by $user")
+                    listener?.ownCancelled(service, group ?: own.group, user)
+                }
+                return
+            }
+            val gone = _alerts.value.filter { (_, a) -> a.adhoc && a.user == originator && (group == null || a.group == group) }
+            if (gone.isEmpty()) return
+            _alerts.value = _alerts.value - gone.keys
+            event("ad hoc alert from $originator ($group) withdrawn" + if (user != originator) " by $user" else "")
+            gone.values.forEach { listener?.alert(it, false) }
+            return
+        }
         if (user == userId) return
         val alert = EmergencyAlert(service, user, group, true, location, info.criteria)
         _alerts.value = if (on) _alerts.value + (key(user, group) to alert) else _alerts.value - key(user, group)

@@ -50,6 +50,7 @@ class LocationRuleProceduresTest {
         "</anyExt></entry></MCPTTGroupInfo><anyExt><FunctionalAliasList><entry index=\"1\"><uri-entry>$alias</uri-entry><anyExt>" +
         "<LocationCriteriaForActivation><EnterSpecificArea>$area</EnterSpecificArea></LocationCriteriaForActivation>" +
         "<LocationCriteriaForDeactivation><ExitSpecificArea>$area</ExitSpecificArea></LocationCriteriaForDeactivation>" +
+        "<manual-deactivation-not-allowed-if-location-criteria-met>true</manual-deactivation-not-allowed-if-location-criteria-met>" +
         "</anyExt></entry></FunctionalAliasList></anyExt></OnNetwork></mcptt-user-profile>"
 
     private fun config() = ClientConfig.parse("""{
@@ -131,7 +132,10 @@ class LocationRuleProceduresTest {
         client.stop()
     }
 
-    /** §9A.2.1.4 and §9.2.1.7.2: crossing the area activates and deactivates the alias, de-affiliates and affiliates. */
+    /**
+     * §9A.2.1.4 and §9.2.1.7.2: crossing the area activates and deactivates the alias, de-affiliates and affiliates; the
+     * user may not deactivate the alias (§9A.2.1.2 p3) nor leave the group (§9.2.1.2) while a rule holds them.
+     */
     @Test fun profileRulesByPosition() = runBlocking {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = start(cores)
@@ -152,6 +156,10 @@ class LocationRuleProceduresTest {
         core.affiliated(emptyList())
         waitFor("de-affiliated") { !Affiliation.counts(client.status.value.mcptt.affiliations[group]) }
         assertEquals(setOf(alias), rules.state.value[McService.MCPTT]!!.aliasesByLocation)
+        // §9A.2.1.2 p3: the user's deactivation of the alias the rule holds is suppressed (the UI's path), no PUBLISH.
+        val held = core.aliasPublishes().size
+        assertTrue(runCatching { client.userAliasRequest("deactivate", listOf(alias)) }.exceptionOrNull()?.message!!.contains("not allowed"))
+        assertEquals(held, core.aliasPublishes().size)
         // Leaving: the affiliation rule (exit) affiliates again.
         rules.position(outside)
         waitFor("rule affiliation") { core.affiliationPublishes().size == publishes + 2 }

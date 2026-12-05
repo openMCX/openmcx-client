@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.openmcx.client.body.McService
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
 import org.openmcx.client.body.ResourceLists
@@ -86,9 +87,20 @@ object PrivateServiceRules {
         "auto" -> "Auto"; "manual" -> "Manual"; else -> null
     }
 
+    /** §11.1.1.2.1.1, §11.1.1.2.2.1: a 480 with warning 175 (call is forwarded), after which a forwarding request is awaited. */
+    fun forwardedBy175(status: Int, warning: String?): Boolean =
+        status == 480 && warning != null && Regex("""\b175\b""").containsMatchIn(warning)
+
     /** §11.1.8.2.2, §11.1.9.2.2: a 480 with warning 175 (call is forwarded) or 191 (forwarding due to migration) is a success. */
     fun forwarded(status: Int, warning: String?): Boolean =
         status == 480 && warning != null && Regex("""\b(175|191)\b""").containsMatchIn(warning)
+
+    /**
+     * §10.1.1.2.1.1 p5: a 403 (Forbidden) with the warning text "120 user is not affiliated to this group" (§4.4: the
+     * code first in the quoted text of a 399 Warning) to a call sent with <remotely-initiated-call-request-ind> "true".
+     */
+    fun notAffiliated(status: Int, warning: String?): Boolean =
+        status == 403 && warning != null && Regex(""""\s*120\b""").containsMatchIn(warning)
 
     /** Annex D.3: whether the Feature-Caps values give the ambient listening call's release capability. */
     fun ambientReleaseAllowed(featureCaps: List<String>): Boolean = featureCaps.any { AMBIENT_RELEASE in it }
@@ -144,17 +156,33 @@ object PrivateServiceRules {
         })
 
     /**
+     * §11.1.1.2.1.1 14C) e) ii) F) (§11.1.1.2.2.1 8) c) ii) G) VI)): a forwarding request with
+     * <forwarding-target-is-functional-alias> "true" has its call carry <called-functional-alias-URI> set to the
+     * <forwarding-target-orig-id>; 14) c) ii) D) (§11.1.1.2.2.1 8) c) ii) D) II)): any call placed for a request carries
+     * the request's own <called-functional-alias-URI>, if any.
+     */
+    fun calledAlias(request: String, info: McpttInfo): String? =
+        info.service["forwarding-target-orig-id"]?.takeIf { request == FORWARD && info.service["forwarding-target-is-functional-alias"] == "true" }
+            ?: info.calledFunctionalAlias
+
+    /**
      * §11.1.1.2.1.1 14A) to 14C): what the call a request asks for carries: a transfer <call-transfer-ind> "true"
      * (14A)) with the Priv-Answer-Mode of the call transferred; a forwarding <call-forwarding-ind> "true" with the
      * forwarded call's <forwarding-sequence-number> incremented (14C) a1)) and its Priv-Answer-Mode; a remotely
      * initiated call <remotely-initiated-call-request-ind> (14A) D)) and the Resource-Priority of
      * <ric-app-level-priority> (§11.1.7.2.2 3) b)).
      */
-    fun followUp(request: String, info: McpttInfo, answerMode: String?, sequence: Int, alongside: Boolean): ServiceCall = when (request) {
-        TRANSFER -> ServiceCall("transfer", mapOf("call-transfer-ind" to "true"), privAnswerMode = answerMode, alongside = alongside)
-        FORWARD -> ServiceCall("forwarding", mapOf("call-forwarding-ind" to "true"), privAnswerMode = answerMode, forwardingSequence = sequence + 1)
-        REMOTE_PRIVATE -> ServiceCall("remote", resourcePriority = info.service["ric-app-level-priority"], remoteRequest = true)
-        REMOTE_GROUP -> ServiceCall("remote", resourcePriority = info.service["ric-app-level-priority"])
+    fun followUp(request: String, info: McpttInfo, answerMode: String?, sequence: Int, alongside: Boolean,
+                 cachedLists: ForwardingLists = ForwardingLists()): ServiceCall = when (request) {
+        TRANSFER -> ServiceCall("transfer", mapOf("call-transfer-ind" to "true"), privAnswerMode = answerMode, alongside = alongside,
+            calledAlias = calledAlias(request, info))
+        // 14C) b) to e): the forwarded call's lists, the cached ones with this request's entry.
+        FORWARD -> ServiceCall("forwarding", mapOf("call-forwarding-ind" to "true"), privAnswerMode = answerMode, forwardingSequence = sequence + 1,
+            forwardingLists = ForwardingLists.appended(cachedLists, info.service, sequence + 1), calledAlias = calledAlias(request, info))
+        REMOTE_PRIVATE -> ServiceCall("remote", resourcePriority = info.service["ric-app-level-priority"], remoteRequest = true,
+            calledAlias = calledAlias(request, info), silent = info.service["notify-remote-user"] == "false")
+        // §10.1.1.2.1.1 14) g): the group call of a remotely initiated group call request (§10.1.5.2.2) says so.
+        REMOTE_GROUP -> ServiceCall("remote", resourcePriority = info.service["ric-app-level-priority"], remoteRequest = true)
         else -> throw IllegalArgumentException("no call for $request")
     }
 }
@@ -173,6 +201,16 @@ object PrivateServiceRules {
  */
 class PrivateServices(private val client: McxClient, private val calls: McpttService) {
     private val config = client.config.mcptt!!
+    /**
+     * §11.1.1.2.1.1 and §11.1.1.2.2.1 (480 "175 call is forwarded") 2): how long a forwarding request is awaited after
+     * the 480 (the participating function sends it with the 480, §11.1.1.3.2 4), 6)); as the Linux client's default.
+     */
+    @Volatile var forwardingWaitMs: Long = 3_000L
+    /** The waits for a forwarding request, by the user whose forwarded call waits (each its own number). */
+    private val forwardingWaits = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val forwardingWaitIds = java.util.concurrent.atomic.AtomicInteger()
+    /** The <forwarded-by-mcptt-id> of a forwarding request that came before the 480 of its call (no wait then). */
+    @Volatile private var forwardingRequestBy: String? = null
     private val _state = MutableStateFlow(PrivateServicesState())
     val state: StateFlow<PrivateServicesState> = _state
     /** Told of a request received with <notify-remote-user> "true", and of the outcomes of this user's requests. */
@@ -362,11 +400,23 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         val notify = info.service["notify-remote-user"] != "false"
         event("remotely initiated group call request from $from for $group")
         record(ServiceRecord(PrivateServiceRules.REMOTE_GROUP, from, group, notify = notify), notify)
-        val extra = PrivateServiceRules.followUp(PrivateServiceRules.REMOTE_GROUP, info, null, 0, false)
         val affiliated = client.status.value.mcptt.affiliations[group] == "affiliated"
-        val success = if (calls.active != null || !affiliated) false else {
+        /** The group call placed: whether it succeeded, and the response that refused it. */
+        suspend fun place(): Pair<Boolean, Pair<Int, String?>?> {
+            val extra = PrivateServiceRules.followUp(PrivateServiceRules.REMOTE_GROUP, info, null, 0, false)
             client.scope.launch { runCatching { calls.serviceGroupCall(group, extra) }.onFailure { extra.outcome.complete(false) } }
-            withTimeoutOrNull(OUTCOME_WAIT_MS) { extra.outcome.await() } ?: false
+            return (withTimeoutOrNull(OUTCOME_WAIT_MS) { extra.outcome.await() } ?: false) to extra.refusal
+        }
+        val success = if (calls.active != null || !affiliated) false else {
+            val (placed, refusal) = place()
+            if (placed || refusal == null || !PrivateServiceRules.notAffiliated(refusal.first, refusal.second)) placed
+            else {
+                // §10.1.1.2.1.1 p5: the server says the user is not affiliated to the group: 1) affiliate (§9.2.1.2);
+                // 2) A), 3) B) not affiliated after it: the rest skipped, the request failed; 4) affiliated: the call
+                // initiated again.
+                event("remotely initiated group call to $group refused 403 \"120\": affiliating again")
+                client.affiliateAfterRefusal(McService.MCPTT, group) && calls.active == null && place().first
+            }
         }
         report(PrivateServiceRules.REMOTE_GROUP, from, group, success)
     }
@@ -376,8 +426,33 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
      * asks for and report its outcome; the requester of a remotely initiated call that is itself called gets no report
      * (§11.1.7.2.2 NOTE). A transferred user keeps its call with the requester meanwhile (§11.1.8.2.2).
      */
+    /**
+     * §11.1.1.2.1.1 and §11.1.1.2.2.1 (480 "175 call is forwarded" 1) to 4)): the call to [target] was forwarded; a
+     * forwarding request is awaited, and without one in [forwardingWaitMs] the forwarding private call response "fail"
+     * goes to [target] (the MCPTT ID previously called, in the resource list; <response-type> the annex F.1.2 value
+     * "forward-private-call-response"). A forwarding request that came first leaves nothing to wait for.
+     */
+    internal fun awaitForwardingRequest(target: String) {
+        if (forwardingRequestBy == target) { forwardingRequestBy = null; return }
+        val id = forwardingWaitIds.incrementAndGet()
+        forwardingWaits[target] = id
+        event("call to $target forwarded: a forwarding request awaited for $forwardingWaitMs ms")
+        client.scope.launch {
+            delay(forwardingWaitMs)
+            if (!forwardingWaits.remove(target, id)) return@launch
+            event("no forwarding request for the call to $target")
+            runCatching { send(target, McpttInfo(service = mapOf("response-type" to "forward-private-call-response",
+                "forwarding-call-outcome" to "fail")), "forwarding private call response to") }
+        }
+    }
+
     private suspend fun placeFollowUp(type: String, from: String, info: McpttInfo) {
         val forward = type == PrivateServiceRules.FORWARD
+        if (forward) {
+            // The wait of the user whose call this request forwards ends (every wait, a request naming none).
+            val by = info.service["forwarded-by-mcptt-id"]
+            if (by == null) forwardingWaits.clear() else if (forwardingWaits.remove(by) == null) forwardingRequestBy = by
+        }
         val target = (if (forward) info.service["forwarding-target-id"] else info.calledPartyId) ?: return
         val requester = if (forward) info.service["forwarded-by-mcptt-id"] ?: from else from
         val notify = info.service["notify-remote-user"] != "false"
@@ -392,7 +467,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
             forwarded ?: calls.history.lastOrNull { it.outgoing && it.type == CallType.PRIVATE && it.peer == requester }
         } else calls.active?.takeIf { it.peer == from && it.type == CallType.PRIVATE }
         val extra = PrivateServiceRules.followUp(type, info, followed?.answerMode, followed?.forwardingSequence ?: 0,
-            alongside = type == PrivateServiceRules.TRANSFER && followed != null)
+            alongside = type == PrivateServiceRules.TRANSFER && followed != null, cachedLists = calls.forwardingLists)
         val commencement = if (type == PrivateServiceRules.REMOTE_PRIVATE) PrivateServiceRules.commencement(info.service["ric-commencement-mode"])
             else Commencement.AUTOMATIC
         val success = if (calls.active != null && !extra.alongside) false else {

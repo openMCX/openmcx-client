@@ -80,6 +80,8 @@ data class CallItem(
     val mayRelease: Boolean = true,
     /** The private call service the call is for (transfer, forwarding, remote, call-back), if any. */
     val service: String? = null,
+    /** TS 24.379 §11.1.6.2.2.4: the ambient listening call is being terminated, with this release reason. */
+    val terminating: String? = null,
 )
 
 /** A call-back request another user sent this user (TS 24.379 §11.1.5.2.2). */
@@ -504,7 +506,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
         return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
-            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service)
+            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating)
     }
     // A hidden ambient listening call (the listened-to user's, TS 24.379 §11.1.6.2.0, §11.1.6.2.1.1, §11.1.6.2.1.2) is not shown.
     val calls = mcptt?.calls?.value?.filter { !it.hidden } ?: emptyList()
@@ -740,7 +742,7 @@ object EngineActions : UiActions {
     override fun callPrivateEmergency(target: String) = place(target) { Engine.mcptt?.privateCall(target, Commencement.AUTOMATIC, emergency = true) }
     override fun aliasChange(action: String, alias: String, service: String) {
         Engine.scope.launch {
-            runCatching { Engine.client?.aliasRequest(action, listOf(alias), McService.valueOf(service.uppercase())) }
+            runCatching { Engine.client?.userAliasRequest(action, listOf(alias), McService.valueOf(service.uppercase())) }
                 .onFailure { Engine.callFailure.value = "Functional alias ${alias.short()}: ${it.message}" }
         }
     }

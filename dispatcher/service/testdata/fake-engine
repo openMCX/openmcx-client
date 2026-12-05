@@ -3,7 +3,7 @@
 # the authorization code "good" with the code verifier "v1" (a sign-in on IdMS's page,
 # whose request --authorization-request prints); activation writes the account "d1" into
 # the configuration; the control FIFO line "refuse" makes it report what it reports when
-# IdMS refuses a token renewal.
+# IdMS refuses a token renewal; "log-off" is recorded next to the status file and reported logged off.
 config= activate= secret= request=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,5 +44,9 @@ trap 'echo "{\"event\":\"stopped\"}"; exit 0' TERM
 while :; do
   if read -r line < "$fifo"; then
     [ "$line" = refuse ] && echo '{"event":"client_error","reason":"token renewal: IdMS user authentication failed"}'
+    if [ "$line" = log-off ]; then
+      echo log-off >> "$status.commands"
+      echo '{"authorized":false,"registered":false,"logged_off":true,"deregistered":200,"call_state":"idle"}' > "$status"
+    fi
   fi
 done

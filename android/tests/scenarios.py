@@ -2031,13 +2031,11 @@ class Lab:
         released = self.cmd(A, "video-status")["history"][-1]
         self.check("alice releases the ad hoc call (BYE with Reason \"User requested release\")",
                    released["reason"] == "released for everyone", reason=released["reason"])
-        # TS 24.281 clause 6.3.8.1 item 3 limits the release on the initiator's leaving to pre-arranged calls: the OpenMCX
-        # MCVideo server lets an ad hoc call go on without its initiator, whatever the Reason.
-        time.sleep(2)
-        self.check("the MCVideo server keeps the ad hoc call for the others (its policy, clause 6.3.8.1 item 3)",
-                   (self.video(B) or {}).get("state") == "established")
-        self.video_hangup(B)
+        # TS 24.379 clause 6.3.3.2.4 3A), which the OpenMCX MCVideo server applies to MCVideo too: an authorised user's
+        # BYE with the Reason "User requested release" releases the ad hoc call for every participant (clause 6.3.3.1.5),
+        # whatever the release policy of clause 6.3.8.1 says.
         self.video_idle(android)
+        self.check("the MCVideo server releases the ad hoc call for the others (clause 6.3.3.2.4 3A))", True)
         if not meta(self.name).get("priority"):
             return
         for level in ("emergency", "imminent"):

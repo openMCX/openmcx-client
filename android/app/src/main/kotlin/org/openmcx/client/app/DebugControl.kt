@@ -109,7 +109,10 @@ class DebugControl(private val context: Context) {
         "group" -> call { it.groupCall(args.firstOrNull { a -> a.startsWith("sip:") } ?: Engine.client!!.config.mcptt!!.groups.first(),
             when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicitChoice(args)) }
         // priority emergency|imminent on|off: the state of the call in progress (§6.2.8)
-        "priority" -> { mcptt().setPriority(args[0] == "emergency", args.getOrNull(1) != "off"); mcptt().active?.priority ?: "no call" }
+        // priority emergency|imminent [off]   or   priority emergency off alert: cancel the user's own alert with it
+        // (TS 24.379 §6.2.8.1.3 third case, group calls)
+        "priority" -> { mcptt().setPriority(args[0] == "emergency", args.getOrNull(1) != "off", withAlert = args.getOrNull(2) == "alert")
+            mcptt().active?.priority ?: "no call" }
         // adhoc [broadcast] <MCPTT ID>... | adhoc [broadcast] criteria <criteria> (TS 24.379 §17.2.2.1.1 steps 9, 11, 12)
         "adhoc" -> call {
             val broadcast = args.firstOrNull() == "broadcast"
@@ -444,13 +447,19 @@ class DebugControl(private val context: Context) {
             .put("current", Engine.serverAddress.current).put("profile", Engine.serverAddress.profile).put("edited", Engine.serverAddress.edited)
         // The emergency alert of the Call tab: alert on|off [mcptt|mcdata|video]
         "alert" -> JSONObject().put("result", Engine.emergencyAlert(args.firstOrNull() != "off", args.getOrNull(1))).put("state", alertState())
-        // adhoc-alert <criteria> [mcptt|video]   or   adhoc-alert cancel
-        // TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
+        // adhoc-alert <criteria> [mcptt|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
+        // (TS 24.379 §12.1A.1.2 4) e): another user's MCPTT ad hoc alert)   or   TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
         "adhoc-alert" -> if (args.firstOrNull() == "modify") {
             val video = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }
                 ?: throw IllegalStateException("MCVideo not provisioned")
             video.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
             JSONObject().put("criteria", args[1]).put("state", alertState())
+        } else if (args.firstOrNull() == "cancel" && args.size > 1) {
+            val mcptt = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?: throw IllegalStateException("MCPTT not provisioned")
+            mcptt.cancelAdhoc(args[1], args.getOrNull(2))
+            Engine.alertsChanged()
+            JSONObject().put("cancel-requested", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel") {
             val done = Engine.alertHandlers.filter { it.adhoc.value != null }.map { h -> h.service.lower to runCatching { h.cancelAdhoc() }.exceptionOrNull()?.message }
             Engine.alertsChanged()
@@ -708,8 +717,7 @@ class DebugControl(private val context: Context) {
         if (action == "use") client.useAlias(args.getOrNull(1)?.takeIf { it != "none" }, service)
         else {
             // §9A.2.1.2 (TS 24.282 §22.2.1.2, TS 24.281 §20.2.1.2): not an alias a met location criterion holds and locks.
-            if (action == "deactivate") client.locationRules.checkUserDeactivation(service, args.drop(1))
-            client.aliasRequest(action, args.drop(1), service)
+            client.userAliasRequest(action, args.drop(1), service)
         }
         return aliasJson(service)
     }

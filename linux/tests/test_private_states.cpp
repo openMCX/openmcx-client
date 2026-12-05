@@ -27,6 +27,8 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <tuple>
+
 namespace {
 
 using harness::check;
@@ -1112,6 +1114,23 @@ void test_busy_rejection() {
     const auto warning = mcx::get_header(answer.headers, "Warning");
     check(answer.status_code == 486 && mcx::client_rules::has_warning(warning, 124) && c->dialog_ == "private-dialog",
           what);
+  }
+  // The user authorised to restrict the reason for failure (<allow-failure-restriction>, TS 24.484): "SIP 480
+  // (Temporarily unavailable) response not including warning texts"; a first-to-answer call keeps step 8) c)'s 486.
+  for (const auto &[session_type, mode, status, what] :
+       {std::tuple{"private", "Auto", 480,
+                   "TS 24.379 11.1.1.2.1.2 2): busy, <allow-failure-restriction>: 480 without a warning text"},
+        std::tuple{"first-to-answer", "Manual", 486,
+                   "TS 24.379 11.1.1.2.1.2 8)c): busy first-to-answer call, <allow-failure-restriction>: still 486"},
+        std::tuple{"ambient-listening", "Auto", 480,
+                   "TS 24.379 11.1.6.2.1.2 2)a)ii): busy, <allow-failure-restriction>: 480 without a warning text"}}) {
+    auto c = authorised_client();
+    c->profile_loaded_ = true;
+    c->profile_actions_.insert("allow-failure-restriction");
+    in_private_call(*c, 1, 1, 1);
+    const auto answer = invite(*c, session_type, mode);
+    const auto warning = mcx::get_header(answer.headers, "Warning");
+    check(answer.status_code == status && (status == 480) == warning.empty() && c->dialog_ == "private-dialog", what);
   }
 }
 

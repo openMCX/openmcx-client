@@ -380,8 +380,9 @@ was checked by `McvideoProceduresTest` only; on openmcx-server branch `android-s
 | `p7b-x2`: `--mcvideo --priority --protected --xml-protection --integrity-protection --mcvideo-priority client-a=7:4 --mcvideo-priority client-b=5` | S1-S6, S16, V1-V6 | 134/136: everything but two S5 checks (MCPTT ad hoc floor control is not protected; see CONFORMANCE.md). MCData authorised, S6 15/15 |
 | `p7b-u1`: `--mcvideo --priority` | S1-S6, S16, V1-V4, V6 (V5 needs protection) | 135/135, S16 18/18 |
 
-The OpenMCX MCVideo server lets an ad hoc call go on without its initiator (TS 24.281 §6.3.8.1 item 3), whatever the
-BYE's Reason, and its ad hoc re-INVITE changes the participants only: an ad hoc call's emergency cannot be cancelled
+The OpenMCX MCVideo server releases an ad hoc call for every participant when an authorised user's BYE carries the
+Reason "User requested release" (TS 24.379 §6.3.3.2.4 3A)); a BYE without it leaves the call to the others (TS 24.281
+§6.3.8.1 item 3). Its ad hoc re-INVITE changes the participants only: an ad hoc call's emergency cannot be cancelled
 in the call there (it ends with the call). `tests/video.py` needs the phones' cameras and was not run on redroid.
 
 ### Suite fixes (android-q3-mcvideo)

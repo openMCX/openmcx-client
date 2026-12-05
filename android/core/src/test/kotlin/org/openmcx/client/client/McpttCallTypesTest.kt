@@ -30,12 +30,14 @@ import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
 import org.openmcx.client.mcptt.CallType
 import org.openmcx.client.mcptt.LocalMedia
+import org.openmcx.client.mcptt.CallError
 import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.McpttService
 import org.openmcx.client.mcptt.Regroup
 import org.openmcx.client.sip.Headers
 import org.openmcx.client.sip.SipRequest
+import org.openmcx.client.sip.SipResponse
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -62,9 +64,17 @@ class McpttCallTypesTest {
                   "subscribe_group_documents": false $floorPriority},
         "media": {"port_range": [21000, 21400], "amr_wb_mode": 2}}""")
 
-    private val noHttp = object : HttpClient {
+    /** The CMS: only the MCPTT service configuration, ad hoc group calls allowed or not (TS 24.379 §17.2.2.1.1 p1). */
+    private fun cms(adhoc: Boolean) = object : HttpClient {
         override suspend fun request(method: String, url: String, headers: Map<String, String>, body: ByteArray?) =
-            HttpResponse(404, emptyMap(), ByteArray(0))
+            if (method == "GET" && url.endsWith("org.3gpp.mcptt.service-config/global/service-config.xml"))
+                HttpResponse(200, mapOf("Content-Type" to listOf("application/vnd.3gpp.mcptt-service-config+xml")),
+                    ("<?xml version=\"1.0\"?><service-configuration-info xmlns=\"urn:3gpp:mcptt:mcpttServiceConfig:1.0\">" +
+                        "<service-configuration-params><on-network><signalling-protection><confidentiality-protection>false</confidentiality-protection>" +
+                        "<integrity-protection>false</integrity-protection></signalling-protection><anyExt><adhoc-group-call><allow-adhoc-group-call-support>$adhoc" +
+                        "</allow-adhoc-group-call-support></adhoc-group-call></anyExt></on-network></service-configuration-params>" +
+                        "</service-configuration-info>").toByteArray())
+            else HttpResponse(404, emptyMap(), ByteArray(0))
     }
     private val silence = object : AudioDevices {
         override fun source(duplex: Boolean) = object : AudioSource { override fun read(frame: ShortArray): Boolean { Thread.sleep(20); frame.fill(0); return true }; override fun close() {} }
@@ -90,8 +100,8 @@ class McpttCallTypesTest {
     }
 
     /** The server's SDP: an answer to the client's offer in [request], or an offer ([floor] false: no floor control). */
-    private fun serverSdp(request: SipRequest? = null, floor: Boolean = true, priority: Int? = null): String {
-        val server = LocalMedia("127.0.0.1", 4002, 5002, 777, floorControl = floor)
+    private fun serverSdp(request: SipRequest? = null, floor: Boolean = true, priority: Int? = null, audioPort: Int = 4002): String {
+        val server = LocalMedia("127.0.0.1", audioPort, 5002, 777, floorControl = floor)
         if (request == null) return McpttSdp.offer(server)
         val offer = McpttSdp.remote(part(request, "application/sdp")!!)
         return McpttSdp.answer(if (priority != null) offer.copy(floorPriority = priority) else offer, server)
@@ -99,10 +109,11 @@ class McpttCallTypesTest {
 
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
-    private fun start(floorPriority: String = "", answer: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
+    private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {},
+                      answer: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
-        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), noHttp,
-            connector = { _, _ -> FakeSipCore(bodyFor = answer, headersFor = { r ->
+        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), cms(adhoc),
+            connector = { _, _ -> FakeSipCore(bodyFor = answer, onAnswer = onAnswer, headersFor = { r ->
                 // The MCPTT session identity in the 200 (OK)'s Contact (§17.2.5.1.1).
                 if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList() }).also { cores += it } })
         client.tokens = tokens()
@@ -173,6 +184,37 @@ class McpttCallTypesTest {
         waitFor("released") { call.state == "released" }
         assertEquals("not selected for call", call.releaseReason)
         lab.client.stop()
+    }
+
+    /**
+     * §11.1.2 with RFC 3264 §6.1: a call without floor control is answered with the media ready to receive, but its speech
+     * goes out only once the 200 (OK) carrying the answer has been sent: none arrives while the 200 is being written.
+     */
+    @Test
+    fun answerWithoutFloorControlSpeaksOnlyOnceTheAnswerIsSent() {
+        val rtp = java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1")).apply { soTimeout = 2000 }
+        val early = java.util.concurrent.atomic.AtomicInteger(-1)
+        val lab = start(onAnswer = { response ->
+            if (response.status != 200 || !response.headers["CSeq"]!!.endsWith("INVITE")) return@start
+            Thread.sleep(400) // the 200 is still being written: speech now would precede the answer
+            rtp.soTimeout = 1
+            early.set(try { rtp.receive(java.net.DatagramPacket(ByteArray(1500), 1500)); 1 } catch (e: java.net.SocketTimeoutException) { 0 })
+            rtp.soTimeout = 2000
+        })
+        try {
+            val info = McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob)
+            val body = Multipart.encode(listOf(Part("application/sdp", serverSdp(floor = false, audioPort = rtp.localPort).toByteArray()),
+                Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+            fromCore(lab.core, "INVITE", "nf1", body, listOf("Answer-Mode" to "Auto", "Session-Expires" to "90",
+                "Supported" to "timer", "Require" to "timer"))
+            val ok = generateSequence { lab.core.answer() }.first { it.status >= 200 }
+            assertEquals(200, ok.status)
+            assertEquals("no speech before the 200 (OK) was sent", 0, early.get())
+            rtp.receive(java.net.DatagramPacket(ByteArray(1500), 1500)) // and speech once it was
+        } finally {
+            rtp.close()
+            lab.client.stop()
+        }
     }
 
     /** §11.1.1.2.1.2 step 8 c): a first-to-answer invitee busy on another call answers 486; CANCEL gives 487 (SIP CANCEL 4). */
@@ -346,6 +388,35 @@ class McpttCallTypesTest {
         lab.client.stop()
     }
 
+    /**
+     * TS 24.379 §16.2.1.2 1): a regroup this client knows to be in the in-progress emergency state (here: its call is an
+     * emergency call) is not removed: the user is told, no MESSAGE is sent. Once the call is over, it is removed.
+     */
+    @Test
+    fun regroupRemovalRefusedInEmergency() = runBlocking {
+        val regroup = "sip:operations-regroup-2@mcx.test"
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = regroup)) })
+        lab.core.message(Regroup.CONTENT_TYPE, Regroup("create", regroup, "sip:operations-preconf@mcx.test", groups = listOf(group)).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("notified") { regroup in lab.service.regroups.state.value.regroups }
+        val call = lab.service.groupCall(regroup)
+        // Another member's emergency: the server's re-INVITE puts the call into it (§6.2.8.1).
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = regroup, callingUserId = bob, emergency = true).encode().toByteArray())))
+        fromCore(lab.core, "INVITE", invite.callId, body, toTag = invite.from.tag, branch = "z9hG4bKrg2")
+        assertEquals(200, lab.core.answer().status)
+        waitFor("emergency") { call.priority == "emergency" }
+        val messages = lab.core.requests.count { it.method == "MESSAGE" }
+        val refused = runCatching { lab.service.regroups.request("remove", regroup) }.exceptionOrNull()
+        assertTrue(refused?.message.orEmpty(), refused?.message.orEmpty().contains("in-progress emergency state"))
+        assertEquals(messages, lab.core.requests.count { it.method == "MESSAGE" })
+        lab.service.hangup(call)
+        waitFor("released") { lab.service.calls.value.none { it.state != "released" } }
+        assertEquals(200, lab.service.regroups.request("remove", regroup).status)
+        lab.client.stop()
+    }
+
     /** A regroup notice that does not come from this user's participating function is refused. */
     @Test
     fun regroupNoticeFromAnotherSourceIsRefused() {
@@ -365,6 +436,126 @@ class McpttCallTypesTest {
         assertNull(McpttSdp.remote(part(lab.core.requests.last { it.method == "INVITE" }, "application/sdp")!!).floorPriority)
         assertNotNull(call.dialog)
         lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.1.6 3) b) ii) B): a re-INVITE with <emergency-ind> and <alert-ind> "false" and <originated-by>
+     * cancels that user's alert along with the call's emergency state (the server sends the joined members no MESSAGE
+     * then, §12.1.3.2 2) d)): this user's own alert, or another member's. A re-INVITE without <alert-ind> cancels none.
+     */
+    @Test
+    fun alertCancelledInCallReinvite() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val cancelled = CopyOnWriteArrayList<Triple<String, String, String?>>()
+        lab.service.onAlertCancelledInCall = { g, originator, by -> cancelled += Triple(g, originator, by) }
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        fun reinvite(info: McpttInfo, branch: String) {
+            val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+            fromCore(lab.core, "INVITE", invite.callId, body, toTag = invite.from.tag, branch = branch)
+            assertEquals(200, lab.core.answer().status)
+        }
+        reinvite(McpttInfo(callingGroupId = group, callingUserId = bob, emergency = false, alert = false, originatedBy = alice), "z9hG4bKac1")
+        waitFor("own alert cancelled") { cancelled.size == 1 }
+        assertEquals(Triple(group, alice, bob), cancelled.single())
+        reinvite(McpttInfo(callingGroupId = group, callingUserId = bob, emergency = false, alert = false, originatedBy = carol), "z9hG4bKac2")
+        waitFor("carol's alert cancelled") { cancelled.size == 2 }
+        assertEquals(Triple(group, carol, bob), cancelled.last())
+        reinvite(McpttInfo(callingGroupId = group, callingUserId = bob, emergency = false), "z9hG4bKac3")
+        Thread.sleep(300)
+        assertEquals(2, cancelled.size)
+        assertEquals("normal", call.priority)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §6.2.8.1.3 third case, §10.1.1.2.1.4 2): the emergency cancellation of a group call with the user's own
+     * alert up carries <alert-ind> "false" with <emergency-ind> "false"; the 2xx ends the alert ("MEA 1"). Without an
+     * alert up ("MEA 1" already) only the emergency is cancelled.
+     */
+    @Test
+    fun emergencyCancelledWithTheOwnAlert() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        // The server makes the call an emergency call.
+        val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true).encode().toByteArray())))
+        fromCore(lab.core, "INVITE", invite.callId, body, toTag = invite.from.tag, branch = "z9hG4bKec1")
+        assertEquals(200, lab.core.answer().status)
+        waitFor("emergency") { call.priority == "emergency" }
+        var alertUp = true
+        val cancelled = CopyOnWriteArrayList<String>()
+        lab.service.ownAlertUp = { alertUp && it == group }
+        lab.service.onOwnAlertCancelled = { cancelled += it; alertUp = false }
+        assertTrue(runCatching { lab.service.setPriority(emergency = false, enabled = false, withAlert = true) }.isFailure)
+        lab.service.setPriority(emergency = true, enabled = false, withAlert = true)
+        fun sentInfo() = McpttInfo.parse(Multipart.parse(lab.core.requests.last { it.method == "INVITE" }.contentType,
+            lab.core.requests.last { it.method == "INVITE" }.body).first { it.mediaType == McpttInfo.CONTENT_TYPE }.text)
+        assertEquals(false, sentInfo().emergency)
+        assertEquals(false, sentInfo().alert)
+        assertEquals(listOf(group), cancelled)
+        assertEquals("normal", call.priority)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.1.2.1.6 1) d), 4) b): the emergency and imminent peril indications of a group call's re-INVITE set the
+     * group's states (onGroupPriority, to the MCPTT EmergencyAlerts); a private call's do not.
+     */
+    @Test
+    fun groupCallIndicationsReachTheGroupState() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val seen = CopyOnWriteArrayList<List<Any?>>()
+        lab.service.onGroupPriority = { g, user, emergency, imminent -> seen += listOf(g, user, emergency, imminent) }
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, imminentPeril = true).encode().toByteArray())))
+        fromCore(lab.core, "INVITE", invite.callId, body, toTag = invite.from.tag, branch = "z9hG4bKgp1")
+        assertEquals(200, lab.core.answer().status)
+        waitFor("indication") { seen.isNotEmpty() }
+        assertEquals(listOf(group, bob, null, true), seen.single())
+        assertEquals("imminent", call.priority)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /** §17.2.2.1.2 4) b): an ad hoc group call invited with <adhoc-emergency-ind> "true" is an emergency call (MEAG). */
+    @Test
+    fun adhocEmergencyIndicationOfAnIncomingCall() {
+        val lab = start()
+        val adhoc = "sip:adhoc-9@mcx.test"
+        val info = McpttInfo(sessionType = "adhoc", callingGroupId = adhoc, callingUserId = bob, requestUri = alice).encode()
+            .replace("</mcptt-Params>", "<anyExt><adhoc-emergency-ind>true</adhoc-emergency-ind></anyExt></mcptt-Params>")
+        assertEquals(true, McpttInfo.parse(info).adhocEmergency)
+        val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.toByteArray())))
+        fromCore(lab.core, "INVITE", "ahe1", body, listOf("Answer-Mode" to "Auto"))
+        waitFor("answered") { lab.core.answers.any { it.status == 200 } || lab.service.calls.value.isNotEmpty() }
+        waitFor("the call") { lab.service.calls.value.any { it.groupId == adhoc } }
+        assertEquals("emergency", lab.service.calls.value.single { it.groupId == adhoc }.priority)
+        lab.client.stop()
+    }
+
+    /**
+     * §17.2.2.1.1 p1 (§17.2.5.1.1): without <allow-adhoc-group-call-support> "true" no ad hoc call is placed, nothing
+     * sent. §17.2.2.1.2 1) c), 2): an ad hoc invitation naming no ad hoc group is refused 488 with warning 150.
+     */
+    @Test
+    fun adhocAdmission() = runBlocking {
+        val lab = start(adhoc = false)
+        val refused = runCatching { lab.service.adhocCall(listOf(bob)) }.exceptionOrNull()
+        assertTrue("$refused", refused is CallError && "not allowed" in refused.message!!)
+        assertTrue(lab.core.requests.none { it.method == "INVITE" })
+        val body = Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "adhoc", callingUserId = bob, requestUri = alice).encode().toByteArray())))
+        fromCore(lab.core, "INVITE", "adm1", body)
+        val answer = lab.core.answer()
+        assertEquals(488, answer.status)
+        assertTrue(answer.headers["Warning"]!!.contains("150"))
         lab.client.stop()
     }
 }

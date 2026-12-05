@@ -338,8 +338,15 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         event("call ${c.id}: REFER to ${targets.joinToString()} (${info.sessionType})")
         val response = try { svc.ua.send(SipRequest("REFER", request.uri, request.headers, body)) }
             catch (e: Exception) { free(c); throw CallError("REFER: ${e.message}") }
+        if (c.type == CallType.PRIVATE) svc.privateCallAnswered(response.status, response.headers["Warning"])
         if (!response.isSuccess) {
             free(c)
+            if (c.type == CallType.PRIVATE) {
+                val warning = response.headers["Warning"]
+                c.forwardedRefusal = PrivateServiceRules.forwarded(response.status, warning)
+                // §11.1.1.2.2.1 (480 "175") 1), 2): a forwarding request is awaited.
+                if (PrivateServiceRules.forwardedBy175(response.status, warning)) c.peer?.let { svc.services.awaitForwardingRequest(it) }
+            }
             throw CallError("REFER: ${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " (${it})" } ?: ""), response.status)
         }
         control.referAccepted()
@@ -446,7 +453,11 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 val c = call
                 val w = pending
                 if (w != null) { pending = null; w.complete(null) }
-                else if (c != null) { call = null; svc.release(c, "released by the server (Disconnect)") }
+                else if (c != null) {
+                    call = null
+                    // §11.1.6.2.2.5: an ambient listening call the INFO of §11.1.6.2.2.4 announced ends with its reason.
+                    svc.release(c, c.terminating?.let { "released by the server (Disconnect): $it" } ?: "released by the server (Disconnect)")
+                }
             }
         }
         publish()
@@ -523,7 +534,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val c = call
         if (request.method == "INVITE" && c != null && offer != null) {
             // §6.2.8.1.16 (and the first-to-answer key re-INVITE, not handled: protected calls do not go over the session).
-            info?.let { svc.notePriority(c, it) }
+            info?.let { svc.notePriority(c, it); svc.noteAlertCancelled(c, it) }
             tx.respond(200, body = answer(offer, (c.media?.local ?: local!!)).toByteArray(), contentType = "application/sdp",
                 extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
             return true
@@ -548,14 +559,22 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     /**
      * TS 24.379 §10.1.1.2.2.2 with §10.1.1.2.1.2 ("re-INVITE" for "INVITE"), §11.1.1.2.2.2: a call offered in the
-     * session's dialog, manual commencement (NOTE 1 of §6.3.2.2.6.3): busy, 486; else the user is alerted (180 for a
+     * session's dialog, manual commencement (NOTE 1 of §6.3.2.2.6.3): busy, as BusyRefusal; else the user is alerted (180 for a
      * private call) and answers; the answer is the session's media, "mc_no_floor_ctrl" for an offer with it (TS 24.380
      * §14.3.7, as the Linux client's 9eaa3ac); the Connect that follows the 200 (OK) gives the call its session identity.
      */
     private suspend fun offeredByReinvite(tx: ServerTransaction, info: McpttInfo, offer: RemoteMedia, timerHeaders: List<Pair<String, String>>) {
-        if (call != null || svc.active != null) { tx.respond(486); return }
-        if (offer.keyMgmt != null || svc.protectedMedia) { tx.respond(488); return }
         val type = CallType.of(info.sessionType) ?: CallType.PREARRANGED
+        // §17.2.2.2.2 with §17.2.2.1.2 1), 2): an ad hoc invitation refused gets its warning text.
+        val adhoc = type == CallType.ADHOC
+        if (call != null || svc.active != null) { svc.refuseBusy(tx, info.sessionType); return }
+        if (adhoc && AdhocRules.invalid(info, svc.config.userId)) {
+            tx.respond(488, extra = listOf("Warning" to AdhocRules.invalidWarning(svc.ua.sentBy))); return
+        }
+        // Protected calls do not go over the session here (an ad hoc call: no security information, step 7).
+        if (offer.keyMgmt != null || svc.protectedMedia) {
+            tx.respond(488, extra = if (adhoc) listOf("Warning" to AdhocRules.securityWarning(svc.ua.sentBy)) else emptyList()); return
+        }
         val c = Call(svc.ids.incrementAndGet(), type, false, info.callingUserId, if (type == CallType.PRIVATE) null else info.callingGroupId)
         c.floorControl = offer.floorControl && !offer.noFloorControl
         c.preEstablished = true
@@ -567,9 +586,14 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         svc._calls.value = svc._calls.value + c
         c.state = "ringing"
         if (type == CallType.PRIVATE) tx.respond(180)
-        svc.listener?.incoming(c)
+        // §17.2.2.2.2 with §17.2.2.1.2 9) a): an ad hoc call offered with Answer-Mode "Auto" to a client answering
+        // automatically is answered at once (the automatic commencement procedures, §6.2.3.1.2); otherwise, and for the
+        // other calls (§6.3.2.2.6.3 NOTE 1: Manual Answer implied), the user's answer.
+        val automatic = adhoc && PrivateServiceRules.answerMode(tx.request.headers["Answer-Mode"]) == "Auto" && svc.config.answerMode != "manual"
+        if (automatic) c.answered.complete(true) else svc.listener?.incoming(c)
         svc.changed(c)
-        svc.event("call ${c.id}: ${info.sessionType} call from ${info.callingUserId} offered over the pre-established session (re-INVITE)")
+        svc.event("call ${c.id}: ${info.sessionType} call from ${info.callingUserId} offered over the pre-established session (re-INVITE)" +
+            if (automatic) ", answered automatically" else "")
         val decision = withTimeoutOrNull(svc.config.manualAnswerTimeout * 1000L) { c.answered.await() }
         if (decision != true) {
             tx.respond(480, extra = listOf("Warning" to "399 ${svc.ua.sentBy} \"110 user declined the call invitation\""))
@@ -588,6 +612,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         pending = waiting
         tx.respond(200, body = answer(offer, callLocal).toByteArray(), contentType = "application/sdp",
             extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
+        // §11.1.5.2.3: the 200 (OK) to a private call from the user this user asked to call back fulfils the request.
+        if (type == CallType.PRIVATE && info.sessionType != CallType.AMBIENT) info.callingUserId?.let { svc.services.calledBy(it) }
         control.reinviteAnswered()
         publish()
         val connect = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { waiting.await() }

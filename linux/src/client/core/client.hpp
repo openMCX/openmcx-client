@@ -111,6 +111,14 @@ inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
   // (the SDP media type "control" of RFC 2327, removed by RFC 4566 section 8.2.1). Not "+sip.message" for MCData's MSRP
   // (m=message): RFC 4569 defines it, which TS 24.229 does not cite (Known limitations "Media feature tags").
   config.media_feature_tags = cfg.contains("mcvideo") ? ";audio;video;application" : ";audio;application";
+  // TS 24.229 clause 5.1.3.1: "Upon generating an initial INVITE request, the UE shall include the Accept header field
+  // with "application/sdp", the MIME type associated with the 3GPP IM CN subsystem XML body (see subclause 7.6.1) and
+  // any other MIME type the UE is willing and capable to accept": the multipart bodies of the MC services' answers and
+  // the info bodies of the services this client uses. An INVITE that names its own Accept keeps it.
+  config.invite_accept =
+      "application/sdp, application/3gpp-ims+xml, multipart/mixed, application/vnd.3gpp.mcptt-info+xml";
+  if (cfg.contains("mcvideo")) config.invite_accept += ", application/vnd.3gpp.mcvideo-info+xml";
+  if (cfg.contains("mcdata")) config.invite_accept += ", application/vnd.3gpp.mcdata-info+xml";
   // sip.access_network_info (off by default), for a test system: the P-Access-Network-Info header field value the
   // client inserts (SipConfig::access_network_info). TS 24.229 clause 5.1.2A.1.1 asks for it "if available to the UE
   // (as defined in the access technology specific annexes)", which no annex defines for plain IP or a VPN; the ETSI
@@ -785,6 +793,8 @@ class Client {
   bool mcdata_profile_loaded_ = false;
 
   void require_profile(std::initializer_list<const char *> actions) const;
+
+  bool failure_restricted() const;
   void require_mcdata_profile(std::initializer_list<const char *> actions) const;
 
   // Ad hoc group emergency alerts (TS 24.379 clause 12.1A.1): the group of this user's own

@@ -36,7 +36,6 @@ object FunctionalAliasPidf {
         Xml.document("presence", Affiliation.PIDF) {
         attr("xmlns:fa", namespace(service))
         attr("entity", entity)
-        leaf("fa:p-id-fa", publishId)
         element("tuple") {
             attr("id", clientId)
             element("status") {
@@ -44,6 +43,9 @@ object FunctionalAliasPidf {
                 if (takeOver) leaf("fa:take-over", "true")
             }
         }
+        // RFC 3863 §4.1.1 and §4.4: the extension elements of <presence> (<p-id-fa>, §9A.3.1.2 item 4) follow its
+        // <tuple> elements; before them the document does not validate.
+        leaf("fa:p-id-fa", publishId)
     }
 
     /** One alias and its status: `activating`, `activated`, `deactivating` or `take-over-possible`. */

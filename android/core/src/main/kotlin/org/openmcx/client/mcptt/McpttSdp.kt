@@ -140,11 +140,25 @@ object McpttSdp {
         attributes = listOfNotNull(local.keyMgmt?.let { "key-mgmt" to "mikey $it" }),
     ).encode()
 
-    /** Answer [offer]: its payload type and octet alignment, its floor priority echoed, queueing when both support it (§14.2.2). */
+    /**
+     * The speech direction of an answer to [offered] (RFC 3264 §6.1): a "sendonly" offer (a hold, RFC 5359 §2.1) is
+     * answered "recvonly", a "recvonly" one "sendonly", an "inactive" one "inactive"; otherwise [local]'s own direction.
+     */
+    fun answerDirection(offered: String, local: String): String = when (offered) {
+        "sendonly" -> "recvonly"
+        "recvonly" -> "sendonly"
+        "inactive" -> "inactive"
+        else -> local
+    }
+
+    /**
+     * Answer [offer]: its payload type and octet alignment, its floor priority echoed, queueing when both support it
+     * (§14.2.2), the speech direction mirrored ([answerDirection]; TS 24.379 §11.1.1.2.1.3 step 5 for a re-INVITE).
+     */
     fun answer(offer: RemoteMedia, local: LocalMedia, origin: Origin = Origin(), keyMgmt: String? = null): String = SessionDescription(
         origin = origin.next(local.address),
         connection = "IN IP4 ${local.address}",
-        media = listOfNotNull(audio(local, offer.payloadType, offer.octetAligned),
+        media = listOfNotNull(audio(local.copy(direction = answerDirection(offer.direction, local.direction)), offer.payloadType, offer.octetAligned),
             // TS 24.380 §14.2.6, §14.3.7: an offer with "mc_no_floor_ctrl" (a call over a pre-established session
             // without floor control) is answered with it and none of the floor control attributes.
             if (offer.floorControl && local.floorControl && offer.noFloorControl) MediaDescription("application", local.floorPort, "udp",

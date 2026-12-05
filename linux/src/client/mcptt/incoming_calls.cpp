@@ -1024,8 +1024,15 @@ SipResponse Client::incoming_private(const SipMessage &message, const McpttInfo 
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
     // Steps 1) a) and 2) (8) c) for a first-to-answer call: 486): a client busy in another call rejects the INVITE
-    // with "appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", busy_warning}};
+    // with "appropriate reject code [...] and warning texts as specified in clause 4.4.2", or "with SIP 480
+    // (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>" (not a first-to-answer call: step 8) c)).
+    if (!dialog_.empty()) {
+      if (failure_restricted() && info.session_type != "first-to-answer")
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   if (info.request_uri != user() || info.calling_user.empty() || info.calling_user == user() ||
@@ -1178,8 +1185,15 @@ SipResponse Client::incoming_ambient(const SipMessage &message, const McpttInfo 
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486; // step 1a
-    // Step 2) a) i): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", busy_warning}};
+    // Step 2) a) i): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2"; ii): "a SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   const auto type = info.ambient_listening_type;
@@ -1258,8 +1272,15 @@ SipResponse Client::incoming_adhoc(const SipMessage &message, const McpttInfo &i
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
-    // Steps 1) a), 2): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", adhoc_busy_warning}};
+    // Steps 1) a), 2): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2 or with SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", adhoc_busy_warning}};
+    }
     return response;
   }
   // TS 24.379 clause 17.2.2.1.2 1) c), 2): an invitation refused for its content is answered with a reject code and a

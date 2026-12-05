@@ -133,10 +133,23 @@ class Regroups(private val client: McxClient) {
 
     private fun event(text: String) = client.event("mcptt regroup: $text")
 
+    /**
+     * Whether this client can determine that a regroup is in the in-progress emergency state (§16.2.1.2 1)): a call on
+     * it in the emergency state (McpttService), or the group's emergency state as notified (§12.1.1.3, the app's alerts).
+     */
+    @Volatile var inEmergency: (String) -> Boolean = { false }
+
     /** §16.2.1.1 (create, groups), §16.3.1.1 (create, users) and §16.2.1.2 (remove: only the identity and the action). */
     suspend fun request(action: String, uri: String, preconfigured: String? = null, groups: List<String> = emptyList(),
                         users: List<String> = emptyList()): ProcedureResult {
         if (!client.status.value.mcptt.authorised) throw IllegalStateException("MCPTT not authorised")
+        // §16.2.1.2 1) (§16.3.1.2 for a user regroup): "if the MCPTT client can determine that the in-progress emergency
+        // state of the regroup is set to a value of "true": a) should notify the user, and shall not proceed with the
+        // remaining steps".
+        if (action == "remove" && inEmergency(uri)) {
+            event("remove $uri refused: the regroup is in the in-progress emergency state")
+            throw IllegalStateException("the regroup $uri is in the in-progress emergency state: not removed")
+        }
         val regroup = Regroup(action, uri, preconfigured ?: if (action == "remove") _state.value.regroups[uri]?.preconfigured else null,
             groups, users)
         val ua = client.ua
@@ -145,7 +158,9 @@ class Regroups(private val client: McxClient) {
             .add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCPTT)}\";require;explicit")
             .add("P-Preferred-Service", Icsi.MCPTT)
         val (contentType, body) = Multipart.encode(listOf(
-            Part(McpttInfo.CONTENT_TYPE, McpttInfo(clientId = client.config.clientId).encode().toByteArray()),
+            // §16.2.1.1 6) b), §16.2.1.2 8) b), §16.3.1.1 6) b): the active functional alias the user uses, if any.
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(clientId = client.config.clientId,
+                functionalAlias = FunctionalAliasRules.presented(client.aliases.value)).encode().toByteArray()),
             Part(Regroup.CONTENT_TYPE, regroup.encode().toByteArray())))
         request.headers.add("Content-Type", contentType)
         val response = runCatching { ua.send(SipRequest(request.method, request.uri, request.headers, body)) }.getOrNull()

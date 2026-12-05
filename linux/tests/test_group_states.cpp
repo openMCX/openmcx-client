@@ -1667,21 +1667,32 @@ void test_adhoc_rejoin_end_to_end_security() {
 // with SIP 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict
 // the reason for failure". The client busy in a chat group call refuses an ad hoc invitation: 486 with warning 103.
 void test_adhoc_busy_rejection() {
-  auto c = ready_client();
-  in_group_call(*c, "chat");
-  McpttInfo info;
-  info.session_type = "adhoc";
-  info.request_uri = alice;
-  info.calling_user = bob;
-  info.calling_group = "sip:adhoc-1@mcx.test";
-  auto m = server_request(*c, "INVITE", info, "adhoc-invite");
-  m.remote_media = server_media(*c);
-  const auto r = c->incoming(m);
-  const auto warning = std::string(mcx::get_header(r.headers, "Warning"));
-  check(r.status_code >= 400 && (r.status_code == 480 ? warning.empty() : warning.find("\"103 ") != std::string::npos),
-        "TS 24.379 17.2.2.1.2 p3 1)a), 2): the ad hoc invitation refused while busy carries a clause 4.4.2 warning "
-        "text (or is a 480 without one)");
-  check(c->dialog_ == "fake-dialog-in" && c->call_type_ == "chat", "17.2.2.1.2 2): the chat call goes on");
+  for (const bool restricted : {false, true}) {
+    auto c = ready_client();
+    if (restricted) {
+      c->profile_loaded_ = true;
+      c->profile_actions_.insert("allow-failure-restriction");
+    }
+    in_group_call(*c, "chat");
+    McpttInfo info;
+    info.session_type = "adhoc";
+    info.request_uri = alice;
+    info.calling_user = bob;
+    info.calling_group = "sip:adhoc-1@mcx.test";
+    auto m = server_request(*c, "INVITE", info, "adhoc-invite");
+    m.remote_media = server_media(*c);
+    const auto r = c->incoming(m);
+    const auto warning = std::string(mcx::get_header(r.headers, "Warning"));
+    if (restricted)
+      check(r.status_code == 480 && warning.empty(),
+            "TS 24.379 17.2.2.1.2 p3 2): <allow-failure-restriction>: the ad hoc invitation refused while busy is a "
+            "480 without a warning text");
+    else
+      check(r.status_code == 486 && warning.find("\"103 ") != std::string::npos,
+            "TS 24.379 17.2.2.1.2 p3 1)a), 2): the ad hoc invitation refused while busy carries a clause 4.4.2 "
+            "warning text");
+    check(c->dialog_ == "fake-dialog-in" && c->call_type_ == "chat", "17.2.2.1.2 2): the chat call goes on");
+  }
 }
 
 } // namespace

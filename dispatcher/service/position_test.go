@@ -112,6 +112,10 @@ func TestPositionSignInAndOut(t *testing.T) {
 	if running, _ := pos.engine.running(); running {
 		t.Fatal("the engine runs after sign-out")
 	}
+	// The engine logged off (MC services and the SIP registration) before it was stopped.
+	if sent, _ := os.ReadFile(filepath.Join(dir, "run", "status.json.commands")); !strings.Contains(string(sent), "log-off") {
+		t.Fatalf("no log-off before the engine stopped: %q", sent)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "run", "engine.json")); err == nil {
 		t.Fatal("the runtime configuration outlives the session")
 	}

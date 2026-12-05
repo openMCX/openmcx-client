@@ -24,9 +24,10 @@ checked out beside it (`../openmcx-server`).
 - One engine, one call at a time: the engine keeps one MCPTT call (and one MCVideo call) in one dialog. Several
   monitored groups, simultaneous group calls with a private or emergency call on top, remote affiliation, video,
   recording, a map and operator handoff are not in v1 (greyed in the UI).
-- One operator per position at a time. A sign-out does not remove the SIP registration (the shared SIP library has
-  no unregister): it lapses within `register_expires`. Suspension in MCX Admin ends a session within the token
-  lifetime, Revoke devices within `register_expires`.
+- One operator per position at a time. A session's end has the engine log off before it stops (its `log-off`
+  command: each MC service authorisation removed, TS 24.379 clause 7.2.1A, then the SIP de-registration), waiting
+  up to 5 s for the de-registration's answer. Suspension in MCX Admin ends a session within the token lifetime,
+  Revoke devices within `register_expires`.
 - A dispatcher's rights are provisioning: the servers enforce them as for any MC user. The dispatcher UI creates no
   users and edits no policy; MCX Admin does.
 - Server limits that matter to a dispatcher: the server applies none of the simultaneous-call limits of the user

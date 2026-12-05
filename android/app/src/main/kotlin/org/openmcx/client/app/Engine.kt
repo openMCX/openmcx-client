@@ -363,10 +363,33 @@ object Engine {
             h.listener = alertListener
             h.position = { lastPosition() }
             h.defaultGroup = { center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.379 §6.2.9.1 2) c): the alert's report as the service's location configuration asks for it.
+            h.emergencyReport = { locations.firstOrNull { it.service == h.service }?.emergencyAlertReport() }
+            if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) mcvideo?.emergencyReport = h.emergencyReport
             // TS 24.282 §6.3.7.1.2: the in-progress state of a group the user does not take part in sets MDEG / MDIG.
             if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.onGroupState = { group, user, emergency, imminent ->
                 mcdataMedia?.priority?.groupReceived(org.openmcx.client.mcdata.McdataInfo(callingGroupId = group, callingUserId = user,
                     emergency = emergency, imminentPeril = imminent), config.mcdata?.userId)
+            }
+            // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onAlertCancelledInCall = { group, originator, by ->
+                h.cancelledInCall(group, originator, by)
+                alertsChanged()
+            }
+            // TS 24.379 §16.2.1.2 1): a regroup whose emergency state was notified (§12.1.1.3) is not removed either.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.regroups?.let { r ->
+                val calls = r.inEmergency
+                r.inEmergency = { uri -> calls(uri) || h.groupStates.value[uri]?.emergency == true }
+            }
+            // TS 24.379 §10.1.1.2.1.6, §6.2.8.1.13: a group call's indications set the group's emergency states too.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onGroupPriority = { group, user, emergency, imminent ->
+                h.callIndication(group, user, emergency, imminent)
+                alertsChanged()
+            }
+            // TS 24.379 §6.2.8.1.3 third case: a group call's emergency cancellation may cancel the user's own alert too.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.let { s ->
+                s.ownAlertUp = { group -> group in h.alerting.value }
+                s.onOwnAlertCancelled = { group -> h.ownAlertCancelledWithCall(group); alertsChanged() }
             }
             if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) {
                 // TS 24.281 §11.2.1.5 and §6.2.8.1.27: MCVideo's group alert is the McvideoService's, and so is the

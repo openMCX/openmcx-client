@@ -81,6 +81,15 @@ class LocationClient(
     fun signal(event: Event) = reporter.signal(event)
     fun setEmergency(on: Boolean) { reporter.emergency = on }
 
+    /**
+     * TS 24.379 §6.2.9.1 2) a) to c) (TS 24.281, TS 24.282 §6.2.9.1): the location-info body of an emergency alert when
+     * a configuration with <EmergencyLocationInformation> is stored: a <Report> "Emergency" with what it asks for.
+     */
+    fun emergencyAlertReport(): String? = reporter.emergencyAlertLocation()?.let {
+        LocationInfo.reportXml(Report(emergency = true,
+            location = it.copy(timestamp = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString())), service)
+    }
+
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
         if (request.method != "MESSAGE") return false

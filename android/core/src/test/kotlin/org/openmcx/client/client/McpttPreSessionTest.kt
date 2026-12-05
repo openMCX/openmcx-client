@@ -238,6 +238,31 @@ class McpttPreSessionTest {
         assertEquals(CallType.PRIVATE, second.await().type)
     }
 
+    /**
+     * TS 24.379 §11.1.6.2.2.4: the participating function's INFO (g.3gpp.mcptt-info package) with a <release-reason> in
+     * the session's dialog, during this user's ambient listening call over the session: 200 (OK), the listening user is
+     * told the call is being terminated; §11.1.6.2.2.5: the Disconnect that follows ends it with that reason.
+     */
+    @Test fun anAmbientCallEndedByTheFunctionsInfo() = runBlocking {
+        val lab = established()
+        val call = async(Dispatchers.Default) { lab.service.ambientCall(bob) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PRIVATE, from = bob))
+        receiveControl()
+        val c = call.await()
+        assertEquals("listening", c.ambientRole)
+        inSession(lab, "INFO", listOf(Part(McpttInfo.CONTENT_TYPE, McpttInfo(releaseReason = "authorized-user-request").encode().toByteArray())),
+            listOf("Info-Package" to "g.3gpp.mcptt-info", "Content-Disposition" to "Info-Package"))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        waitFor("terminating") { c.terminating == "authorized-user-request" }
+        assertEquals("established", c.state)
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 778, ackRequired = true, sessionIdentity = callIdentity))
+        receiveControl()
+        waitFor("released") { c.state == "released" }
+        assertTrue(c.releaseReason!!.contains("authorized-user-request"))
+        assertTrue(lab.service.preSession.usable)
+    }
+
     @Test fun aRefusedReferFailsTheCallAndKeepsTheSession() = runBlocking {
         val lab = start(referStatus = 403).also { runBlocking { it.service.preSession.establish() } }
         assertTrue(runCatching { lab.service.groupCall(group) }.isFailure)
@@ -296,6 +321,32 @@ class McpttPreSessionTest {
         assertFalse(c.floorControl)
     }
 
+    /**
+     * TS 24.379 §17.2.2.2.2 with §17.2.2.1.2 9) a): an ad hoc call offered by re-INVITE with Answer-Mode "Auto" to a
+     * client answering automatically is answered 200 at once; 1) c), 2): one naming no ad hoc group is refused 488 with
+     * warning 150.
+     */
+    @Test fun anAdhocCallOfferedByReInvite() = runBlocking {
+        val lab = established()
+        val adhoc = "sip:adhoc-7@mcx.test"
+        val offer = McpttSdp.offer(serverMedia)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "adhoc", callingUserId = bob, requestUri = alice).encode().toByteArray())))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("150"))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "adhoc", callingGroupId = adhoc, requestUri = alice).encode().toByteArray())),
+            listOf("Answer-Mode" to "Auto"))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhoc, from = bob))
+        receiveControl()
+        val c = lab.service.calls.value.single()
+        waitFor("established") { c.state == "established" }
+        assertEquals(adhoc, c.groupId)
+    }
+
     /** An on-demand INVITE of the controlling function, outside the session's dialog, with [replaces] (RFC 3891). */
     private fun onDemand(lab: Lab, replaces: String, info: McpttInfo) {
         val offer = McpttSdp.offer(serverMedia.copy(floorControl = false)) // as the suite's: no m=application
@@ -329,7 +380,8 @@ class McpttPreSessionTest {
         assertEquals(session.address, answer.address)
         assertEquals(session.audioPort, answer.audioPort)
         waitFor("BYE") { lab.core.requests.any { it.method == "BYE" && it.callId == d.callId } }
-        assertEquals("replaced", lab.service.preSession.status.value!!.state)
+        // The session ends once the BYE's 200 (OK) is in (McpttPreSession.replacedBy), a moment after the core saw the BYE.
+        waitFor("replaced") { lab.service.preSession.status.value?.state == "replaced" }
         val c = lab.service.calls.value.single()
         assertEquals("established", c.state)
         assertFalse(c.floorControl)
