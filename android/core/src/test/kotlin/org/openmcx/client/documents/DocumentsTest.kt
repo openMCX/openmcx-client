@@ -46,6 +46,19 @@ class DocumentsTest {
     }
 
     @Test
+    fun remoteSelectionTargetsFromTheUserProfile() {
+        // TS 24.484 §8.3.2.1 item 10 g i: <OnNetwork>/<anyExt>/<RemoteGroupSelectionURIList>/<entry>/<uri-entry>, the
+        // users whose selected group this user may change (TS 24.379 §10.1.4.2.1 step 1); the groups are not among them.
+        val xml = "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"sip:alice.mcptt@mcx.test\">" +
+            "<OnNetwork><MCPTTGroupInfo><entry><uri-entry>sip:operations@mcx.test</uri-entry></entry></MCPTTGroupInfo>" +
+            "<anyExt><RemoteGroupSelectionURIList><entry><uri-entry>sip:bob.mcptt@mcx.test</uri-entry></entry>" +
+            "<entry><uri-entry>sip:bob.mcptt@mcx.test</uri-entry></entry><entry><uri-entry/></entry>" +
+            "</RemoteGroupSelectionURIList></anyExt></OnNetwork></mcptt-user-profile>"
+        assertEquals(listOf("sip:bob.mcptt@mcx.test"), UserProfile.parse(xml).remoteSelectionTargets)
+        assertEquals(emptyList<String>(), UserProfile.parse(profile).remoteSelectionTargets)
+    }
+
+    @Test
     fun userProfileOfTs24484() {
         val p = UserProfile.parse(profile)
         assertEquals("sip:alice.mcptt@mcx.test", p.mcpttId)

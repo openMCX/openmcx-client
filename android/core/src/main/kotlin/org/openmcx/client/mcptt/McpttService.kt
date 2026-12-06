@@ -89,6 +89,8 @@ class Call internal constructor(
     @Volatile var sessionExpires = 0
     /** `normal`, `emergency` or `imminent` (peril): as requested, or as the server last announced (§6.2.8). */
     @Volatile var priority: String = "normal"
+    /** A private call's annex G states (TS 24.379 G.10 to G.12: MEPP, MEPC, MPEA); initial for any other call. */
+    @Volatile var privateStates: PrivatePriorityStates = PrivatePriorityStates()
     val startedAt = System.currentTimeMillis()
     /** Functional aliases (TS 24.379 §9A): the alias the caller presented, and the alias that was called. */
     @Volatile var callingAlias: String? = null
@@ -171,6 +173,13 @@ class Call internal constructor(
      * the session; the listening user is told the call is being terminated, and the Disconnect that follows ends it.
      */
     @Volatile var terminating: String? = null
+    /**
+     * §11.1.8.2.3 2) b): the <replaces-header-value> of the target's 200 (OK) to this call, when it announced a transfer
+     * (<transfer-announced-ind>): the target's dialog, for the transfer request.
+     */
+    @Volatile var transferReplaces: String? = null
+    /** RFC 5359 §2.1: this user put the call on hold (a re-INVITE offering "sendonly"), for an announced transfer (§11.1.8.2.3 1)). */
+    @Volatile var held: Boolean = false
 }
 
 /**
@@ -195,6 +204,12 @@ class ServiceCall(
     val calledAlias: String? = null,
     /** §11.1.7.2.2 3) a) ii), 4) a) ii): placed without any indication that its origination is in progress. */
     val silent: Boolean = false,
+    /**
+     * §11.1.1.2.1.1 14) b1): the Replaces header field (RFC 3891) of the call a transfer request with a
+     * <replaces-header-value> asks for (an announced transfer, §11.1.8.2.2 3)): it replaces the requester's call with the
+     * target. Such a call goes on demand.
+     */
+    val replaces: String? = null,
 ) {
     val outcome = CompletableDeferred<Boolean>()
     /** The final non-2xx response that refused the call: its status and Warning header field. */
@@ -251,6 +266,12 @@ class McpttService(
 
     /** The pre-established session (TS 24.379 §8): calls go over it while it is usable (McpttPreSession.kt). */
     val preSession = McpttPreSession(this)
+
+    /**
+     * The annex G group states (TS 24.379 G.3 to G.8: MEG, MEGC, MIG, MIGC) this client's group calls move; the app
+     * gives it the MCPTT EmergencyAlerts' store, so that the MESSAGE notifications move the same states.
+     */
+    @Volatile var groupStore = GroupPriorityStore()
 
     init {
         ua.onAck = { ack -> onAck(ack) }
@@ -476,9 +497,17 @@ class McpttService(
      * (§11.1.2.2): offered without `m=application`, both parties then speak at once, like a telephone call.
      */
     suspend fun privateCall(target: String, commencement: Commencement = Commencement.AUTOMATIC, floorControl: Boolean = true,
-                            emergency: Boolean = false, implicit: Implicit? = null): Call =
-        originate(CallType.PRIVATE, target, null, listOf(target), commencement, floorControl, if (emergency) "emergency" else "normal",
-            implicit = implicit)
+                            emergency: Boolean = false, implicit: Implicit? = null, alert: Boolean = false): Call {
+        if (alert && !emergency) throw CallError("only an emergency private call carries an emergency alert")
+        return originate(CallType.PRIVATE, target, null, listOf(target), commencement, floorControl, if (emergency) "emergency" else "normal",
+            implicit = implicit, privateAlert = alert)
+    }
+
+    /**
+     * The Emergency location report of an emergency private call's alert (TS 24.379 §6.2.8.3.2 3) b), §6.2.9.1), as the
+     * MCPTT EmergencyAlerts makes it for a group alert (wired by the app); null: none, and no alert is sent.
+     */
+    @Volatile var emergencyLocation: (() -> String?)? = null
 
     /**
      * A private call to a functional alias (§11.1.1.2.1.1 step 14c): the request names the alias with
@@ -551,13 +580,15 @@ class McpttService(
     /**
      * Ad hoc group call (TS 24.379 §17.2.2.1.1): the participants are chosen here (step 11), or the criteria the
      * server determines them by (step 12, <call-participants-criterias>); [broadcast] makes it a broadcast ad hoc group
-     * call (step 9).
+     * call (step 9). [priority] "emergency" or "imminent": an MCPTT emergency (§6.2.8.1.21) or imminent peril
+     * (§6.2.8.1.25) ad hoc group call, authorised by the user profile (§6.2.8.1.24).
      */
-    suspend fun adhocCall(participants: List<String>, criteria: String? = null, broadcast: Boolean = false): Call {
+    suspend fun adhocCall(participants: List<String>, criteria: String? = null, broadcast: Boolean = false, priority: String = "normal"): Call {
         if (participants.isEmpty() == (criteria == null)) throw CallError("an ad hoc call names its participants or the criteria for them")
         requireAdhocSupport()
+        client.profile?.let { if (!AdhocRules.priorityAuthorised(priority, it::allows)) throw CallError("the user profile does not allow $priority ad hoc group calls") }
         return originate(CallType.ADHOC, null, null, participants, null, criteria = criteria?.let(GroupCallRules::adhocCriteria),
-            broadcast = broadcast)
+            broadcast = broadcast, priority = priority)
     }
 
     /**
@@ -572,12 +603,18 @@ class McpttService(
     @Volatile var lastAdhoc: Call? = null
         private set
 
-    /** Rejoin the ad hoc call left (§17.2.5.1.1): §17.2.2.1.1 with the Request-URI the MCPTT session identity. */
+    /**
+     * Rejoin the ad hoc call left (§17.2.5.1.1): §17.2.2.1.1 with the Request-URI the MCPTT session identity; over the
+     * pre-established session (§17.2.5.2.1) the REFER's Refer-To names it. A call left in the emergency state is
+     * rejoined as an emergency call (§17.2.2.1.1 10), §17.2.2.2.1 10): "the MCPTT emergency state is already set",
+     * §6.2.8.1.21); its preconfigured group keys it unless the 2xx names another (§17.2.2.2.1 2xx 2)).
+     */
     suspend fun rejoinAdhoc(): Call {
         val left = lastAdhoc ?: throw CallError("no ad hoc call to rejoin")
         requireAdhocSupport()
         val uri = left.sessionUri ?: throw CallError("the ad hoc call's session identity is not known")
-        return originate(CallType.ADHOC, null, left.groupId, emptyList(), null, requestUriOverride = uri)
+        return originate(CallType.ADHOC, null, left.groupId, emptyList(), null, requestUriOverride = uri,
+            priority = if (left.priority == "emergency") "emergency" else "normal", rejoined = left)
     }
 
     /**
@@ -620,7 +657,8 @@ class McpttService(
                                   floorControl: Boolean = true, priority: String = "normal", toAlias: Boolean = false,
                                   calledAlias: String? = null, implicit: Implicit? = null, broadcast: Boolean = false,
                                   firstToAnswer: Boolean = false, criteria: String? = null, requestUriOverride: String? = null,
-                                  extra: ServiceCall? = null, ambientType: String? = null): Call {
+                                  extra: ServiceCall? = null, ambientType: String? = null, rejoined: Call? = null,
+                                  privateAlert: Boolean = false): Call {
         if (active != null && extra?.alongside != true) throw CallError("already in a call")
         // TS 23.379 §10.14.3.3: a call request of the listened-to user ends a hidden ambient listening call; the server
         // releases it before setting up the new call.
@@ -648,7 +686,8 @@ class McpttService(
         val gmk = if (protectedMedia && groupCall) awaitGroupKey(group ?: throw CallError("no group")) else null
         val adhocProtected = protectedMedia && type == CallType.ADHOC
         val call = Call(ids.incrementAndGet(), type, true, peer, group).also {
-            if (type == CallType.ADHOC) it.adhocParticipants = targets
+            if (type == CallType.ADHOC) it.adhocParticipants = rejoined?.adhocParticipants ?: targets
+            it.securityGroup = rejoined?.securityGroup
             it.floorControl = floorControl; it.priority = priority; it.broadcast = broadcast; it.firstToAnswer = firstToAnswer
             it.invitees = if (firstToAnswer) targets else emptyList(); it.criteria = criteria; it.associatedGroup = associated
             it.ambientType = ambientType
@@ -659,9 +698,11 @@ class McpttService(
         val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
         _calls.value = _calls.value + call
         // TS 24.379 §10.1.1.2.2.1, §10.1.2.2.2.1, §11.1.1.2.2.1, §11.1.6.2.2.1: over the pre-established session when
-        // there is one to use (not an ad hoc call, a rejoin, a protected call or a call alongside another).
-        val overPre = preSession.usable && type != CallType.ADHOC && requestUriOverride == null && pck == null && gmk == null &&
-            !protectedMedia && extra?.alongside != true && !toAlias
+        // there is one to use (not a rejoin, a protected call, a call alongside another or one that replaces a call); §17.2.2.2.1, §17.2.5.2.1: an
+        // ad hoc call and its rejoin too, protected or not (its GMK comes with the REFER's 2xx).
+        // An emergency private call with its alert carries the alert's location body: on demand.
+        val overPre = preSession.usable && extra?.alongside != true && !privateAlert && if (type == CallType.ADHOC) true
+            else requestUriOverride == null && pck == null && gmk == null && !protectedMedia && !toAlias && extra?.replaces == null
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
         val floored = if (floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
@@ -673,7 +714,7 @@ class McpttService(
             "listened-to" -> prioritised.copy(direction = "sendonly"); else -> prioritised }
         val local = when {
             pck != null -> directed.copy(protected = true, keyMgmt = pck.second)
-            gmk != null || adhocProtected -> directed.copy(protected = true)
+            gmk != null || adhocProtected && !overPre -> directed.copy(protected = true)
             else -> directed
         }
         // TS 24.379 §6.4, TS 24.380 §14.2.5: the initial INVITE may request the floor implicitly; §14.2.4: with
@@ -697,6 +738,22 @@ class McpttService(
         pck?.let { event("call ${call.id}: PCK %08x for $peer".format(it.first.csbId)) }
         call.media = media
         try {
+            // §6.2.8.1.1 2), 5) (an emergency group call: "MEGC 2", "MEG 4" unless "MEG 2", the MCPTT emergency state set),
+            // §6.2.8.1.9 1) (an imminent peril one: "MIGC 2", "MIG 4" unless "MIG 2"), as the request goes; a release before
+            // the answer undoes them (§6.2.8.1.17, [release]).
+            when (priority) {
+                "emergency" -> moveGroupStep(call, "emergency group call requested (§6.2.8.1.1)") { PriorityTransitions.emergencyRequested(it) }
+                "imminent" -> moveGroup(call, "imminent peril group call requested (§6.2.8.1.9)") { PriorityTransitions.imminentRequested(it) }
+            }
+            // §6.2.8.3.2 (an emergency private call, §11.1.1.2.1.1 step 10 a)): the MCPTT emergency state set, "MEPC 2",
+            // "MEPP 4" unless "MEPP 2"; 3) with the alert, authorised by §6.2.8.3.1.3 (<allow-activate-emergency-alert>)
+            // and with the location to send (3) b)), "MPEA 2" and <alert-ind> "true".
+            val alertLocation = if (privateAlert && type == CallType.PRIVATE && priority == "emergency") {
+                if (client.profile?.allows("allow-activate-emergency-alert") == false) { event("call ${call.id}: the emergency alert is not allowed for this user"); null }
+                else emergencyLocation?.invoke().also { if (it == null) event("call ${call.id}: no location for the emergency alert: not sent") }
+            } else null
+            if (type == CallType.PRIVATE && priority == "emergency")
+                movePrivate(call, "emergency private call requested (§6.2.8.3.2)") { PriorityTransitions.privateRequested(it, alertLocation != null) }
             // §17.2.5.1.1: a rejoin goes to the MCPTT session identity; every other call to the participating function's PSI.
             val target = requestUriOverride ?: config.psi
             val request = ua.newRequest("INVITE", target, NameAddr(target))
@@ -712,6 +769,8 @@ class McpttService(
                 commencement == Commencement.MANUAL -> request.headers.add("Answer-Mode", "Manual")
                 commencement == Commencement.FORCED -> request.headers.add("Priv-Answer-Mode", "Auto")
             }
+            // §11.1.1.2.1.1 14) b1): a transfer call naming the target's dialog with the requester replaces it.
+            extra?.replaces?.let { request.headers.add("Replaces", it) }
             call.answerMode = privAnswerMode ?: when (commencement) { Commencement.MANUAL -> "Manual"; null -> null; else -> "Auto" }
             // §11.1.7.2.2 3) b), §10.1.5.2.2: the Resource-Priority of a remotely initiated call's <ric-app-level-priority>.
             (resource ?: extra?.resourcePriority)?.let { request.headers.add("Resource-Priority", it) }
@@ -738,8 +797,15 @@ class McpttService(
                 endToEndSecurity = if (type == CallType.ADHOC) AdhocSecurity.requested(adhocProtected) else null,
                 functionalAlias = presented, callToFunctionalAlias = if (toAlias) true else null, calledFunctionalAlias = calledAlias,
                 forwardingSequenceNumber = sequence, forwardingLists = extra?.forwardingLists), priority)
+                .let { if (alertLocation != null) it.copy(alert = true) else it }
             // §11.1.1.2.1.1 14C) d): the cache is the lists of this request (none for a call that is not forwarded).
             if (type == CallType.PRIVATE && !firstToAnswer && ambientType == null) forwardingLists = extra?.forwardingLists ?: ForwardingLists()
+            if (overPre && type == CallType.ADHOC) {
+                adhocOverPre(call, targets, criteria != null, requestUriOverride, info, offered.takeIf { implicitRequest },
+                    resource, adhocProtected, media)
+                if (implicitRequest) call.implicitFloorRequest = "accepted"
+                return call
+            }
             if (overPre) {
                 val referTargets = if (groupCall) listOfNotNull(group) else targets.ifEmpty { listOfNotNull(peer) }
                 val connect = try {
@@ -748,8 +814,14 @@ class McpttService(
                 } catch (e: CallError) {
                     // §11.1.9.2.2 (§11.1.8.2.2, §11.1.7.2.2): a 480 "175"/"191" to the REFER is the follow-up's success.
                     if (call.forwardedRefusal) extra?.outcome?.complete(true)
+                    // §10.1.2.2.2.1 (REFER 4xx to 6xx) -> §6.2.8.1.5: a priority group call refused.
+                    if (priority != "normal") moveGroup(call, "priority group call refused (§6.2.8.1.5)") { PriorityTransitions.groupRefused(it) }
+                    // §11.1.1.2.2.1 (REFER 4xx to 6xx) 1) -> §6.2.8.3.5.
+                    movePrivate(call, "emergency private call refused (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it)) }
                     throw e
                 }
+                // §6.2.8.3.4: the REFER's 2xx grants the emergency private call ("MEPC 3", "MEPP 2").
+                movePrivate(call, "emergency private call granted (§6.2.8.3.4)") { Step(PriorityTransitions.privateGranted(it)) }
                 extra?.outcome?.complete(true)
                 if (implicitRequest && call.ambientRole == null) call.implicitFloorRequest = "accepted"
                 preSession.startCall(call, connect, implicitOffered = implicitRequest, media = media)
@@ -758,6 +830,7 @@ class McpttService(
             val parts = mutableListOf(Part("application/sdp", McpttSdp.offer(offered, call.origin).toByteArray()),
                 Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray()))
             if (targets.isNotEmpty()) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(targets).toByteArray())
+            alertLocation?.let { parts += Part(org.openmcx.client.location.LocationService.MCPTT.mime, it.toByteArray()) }
             val (contentType, body) = Multipart.encode(parts)
             request.headers.add("Content-Type", contentType)
             val invite = SipRequest(request.method, request.uri, request.headers, body)
@@ -786,6 +859,15 @@ class McpttService(
             // §11.1.1.2.1.1 (480 "175") 1), 2): a forwarding request is awaited.
             if (type == CallType.PRIVATE && PrivateServiceRules.forwardedBy175(response.status, response.headers["Warning"]))
                 peer?.let { services.awaitForwardingRequest(it) }
+            // §6.2.8.1.4 (2xx: "MEGC 3", "MEG 2"; or "MIGC 3", "MIG 2" unless warning 149) and §6.2.8.1.5 (4xx to 6xx:
+            // "MEGC 1", "MEG 4" -> "MEG 1"; "MIGC 1", "MIG 1") for a priority group call.
+            if (priority != "normal" && response.status >= 200) {
+                if (response.isSuccess) moveGroup(call, "priority group call granted (§6.2.8.1.4)") { PriorityTransitions.groupGranted(it, response.headers["Warning"]) }
+                else moveGroup(call, "priority group call refused (§6.2.8.1.5)") { PriorityTransitions.groupRefused(it) }
+                // §11.1.1.2.1.1 (2xx) 3) -> §6.2.8.3.4, (4xx to 6xx) -> §6.2.8.3.5, for an emergency private call.
+                if (response.isSuccess) movePrivate(call, "emergency private call granted (§6.2.8.3.4)") { Step(PriorityTransitions.privateGranted(it, response.headers["Warning"])) }
+                else movePrivate(call, "emergency private call refused (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it, alertLocation != null)) }
+            }
             if (!response.isSuccess) {
                 val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
                 extra?.refusal = response.status to response.headers["Warning"]
@@ -808,6 +890,8 @@ class McpttService(
                 if (firstToAnswer) call.peer = answerInfo.calledPartyId ?: answerInfo.requestUri ?: call.peer
                 else if (type == CallType.PRIVATE && answerInfo.requestUri != null) call.peer = answerInfo.requestUri
                 if (answerInfo.broadcast == true) call.broadcast = true
+                // §11.1.8.2.3 2) b): the target's dialog, named in the answer to a call announcing a transfer.
+                if (extra?.service?.get("transfer-announced-ind") == "true") call.transferReplaces = answerInfo.service["replaces-header-value"]
                 notePriority(call, answerInfo, quiet = true)
             }
             // The MCPTT session identity, for a rejoin (§17.2.5.1.1).
@@ -855,6 +939,35 @@ class McpttService(
             release(call, e.message ?: "failed")
             throw e
         }
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 (§17.2.5.2.1 for a [rejoin] of the MCPTT session identity it names): an ad hoc group call
+     * over the pre-established session, its REFER the one of [McpttPreSession.originateAdhoc] with the SDP offer only
+     * for an implicit floor request (step 14, [offered]). On the 2xx: 2) a protected call is keyed with the GMK of the
+     * <preconfigured-group-id> named (else, for a rejoin, of the group that keyed the call left); without one, or
+     * without its GMK, the call cannot be keyed and is left (§17.2.4.2.1), as the on-demand call ends; 3) the ad hoc
+     * group identity. 1) The media plane: the Connect, then the call takes the session's media. A refused REFER ends
+     * the priority call too (§6.2.8.1.23), as the on-demand one.
+     */
+    private suspend fun adhocOverPre(call: Call, targets: List<String>, criteria: Boolean, rejoin: String?, info: McpttInfo,
+                                     offered: LocalMedia?, resourcePriority: String?, adhocProtected: Boolean, media: MediaSession) {
+        val (connect, answered) = preSession.originateAdhoc(call, targets, criteria, rejoin, info, offered, resourcePriority)
+        answered?.let { notePriority(call, it, quiet = true); if (it.broadcast == true) call.broadcast = true }
+        if (adhocProtected) {
+            val keying = AdhocSecurity.keying(true, answered?.preconfiguredGroupId ?: call.securityGroup)
+            val key = (keying as? AdhocSecurity.Keying.Group)?.let { runCatching { adhocGroupKey(it.group) }.getOrNull() }
+            if (keying !is AdhocSecurity.Keying.Group || key == null) {
+                val why = (keying as? AdhocSecurity.Keying.Refused)?.reason ?: "no GMK of the ad hoc call's preconfigured group ${(keying as? AdhocSecurity.Keying.Group)?.group}"
+                event("call ${call.id}: $why: left")
+                preSession.leave(call)
+                throw CallError(why)
+            }
+            call.securityGroup = keying.group
+            media.protection = protection(null, localInitiator = true, gmk = key, call = call)
+            event("call ${call.id}: ad hoc call keyed with the GMK %08x of ${keying.group}".format(key.csbId))
+        }
+        preSession.startCall(call, connect, implicitOffered = offered != null, media = media)
     }
 
     /**
@@ -946,6 +1059,13 @@ class McpttService(
                     return true
                 }
                 tx.respond(200)
+                // §6.2.8.1.13 2) to 4): a SIP INFO in the dialog of a priority group call settles the alert and an
+                // imminent peril request the group's emergency state took over.
+                if (request.method == "INFO" && info != null && (info.emergency != null || info.imminentPeril != null || info.alert != null))
+                    moveGroup(call, "INFO (§6.2.8.1.13)") { PriorityTransitions.groupInfo(it, info.emergency, info.imminentPeril, info.alert) }
+                // §6.2.8.3.7: in a priority private call's dialog, the INFO's <alert-ind> settles a pending alert (MPEA).
+                if (request.method == "INFO" && info?.alert != null)
+                    movePrivate(call, "INFO (§6.2.8.3.7)") { Step(PriorityTransitions.privateInfo(it, info.alert)) }
                 info?.let { notePriority(call, it) }
             }
             else -> return false
@@ -977,6 +1097,11 @@ class McpttService(
         // §17.2.2.1.2 1) c), 2): an ad hoc invitation whose MCPTT-Info does not make sense, 488 with warning 150.
         if (type == CallType.ADHOC && AdhocRules.invalid(info, config.userId)) {
             tx.respond(488, extra = listOf("Warning" to AdhocRules.invalidWarning(ua.sentBy))); return
+        }
+        // RFC 3891 §3 with TS 24.379 §11.1.8.2.2: a transferred user's call whose Replaces names this user's established
+        // private call (an announced transfer): it takes that call's place, accepted without alerting the user.
+        val replacing = request.headers["Replaces"]?.let { r ->
+            current.firstOrNull { c -> c.type == CallType.PRIVATE && c.state == "established" && c.dialog?.let { PrivateServiceRules.replacesNames(r, it) } == true }
         }
         val firstToAnswer = info.sessionType == CallType.FIRST_TO_ANSWER
         val remote = try { McpttSdp.remote(sdp) } catch (e: SdpNegotiationError) { tx.respond(488); return }
@@ -1069,7 +1194,7 @@ class McpttService(
         // Commencement mode (§11.1.1.2.1.2 steps 9-10), the header values by token (RFC 5373 §2: "Auto;require" is Auto).
         // Step 8 a): a first-to-answer call is always notified to the user, who answers it (the server's Priv-Answer-Mode
         // is Manual, NOTE 5); step 8 d) the client's time out is the manual answer timeout, then 480.
-        val manual = !ambient && (firstToAnswer || ClientRules.manualCommencement(request.headers["Answer-Mode"], request.headers["Priv-Answer-Mode"],
+        val manual = !ambient && replacing == null && (firstToAnswer || ClientRules.manualCommencement(request.headers["Answer-Mode"], request.headers["Priv-Answer-Mode"],
             answerMode, type == CallType.PRIVATE))
         // §11.1.6.2.1.2: the listened-to user of a remotely initiated ambient listening call is not told.
         if (!call.hidden) listener?.incoming(call)
@@ -1098,7 +1223,16 @@ class McpttService(
             }
         }
         val replaces = request.headers["Replaces"]
-        val handedOver = accept(call, tx, remote, replaces)
+        // §6.2.3.1.1 7a): a call announcing a transfer (<transfer-announced-ind>) has its answer name this dialog.
+        val named = if (info.service["transfer-announced-ind"] == "true") request.from.tag?.let { from ->
+            { localTag: String -> McpttInfo(service = mapOf("replaces-header-value" to PrivateServiceRules.replacesHeaderValue(request.callId, from, localTag))) }
+        } else null
+        val handedOver = accept(call, tx, remote, replaces, named)
+        // RFC 3891 §3: the replaced call ends once the replacing one is accepted.
+        if (replacing != null && call.state == "established") {
+            event("call ${replacing.id}: replaced by call ${call.id} (RFC 3891)")
+            runCatching { hangup(replacing, releaseAll = false) }
+        }
         // §11.1.5.2.3: a call from the user this user asked to call back fulfils the request once this client has sent
         // its 200 (OK); a call declined or not answered leaves the request in force.
         if (call.state == "established" && type == CallType.PRIVATE && !ambient) info.callingUserId?.let { services.calledBy(it) }
@@ -1108,7 +1242,8 @@ class McpttService(
     }
 
     /** The 2xx to an incoming INVITE; true when the media of the pre-established session [replaces] names was taken. */
-    private suspend fun accept(call: Call, tx: ServerTransaction, remote: RemoteMedia, replaces: String?): Boolean {
+    private suspend fun accept(call: Call, tx: ServerTransaction, remote: RemoteMedia, replaces: String?,
+                               named: ((localTag: String) -> McpttInfo)? = null): Boolean {
         // §6.2.3.1.1 6): an INVITE with Replaces naming the pre-established session is answered with the session's
         // parameters (its media ports and local media); §6.2.3.1.1 7) otherwise, new media.
         val handed = replaces?.let { preSession.handOver(it) }
@@ -1127,7 +1262,11 @@ class McpttService(
         val offered = tx.request.headers["Session-Expires"]?.substringBefore(';')?.trim()?.toIntOrNull() ?: 90
         call.sessionExpires = offered
         val answer = McpttSdp.answer(remote, local, call.origin, keyMgmt = call.answerKeyMgmt)
-        val response = tx.response(200, body = answer.toByteArray(), contentType = "application/sdp", extra = listOf(
+        // §6.2.3.1.1 7a): with the dialog named in <replaces-header-value>, the answer is multipart (SDP and MCPTT-Info).
+        val (answerType, answerBody) = named?.let { n ->
+            Multipart.encode(listOf(Part("application/sdp", answer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, n(tx.localTag).encode().toByteArray())))
+        } ?: ("application/sdp" to answer.toByteArray())
+        val response = tx.response(200, body = answerBody, contentType = answerType, extra = listOf(
             "Contact" to client.sessionContact(McService.MCPTT), "Require" to "timer", "Supported" to "timer",
             "Session-Expires" to "$offered;refresher=uas", "Allow" to ALLOW))
         call.dialog = Dialog.fromRequest(tx.request, tx.localTag)
@@ -1154,8 +1293,15 @@ class McpttService(
         val sdp = Multipart.parse(tx.request.contentType, tx.request.body).firstOrNull { it.mediaType == "application/sdp" }?.text
         val remote = sdp?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }
         val answer = if (remote != null) McpttSdp.answer(remote, media.local, call.origin) else null
-        tx.respond(200, body = answer?.toByteArray() ?: ByteArray(0), contentType = answer?.let { "application/sdp" },
-            extra = sessionTimerHeaders(tx.request))
+        // §11.1.1.2.1.3 5A): a re-INVITE announcing a transfer (<transfer-announced-ind> "true", §11.1.8.2.3 3) a)) has
+        // the 200 (OK) name this dialog: the Call-ID, the requester's from-tag and this client's to-tag.
+        val dialog = call.dialog
+        val announced = infoOf(tx.request)?.service?.get("transfer-announced-ind") == "true" && dialog != null && answer != null
+        val (type, body) = if (announced) Multipart.encode(listOf(Part("application/sdp", answer!!.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(service = mapOf("replaces-header-value" to
+                PrivateServiceRules.replacesHeaderValue(dialog!!.callId, dialog.remoteTag, dialog.localTag))).encode().toByteArray())))
+            else (answer?.let { "application/sdp" } to (answer?.toByteArray() ?: ByteArray(0)))
+        tx.respond(200, body = body, contentType = type, extra = sessionTimerHeaders(tx.request))
         // The server announces a changed call state (emergency, imminent peril) by re-INVITE (§6.2.8.1).
         infoOf(tx.request)?.let { notePriority(call, it); noteAlertCancelled(call, it) }
     }
@@ -1166,9 +1312,12 @@ class McpttService(
     // Emergency and imminent peril (§6.2.8).
 
     private fun priorityInfo(info: McpttInfo, priority: String) = when (priority) {
-        // §6.2.8.1.1 step 3: an emergency call says whether it is also an alert; this one is not (the Call tab's
+        // §6.2.8.1.21 2): an ad hoc group call's emergency is <adhoc-emergency-ind>; §6.2.8.1.25 a): its imminent
+        // peril <imminentperil-ind>, as other calls'.
+        // §6.2.8.1.1 step 3: another emergency call says whether it is also an alert; this one is not (the Call tab's
         // Emergency alert is separate).
-        "emergency" -> info.copy(emergency = true, alert = false)
+        "emergency" -> if (info.sessionType == CallType.ADHOC.sessionType) info.copy(adhocEmergency = true)
+            else info.copy(emergency = true, alert = false)
         "imminent" -> info.copy(imminentPeril = true)
         else -> info
     }
@@ -1206,8 +1355,17 @@ class McpttService(
         // §10.1.1.2.1.2 4) c), §10.1.1.2.1.6 1) d), 4) b), §10.1.2.2.1.2 1) d), 4) b), §10.1.2.2.1.6 3) c), §6.2.8.1.13
         // 3) a) i): the indications of a pre-arranged or chat group call set the group's MEG and MIG states.
         val group = call.groupId
-        if (group != null && (call.type == CallType.PREARRANGED || call.type == CallType.CHAT) && (info.emergency != null || info.imminentPeril != null))
+        if (group != null && (call.type == CallType.PREARRANGED || call.type == CallType.CHAT) && (info.emergency != null || info.imminentPeril != null)) {
+            moveGroup(call, "indicated (§10.1.1.2.1.6)", info.callingUserId) {
+                PriorityTransitions.callIndicated(it, info.emergency, info.imminentPeril, info.alert, info.originatedBy == config.userId)
+            }
             onGroupPriority?.invoke(group, info.callingUserId, info.emergency, info.imminentPeril)
+        }
+        // §11.1.1.2.1.2 (the INVITE), §11.1.1.2.1.3 (a re-INVITE): <emergency-ind> "true" "MEPP 2"; "false" "MEPP 1",
+        // "MEPC 3" -> "MEPC 1", with <alert-ind> "false" naming this user in <originated-by> "MPEA 1".
+        if (call.type == CallType.PRIVATE && info.emergency != null) movePrivate(call, "indicated (§11.1.1.2.1.3)") {
+            Step(PriorityTransitions.privateIndicated(it, info.emergency, ownAlertNamed = info.alert == false && info.originatedBy == config.userId))
+        }
         val next = when {
             // §17.2.2.1.2 4) b), 5) b): an ad hoc group call's emergency (MEAG) is <adhoc-emergency-ind>.
             info.adhocEmergency == true -> "emergency"
@@ -1224,11 +1382,91 @@ class McpttService(
     }
 
     /**
-     * This user's own emergency alert (the MCPTT EmergencyAlerts, wired by the app): whether it is up on a group ("MEA
-     * 3"), and its end with the emergency cancellation of a group call ([setPriority] withAlert).
+     * This user's own emergency alert: whether it is outstanding on a group (G.5: a state other than "MEA 1: no-alert",
+     * in the [groupStore] the app shares with the MCPTT EmergencyAlerts), and its end with the emergency cancellation of
+     * a group call ([setPriority] withAlert; the store's "MEA 1" is set by the transitions, this tells the app).
      */
-    @Volatile var ownAlertUp: (group: String) -> Boolean = { false }
+    @Volatile var ownAlertUp: (group: String) -> Boolean = { groupStore.of(it).mea != Mea.NO_ALERT }
     @Volatile var onOwnAlertCancelled: ((group: String) -> Unit)? = null
+
+    /**
+     * The answer to [setPriority]'s re-INVITE for a group call, on the group's annex G states: an upgrade's 2xx
+     * §6.2.8.1.4, its 4xx to 6xx §6.2.8.1.5 (§10.1.1.2.1.3); the emergency cancel's §10.1.1.2.1.4 (2xx "MEG 1", "MEGC 1";
+     * 4xx to 6xx "MEG 2", the alert's state as the response's <alert-ind> says or as it was [before]); the imminent
+     * peril cancel's §10.1.1.2.1.5 (2xx "MIG 1", "MIGC 1"; 4xx to 6xx "MIG 2" unless <imminentperil-ind> "false").
+     */
+    private fun groupAnswered(call: Call, emergency: Boolean, enabled: Boolean, status: Int, warning: String?, info: McpttInfo?,
+                              before: GroupPriorityStates?) {
+        when {
+            enabled && status in 200..299 -> moveGroup(call, "upgrade granted (§6.2.8.1.4)") { PriorityTransitions.groupGranted(it, warning) }
+            enabled -> moveGroup(call, "upgrade refused (§6.2.8.1.5)") { PriorityTransitions.groupRefused(it) }
+            emergency -> moveGroupStep(call, "emergency cancel answered $status (§10.1.1.2.1.4)") {
+                PriorityTransitions.emergencyCancelAnswered(it, status, warning, alert = info?.alert, meaBefore = before?.mea ?: it.mea)
+            }
+            else -> moveGroup(call, "imminent peril cancel answered $status (§10.1.1.2.1.5)") {
+                PriorityTransitions.imminentCancelAnswered(it, status, inCall = true, imminent = info?.imminentPeril)
+            }
+        }
+    }
+
+    /**
+     * The answer to [setPriority]'s re-INVITE for a private call: the upgrade's §6.2.8.3.4 (2xx) or §6.2.8.3.5
+     * (§11.1.1.2.1.5); the cancel's §11.1.1.2.1.4 (2xx "MEPP 1", "MEPC 1", "MPEA 4" -> "MPEA 1" unless warning 149; 4xx to
+     * 6xx as the response's MCPTT-Info says, or without one "MEPP 2" and the alert as it was [before]).
+     */
+    private fun privateAnswered(call: Call, enabled: Boolean, status: Int, warning: String?, info: McpttInfo?, before: PrivatePriorityStates) {
+        when {
+            enabled && status in 200..299 -> movePrivate(call, "upgrade granted (§6.2.8.3.4)") { Step(PriorityTransitions.privateGranted(it, warning)) }
+            enabled -> movePrivate(call, "upgrade refused (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it)) }
+            else -> movePrivate(call, "emergency cancel answered $status (§11.1.1.2.1.4)") {
+                Step(PriorityTransitions.privateCancelAnswered(it, status, warning, body = info != null, emergency = info?.emergency,
+                    alert = info?.alert, mpeaBefore = before.mpea))
+            }
+        }
+    }
+
+    /** Move a private call's annex G states (G.10 to G.12; none for another call), the MCPTT emergency state with them. */
+    internal fun movePrivate(call: Call, why: String, change: (PrivatePriorityStates) -> Step<PrivatePriorityStates>) {
+        if (call.type != CallType.PRIVATE) return
+        val (before, step) = synchronized(call) { call.privateStates.let { it to change(it) }.also { call.privateStates = it.second.states } }
+        step.mes?.let { groupStore.applyEmergencyState(it) }
+        val after = step.states
+        if (before != after) event("call ${call.id}: $why: " + listOfNotNull(after.mepc.takeIf { it != before.mepc },
+            after.mepp.takeIf { it != before.mepp }, after.mpea.takeIf { it != before.mpea }).joinToString(", "))
+    }
+
+    private fun infoOfResponse(response: org.openmcx.client.sip.SipResponse): McpttInfo? =
+        runCatching { Multipart.parse(response.contentType, response.body) }.getOrNull()
+            ?.firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { runCatching { McpttInfo.parse(it.text) }.getOrNull() }
+
+    /** The group of a pre-arranged or chat group call, whose annex G group states its priority moves. */
+    private fun priorityGroup(call: Call): String? = call.groupId.takeIf { call.type == CallType.PREARRANGED || call.type == CallType.CHAT }
+
+    /** Move the annex G states of [call]'s group (a pre-arranged or chat group call; none for another call) and say so. */
+    internal fun moveGroup(call: Call, why: String, by: String? = null, change: (GroupPriorityStates) -> GroupPriorityStates) =
+        moveGroupStep(call, why, by) { Step(change(it)) }
+
+    internal fun moveGroupStep(call: Call, why: String, by: String? = null, change: (GroupPriorityStates) -> Step<GroupPriorityStates>) {
+        val group = priorityGroup(call) ?: return
+        val (before, after) = groupStore.step(group, by, change)
+        if (before != after) event("call ${call.id}: $group $why: ${GroupPriorityStore.changes(before, after)}")
+    }
+
+    /**
+     * §6.2.8.1.16 (§10.1.2.2.2.1, §10.1.1.2.2.1): a re-INVITE in the pre-established session during this client's group
+     * call, after its REFER for a priority group call ("MEGC 2" or "MIGC 2"): no indication grants the priority asked
+     * for, <imminentperil-ind> "false" with <emergency-ind> "true" puts the group in its emergency state; then the
+     * indications as any re-INVITE's ([notePriority]).
+     */
+    internal fun notePreSessionPriority(call: Call, info: McpttInfo?) {
+        val group = priorityGroup(call)
+        if (group != null) groupStore.of(group).takeIf { it.megc == Megc.REQUESTED || it.migc == Migc.REQUESTED }?.let {
+            moveGroup(call, "priority group call granted in the pre-established session (§6.2.8.1.16)") {
+                PriorityTransitions.preGranted(it, info?.emergency, info?.imminentPeril, info?.alert)
+            }
+        }
+        info?.let { notePriority(call, it); noteAlertCancelled(call, it) }
+    }
 
     /**
      * Raise or cancel the emergency (or imminent peril, group calls only) state of the call in progress by re-INVITE
@@ -1238,8 +1476,8 @@ class McpttService(
      */
     suspend fun setPriority(emergency: Boolean, enabled: Boolean, call: Call? = active, withAlert: Boolean = false) {
         call ?: throw CallError("no call")
-        if (withAlert && (!emergency || enabled || call.type == CallType.PRIVATE))
-            throw CallError("only the emergency cancellation of a group call cancels the alert with it")
+        if (withAlert && (!emergency || enabled))
+            throw CallError("only the emergency cancellation of a call cancels the alert with it")
         val dialog = call.dialog ?: throw CallError("the call is not established")
         val media = call.media ?: throw CallError("no media")
         if (!emergency && call.type == CallType.PRIVATE) throw CallError("imminent peril is for group calls")
@@ -1251,8 +1489,9 @@ class McpttService(
         // cancellation the profile does not authorise (§6.2.8.1.6, 2), 3)) is not added: the user is told, the
         // emergency is cancelled.
         val group = call.groupId
-        var cancelAlert = withAlert && group != null && ownAlertUp(group)
-        if (withAlert && !cancelAlert) event("call ${call.id}: no own alert on $group to cancel (MEA 1)")
+        // §6.2.8.3.6: a private call's own alert (MPEA) the same, its first case with "MPEA 1".
+        var cancelAlert = withAlert && if (call.type == CallType.PRIVATE) call.privateStates.mpea != Mpea.NO_ALERT else group != null && ownAlertUp(group)
+        if (withAlert && !cancelAlert) event("call ${call.id}: no own alert ${if (group != null) "on $group " else ""}to cancel (MEA 1)")
         if (cancelAlert && client.profile?.allows("allow-cancel-emergency-alert") == false) {
             cancelAlert = false
             event("call ${call.id}: cancelling the emergency alert is not allowed for this user; the emergency alone is cancelled")
@@ -1268,6 +1507,20 @@ class McpttService(
         val parts = mutableListOf(Part("application/sdp", McpttSdp.offer(media.local, call.origin).toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray()))
         if (call.type == CallType.PRIVATE) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOfNotNull(call.peer)).toByteArray())
         val (contentType, body) = Multipart.encode(parts)
+        // The group's annex G states as the request goes: §6.2.8.1.1 (emergency upgrade, §10.1.1.2.1.3 3)), §6.2.8.1.9
+        // (imminent peril upgrade, 4)), §6.2.8.1.3 / §6.2.8.1.14 ("MEG 3", the emergency cancel, §10.1.1.2.1.4 2), 3)),
+        // §6.2.8.1.11 ("MIG 3", the imminent peril cancel, §10.1.1.2.1.5 2)); the states before, for a refusal.
+        val groupBefore = group?.let { groupStore.of(it) }
+        when {
+            emergency && enabled -> moveGroupStep(call, "emergency upgrade requested (§6.2.8.1.1)") { PriorityTransitions.emergencyRequested(it) }
+            emergency -> moveGroupStep(call, "emergency cancel requested (§6.2.8.1.3)") { PriorityTransitions.emergencyCancelRequested(it, cancelAlert) }
+            enabled -> moveGroup(call, "imminent peril upgrade requested (§6.2.8.1.9)") { PriorityTransitions.imminentRequested(it) }
+            else -> moveGroup(call, "imminent peril cancel requested (§6.2.8.1.11)") { PriorityTransitions.imminentCancelRequested(it) }
+        }
+        // §11.1.1.2.1.5 1) -> §6.2.8.3.2 (the upgrade), §11.1.1.2.1.4 2), 3) -> §6.2.8.3.6 / §6.2.8.3.8 (the cancel).
+        val privateBefore = call.privateStates
+        if (enabled) movePrivate(call, "emergency upgrade requested (§6.2.8.3.2)") { PriorityTransitions.privateRequested(it) }
+        else movePrivate(call, "emergency cancel requested (§6.2.8.3.6)") { PriorityTransitions.privateCancelRequested(it, cancelAlert) }
         var response: org.openmcx.client.sip.SipResponse
         var attempt = 0
         while (true) {
@@ -1276,13 +1529,19 @@ class McpttService(
             resource?.let { request.headers.add("Resource-Priority", it) }
             request.headers.add("Content-Type", contentType)
             val reinvite = SipRequest(request.method, request.uri, request.headers, body)
-            response = ua.send(reinvite, dialog)
+            response = try { ua.send(reinvite, dialog) } catch (e: Exception) {
+                groupAnswered(call, emergency, enabled, 408, null, null, groupBefore)
+                privateAnswered(call, enabled, 408, null, null, privateBefore)
+                throw e
+            }
             if (response.isSuccess) ua.ack(dialog, ua.lastSent[reinvite.callId] ?: reinvite)
             // RFC 3261 §14.1: 491 (Request Pending), the server's own re-INVITE crossing this one (over a pre-established
             // session, its priority re-INVITE of TS 24.379 §6.3.2.1.8.5): again after 2.1 to 4 s.
             if (response.status != 491 || attempt++ >= 2) break
             kotlinx.coroutines.delay(2100L + java.util.concurrent.ThreadLocalRandom.current().nextLong(1900L))
         }
+        groupAnswered(call, emergency, enabled, response.status, response.headers["Warning"], infoOfResponse(response), groupBefore)
+        privateAnswered(call, enabled, response.status, response.headers["Warning"], infoOfResponse(response), privateBefore)
         if (!response.isSuccess) {
             val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
             throw CallError("${response.status} ${response.reason}$warning", response.status)
@@ -1291,7 +1550,29 @@ class McpttService(
         event("call ${call.id}: $wanted")
         // §10.1.1.2.1.4 (2xx) 4): the alert cancelled with the emergency, "MEA 1: no-alert", unless warning 149 says the
         // server's INFO settles it (§6.2.8.1.13 4)); a refusal (4xx to 6xx 2), 3)) leaves it up.
-        if (cancelAlert && response.headers["Warning"]?.contains("\"149 ") != true) onOwnAlertCancelled?.invoke(group!!)
+        if (cancelAlert && group != null && response.headers["Warning"]?.contains("\"149 ") != true) onOwnAlertCancelled?.invoke(group)
+        changed(call)
+    }
+
+    /**
+     * RFC 5359 §2.1 (TS 24.379 §11.1.8.2.3 1)): put the private [call] on hold (a re-INVITE offering "sendonly") or take
+     * it off hold ("sendrecv"), with the MCPTT-Info of the call.
+     */
+    internal suspend fun hold(call: Call, held: Boolean) {
+        val dialog = call.dialog ?: throw CallError("the call is not established")
+        val media = call.media ?: throw CallError("no media")
+        val offer = McpttSdp.offer(media.local.copy(direction = if (held) "sendonly" else "sendrecv"), call.origin)
+        val info = McpttInfo(sessionType = "private", clientId = client.config.clientId)
+        val (contentType, body) = Multipart.encode(listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+        val request = ua.inDialog(dialog, "INVITE")
+        commonHeaders(request)
+        request.headers.add("Content-Type", contentType)
+        val reinvite = SipRequest(request.method, request.uri, request.headers, body)
+        val response = ua.send(reinvite, dialog)
+        if (response.isSuccess) ua.ack(dialog, ua.lastSent[reinvite.callId] ?: reinvite)
+        else throw CallError("${if (held) "hold" else "resume"}: ${response.status} ${response.reason}", response.status)
+        call.held = held
+        event("call ${call.id}: ${if (held) "on hold" else "resumed"}")
         changed(call)
     }
 
@@ -1340,7 +1621,9 @@ class McpttService(
             // TS 24.379 §6.2.4.2: a call over the pre-established session is left by REFER "BYE"; the session stays.
             if (!call.outgoing && call.state == "ringing") { call.answered.complete(false); return }
             call.media?.let { m -> if (m.isStarted && m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
-            preSession.leave(call)
+            // §17.2.4.2.1: an ad hoc call left can be rejoined (§17.2.5.2.1); §17.2.3.2.1: its originator releases it for all.
+            if (call.type == CallType.ADHOC) lastAdhoc = call
+            preSession.leave(call, releaseAll = call.type == CallType.ADHOC && call.outgoing && releaseAll)
             return
         }
         val dialog = call.dialog
@@ -1397,6 +1680,10 @@ class McpttService(
         if (call.state == "released") return@withLock
         call.state = "released"
         call.releaseReason = reason
+        // §6.2.8.1.17 (§10.1.1.2.3.1 to .3, §10.1.2.2.3.x): a priority group call released, established or not.
+        moveGroup(call, "released (§6.2.8.1.17)") { PriorityTransitions.groupReleased(it) }
+        // §6.2.8.1.18 (§11.1.3.1.1, §11.1.3.1.2): an emergency private call released, established or not.
+        movePrivate(call, "released (§6.2.8.1.18)") { Step(PriorityTransitions.privateReleased(it)) }
         call.refresher?.cancel()
         runCatching { call.media?.stop() }
         _calls.value = _calls.value - call
@@ -1445,4 +1732,14 @@ internal object AdhocRules {
     fun invalidWarning(host: String) = "399 $host \"150 invalid combinations of data received in MIME body\""
     fun busy(host: String) = "399 $host \"103 maximum simultaneous MCPTT group calls reached\""
     fun securityWarning(host: String) = "399 $host \"100 function not allowed due to no security information for the preconfigured group\""
+
+    /**
+     * §6.2.8.1.24: an emergency ad hoc group call needs <allow-emergency-adhoc-group-call> "true", an imminent peril
+     * one <allow-imminent-peril-adhoc-group-call> "true" in the user profile's <ruleset>; any other is not a priority call.
+     */
+    fun priorityAuthorised(priority: String, allows: (String) -> Boolean): Boolean = when (priority) {
+        "emergency" -> allows("allow-emergency-adhoc-group-call")
+        "imminent" -> allows("allow-imminent-peril-adhoc-group-call")
+        else -> true
+    }
 }

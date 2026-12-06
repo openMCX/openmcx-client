@@ -218,6 +218,8 @@ object Engine {
             val bridge = TelecomBridge(context, scope, service).also { telecom = it }
             // TS 24.379 §11.1.5.2.2, §11.1.7.2.2 1): the requests the user is told of, and the outcomes of the user's own.
             service.services.listener = { record -> notify.callService(record) }
+            // TS 24.379 §10.1.4.2.2 step 2 a): a remote group selection change makes its group the one selected here.
+            scope.launch { service.services.state.map { it.selectedGroup }.distinctUntilChanged().collect { g -> if (g != null) selectedGroup.value = g } }
             service.listener = object : CallListener {
                 override fun incoming(call: Call) { bridge.track(call); notify.incomingCall(call) }
                 override fun changed(call: Call) {
@@ -381,14 +383,21 @@ object Engine {
                 val calls = r.inEmergency
                 r.inEmergency = { uri -> calls(uri) || h.groupStates.value[uri]?.emergency == true }
             }
+            // TS 24.379 annex G: the calls' requests, answers and indications move the same group states (MEG, MEGC,
+            // MIG, MIGC) as the MESSAGE notifications.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.groupStore = h.groupStore
+            // TS 24.379 §6.2.8.3.2 3) b), §6.2.9.1: the location an emergency private call's alert carries, as a group alert's.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.emergencyLocation = {
+                h.emergencyReport?.invoke() ?: h.position()?.encode(org.openmcx.client.location.LocationService.MCPTT)
+            }
             // TS 24.379 §10.1.1.2.1.6, §6.2.8.1.13: a group call's indications set the group's emergency states too.
             if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onGroupPriority = { group, user, emergency, imminent ->
                 h.callIndication(group, user, emergency, imminent)
                 alertsChanged()
             }
             // TS 24.379 §6.2.8.1.3 third case: a group call's emergency cancellation may cancel the user's own alert too.
+            // Whether the alert is up (MEA, G.5) is read from the group store the two share.
             if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.let { s ->
-                s.ownAlertUp = { group -> group in h.alerting.value }
                 s.onOwnAlertCancelled = { group -> h.ownAlertCancelledWithCall(group); alertsChanged() }
             }
             if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) {

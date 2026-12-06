@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.openmcx.client.body.Affiliation
 import org.openmcx.client.body.McService
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
@@ -42,7 +43,21 @@ data class PrivateServicesState(
     val outcomes: List<ServiceRecord> = emptyList(),
     /** The last request sent: its result at the server (2xx, or the refusal with its warning). */
     val lastRequest: ProcedureResult? = null,
+    /**
+     * The selected group of this client (TS 24.379 §10.1.4.2.2 step 2 a)): the user's own choice ([PrivateServices.select]),
+     * or the group another user's remote group selection change request made the selected one.
+     */
+    val selectedGroup: String? = null,
+    /** This user's announced transfer in progress (§11.1.8.2.3), if any. */
+    val announced: AnnouncedTransfer? = null,
 )
+
+/**
+ * An announced transfer (TS 24.379 §11.1.8.2.3) of the private call with [transferred] (on hold) to [target]: "calling
+ * target", "announcing" once the call to the target is established ([replaces]: the target's dialog from its 200 (OK)),
+ * "transfer requested" once the transfer request is sent.
+ */
+data class AnnouncedTransfer(val transferred: String, val target: String, val state: String, val replaces: String? = null)
 
 /** The rules of the private call services, without I/O (TS 24.379 §10.1.5, §11.1.5 to §11.1.9; annex F.1). */
 object PrivateServiceRules {
@@ -52,10 +67,13 @@ object PrivateServiceRules {
     const val REMOTE_GROUP = "remotely-initiated-group-call-request"
     const val TRANSFER = "transfer-private-call-request"
     const val FORWARD = "forward-private-call-request"
-    val REQUESTS = setOf(CALL_BACK, CALL_BACK_CANCEL, REMOTE_PRIVATE, REMOTE_GROUP, TRANSFER, FORWARD)
+    /** §10.1.4: the remote change of a user's selected group, its request and its response. */
+    const val GROUP_SELECTION = "group-selection-change-request"
+    const val GROUP_SELECTION_RESPONSE = "group-selection-change-response"
+    val REQUESTS = setOf(CALL_BACK, CALL_BACK_CANCEL, REMOTE_PRIVATE, REMOTE_GROUP, TRANSFER, FORWARD, GROUP_SELECTION)
     val RESPONSES = setOf("private-call-call-back-response", "private-call-call-back-cancel-response",
         "remotely-initiated-private-call-response", "remotely-initiated-group-call-response", "transfer-private-call-response",
-        "forward-private-call-response")
+        "forward-private-call-response", GROUP_SELECTION_RESPONSE)
     /** Annex D.3: the release capability of an ambient listening call, in Feature-Caps. */
     const val AMBIENT_RELEASE = "g.3gpp.mcptt.ambient-listening-call-release"
 
@@ -122,7 +140,9 @@ object PrivateServiceRules {
     /**
      * The mcptt-info of the report a client sends once it has placed the call a request asked for (§10.1.5.2.2 step
      * 1 e), §11.1.7.2.2, §11.1.8.2.2, §11.1.9.2.2): the response type and the outcome, <mcptt-called-party-id> the user
-     * called (<mcptt-request-uri> the group, for a group call).
+     * called (<mcptt-request-uri> the group, for a group call). For a remote group selection change (§10.1.4.2.2 step
+     * 3 e)): <mcptt-request-uri> the group, <response-type> "group-selection-change-response" and the
+     * <selected-group-change-outcome>.
      */
     fun outcomeReport(request: String, target: String, success: Boolean): McpttInfo {
         val outcome = if (success) "success" else "fail"
@@ -135,13 +155,58 @@ object PrivateServiceRules {
                 "transfer-call-outcome" to outcome))
             FORWARD -> McpttInfo(calledPartyId = target, service = mapOf("response-type" to "forward-private-call-response",
                 "forwarding-call-outcome" to outcome))
+            GROUP_SELECTION -> McpttInfo(requestUri = target, service = mapOf("response-type" to GROUP_SELECTION_RESPONSE,
+                "selected-group-change-outcome" to outcome))
             else -> throw IllegalArgumentException("no outcome report for $request")
         }
     }
 
+    /**
+     * Annex F.1.3 ad) (§6.2.3.1.1 7a), §11.1.1.2.1.3 5A)): the <replaces-header-value> naming a dialog: its Call-ID, the
+     * from-tag of the INVITE that made it and the to-tag this client set, separated by semicolons.
+     */
+    fun replacesHeaderValue(callId: String, fromTag: String, toTag: String): String = "$callId;$fromTag;$toTag"
+
+    /**
+     * §11.1.1.2.1.1 14) b1): the Replaces header field (RFC 3891 §6.1, "callid;to-tag=...;from-tag=...") of a
+     * <replaces-header-value>: the annex F.1.3 ad) form "callid;from-tag;to-tag", or the RFC 3891 form as is. The
+     * to-tag is the target's, the recipient of the INVITE (RFC 3891 §3). Null when the value is neither.
+     */
+    fun replacesHeader(value: String): String? {
+        val parts = value.split(';').map { it.trim() }
+        if (parts.drop(1).any { '=' in it }) {
+            val params = parts.drop(1).associate { it.substringBefore('=').trim().lowercase() to it.substringAfter('=', "").trim() }
+            val to = params["to-tag"]; val from = params["from-tag"]
+            return if (parts[0].isEmpty() || to.isNullOrEmpty() || from.isNullOrEmpty()) null else "${parts[0]};to-tag=$to;from-tag=$from"
+        }
+        if (parts.size != 3 || parts.any { it.isEmpty() }) return null
+        return "${parts[0]};to-tag=${parts[2]};from-tag=${parts[1]}"
+    }
+
+    /** RFC 3891 §3: whether the Replaces header field value [replaces] names [dialog] (its Call-ID, to-tag ours, from-tag the other side's). */
+    fun replacesNames(replaces: String, dialog: org.openmcx.client.sip.Dialog): Boolean {
+        val params = replaces.substringAfter(';', "").split(';').associate { it.substringBefore('=').trim().lowercase() to it.substringAfter('=', "").trim() }
+        return replaces.substringBefore(';').trim() == dialog.callId && params["to-tag"] == dialog.localTag && params["from-tag"] == dialog.remoteTag
+    }
+
     /** The outcome a response reports, if any. */
+    /** The outcome a response reports, if any (§10.1.4.2.1: a group selection change's <selected-group-change-outcome>). */
     fun outcomeOf(info: McpttInfo): String? = info.service["remotely-initiated-call-outcome"] ?: info.service["transfer-call-outcome"]
-        ?: info.service["forwarding-call-outcome"]
+        ?: info.service["forwarding-call-outcome"] ?: info.service["selected-group-change-outcome"]
+
+    /**
+     * §10.1.4.2.1 step 1: whether this user may change [target]'s selected group: [target] is one of the <entry>
+     * elements of <RemoteGroupSelectionURIList> ([allowed]); no such list, or an empty one, allows nobody.
+     */
+    fun selectionAuthorised(allowed: List<String>, target: String): Boolean = target in allowed
+
+    /**
+     * §10.1.4.2.2 step 2 b): whether this client can make [group] its selected group: a group it knows (one it is
+     * affiliated to, wants to be affiliated to, or of the user profile) while out of a call, as the Linux client's
+     * own selection of a group.
+     */
+    fun selectable(group: String, affiliated: Boolean, known: Collection<String>, inCall: Boolean): Boolean =
+        !inCall && (affiliated || group in known)
 
     /**
      * §11.1.9.2.1 2) d) i): the forwarding request of a ringing private call: <request-type>, B)
@@ -174,8 +239,9 @@ object PrivateServiceRules {
      */
     fun followUp(request: String, info: McpttInfo, answerMode: String?, sequence: Int, alongside: Boolean,
                  cachedLists: ForwardingLists = ForwardingLists()): ServiceCall = when (request) {
+        // §11.1.8.2.2 3), §11.1.1.2.1.1 14) b1): an announced transfer's call replaces the requester's with the target.
         TRANSFER -> ServiceCall("transfer", mapOf("call-transfer-ind" to "true"), privAnswerMode = answerMode, alongside = alongside,
-            calledAlias = calledAlias(request, info))
+            calledAlias = calledAlias(request, info), replaces = info.service["replaces-header-value"]?.let { replacesHeader(it) })
         // 14C) b) to e): the forwarded call's lists, the cached ones with this request's entry.
         FORWARD -> ServiceCall("forwarding", mapOf("call-forwarding-ind" to "true"), privAnswerMode = answerMode, forwardingSequence = sequence + 1,
             forwardingLists = ForwardingLists.appended(cachedLists, info.service, sequence + 1), calledAlias = calledAlias(request, info))
@@ -197,7 +263,9 @@ object PrivateServiceRules {
  *  - transfer (§11.1.8, unannounced): the transferred user calls the target and reports; on success the requester
  *    ends its call with the transferred user;
  *  - forwarding (§11.1.9): of a ringing call by the user (manual input), and by the server (immediate, no answer, not
- *    reachable, §6.3.2.6): the caller places the call to the forwarding target and reports.
+ *    reachable, §6.3.2.6): the caller places the call to the forwarding target and reports;
+ *  - the remote change of a user's selected group (§10.1.4, the same MESSAGEs): the targeted client affiliates when
+ *    asked, makes the group its selected one and reports the outcome.
  */
 class PrivateServices(private val client: McxClient, private val calls: McpttService) {
     private val config = client.config.mcptt!!
@@ -211,7 +279,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
     private val forwardingWaitIds = java.util.concurrent.atomic.AtomicInteger()
     /** The <forwarded-by-mcptt-id> of a forwarding request that came before the 480 of its call (no wait then). */
     @Volatile private var forwardingRequestBy: String? = null
-    private val _state = MutableStateFlow(PrivateServicesState())
+    private val _state = MutableStateFlow(PrivateServicesState(selectedGroup = config.groups.firstOrNull()))
     val state: StateFlow<PrivateServicesState> = _state
     /** Told of a request received with <notify-remote-user> "true", and of the outcomes of this user's requests. */
     var listener: ((ServiceRecord) -> Unit)? = null
@@ -327,6 +395,70 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         return send(peer, info, "transfer request to").also { if (it.status !in 200..299) throw failed(it) }
     }
 
+    /** The calls of the announced transfer in progress: the held call with the transferred user, the one with the target. */
+    private var announcedCalls: Pair<Call, Call?>? = null
+
+    /**
+     * §11.1.8.2.3 1), 2) a) to c): an announced transfer of the established private call to [target]: the call is put
+     * on hold (RFC 5359 §2.1), then the target is called with <transfer-announced-ind> "true"; its 200 (OK) names its
+     * dialog in <replaces-header-value> (b)) and the user announces the transfer to the target (c)). Then
+     * [completeTransfer] or [cancelTransfer]. As the Linux client, the call to the target is a new one (step 3), a call
+     * to the target already established, is not offered).
+     */
+    suspend fun announceTransfer(target: String): Call {
+        requireRight("allow-call-transfer")
+        if (announcedCalls != null) throw CallError("an announced transfer is already in progress")
+        val call = calls.active?.takeIf { it.type == CallType.PRIVATE && it.state == "established" && it.ambientType == null && !it.preEstablished }
+            ?: throw CallError("an announced transfer needs an established private call")
+        val peer = call.peer ?: throw CallError("the call has no other party")
+        if (target == peer || target == config.userId) throw CallError("the transfer target is a third user")
+        calls.hold(call, true)
+        announcedCalls = call to null
+        _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "calling target")) }
+        val placed = try {
+            calls.serviceCall(target, Commencement.AUTOMATIC, ServiceCall("announcing", mapOf("transfer-announced-ind" to "true"), alongside = true))
+        } catch (e: Exception) {
+            event("announced transfer to $target: ${e.message}")
+            runCatching { resumeHeld() }
+            throw e
+        }
+        announcedCalls = call to placed
+        _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "announcing", placed.transferReplaces)) }
+        event("announced transfer: $target answered${placed.transferReplaces?.let { " ($it)" } ?: " without <replaces-header-value>"}")
+        return placed
+    }
+
+    /**
+     * §11.1.8.2.3 2) b), d) with §11.1.8.2.1 3): the transfer request to the held user, the target in
+     * <mcptt-called-party-id> (<call-to-functional-alias-ind> "false", NOTE 2) and its dialog in <replaces-header-value>
+     * (3) d) ii) C)); without one, the call with the target is ended first (2) d)).
+     */
+    suspend fun completeTransfer(): ProcedureResult {
+        val (held, placed) = announcedCalls ?: throw CallError("no announced transfer in progress")
+        val announced = _state.value.announced ?: throw CallError("no announced transfer in progress")
+        if (announced.replaces == null) placed?.let { runCatching { calls.hangup(it, releaseAll = false) } }
+        val info = McpttInfo(requestType = PrivateServiceRules.TRANSFER, calledPartyId = announced.target, callToFunctionalAlias = false,
+            service = announced.replaces?.let { mapOf("replaces-header-value" to it) } ?: emptyMap())
+        val result = send(held.peer ?: announced.transferred, info, "announced transfer request to")
+        if (result.status !in 200..299) throw failed(result)
+        _state.update { it.copy(announced = announced.copy(state = "transfer requested")) }
+        return result
+    }
+
+    /** §11.1.8.2.3 2) e): the announced transfer abandoned: the call with the target ended, the held call resumed. */
+    suspend fun cancelTransfer() {
+        val (_, placed) = announcedCalls ?: throw CallError("no announced transfer in progress")
+        placed?.let { runCatching { calls.hangup(it, releaseAll = false) } }
+        resumeHeld()
+    }
+
+    private suspend fun resumeHeld() {
+        val (held, _) = announcedCalls ?: return
+        announcedCalls = null
+        _state.update { it.copy(announced = null) }
+        if (held.state == "established") calls.hold(held, false)
+    }
+
     /**
      * §11.1.9.2.1: forward the ringing incoming private call to [target] (manual input; NOTE 1: manual commencement
      * only). Step 1: <allow-call-fwd-manual-any> (the OpenMCX servers name it <allow-call-forward-manual-input>);
@@ -343,6 +475,28 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         call.declineWith = 480 to "175 call is forwarded"
         call.answered.complete(false)
         return result
+    }
+
+    /** The user selects [group] (the selected group of §10.1.4.2.2 step 2 a)). */
+    fun select(group: String) = _state.update { it.copy(selectedGroup = group) }
+
+    /**
+     * §10.1.4.2.1: ask [target]'s client to make [group] its selected group. Step 1: [target] must be in the user
+     * profile's <RemoteGroupSelectionURIList> (when the profile is known); step 1A: not a group whose document says
+     * <preconfigured-group-use-only>; steps 2 to 4: the MESSAGE to the PSI, the group in <mcptt-request-uri> and
+     * [target] in the resource list. A 4xx to 6xx answer is the failure of the request; the outcome comes later in
+     * the target's response ([PrivateServicesState.outcomes]).
+     */
+    suspend fun changeSelectedGroup(target: String, group: String): ProcedureResult {
+        client.profile?.let { profile ->
+            if (!PrivateServiceRules.selectionAuthorised(profile.remoteSelectionTargets, target))
+                throw CallError("not authorised to change the selected group of $target")
+        }
+        // Step 1A: the group's document, read now when this client has none (as a group call, §10.1.1.2.1.1).
+        if ((client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
+            throw CallError("calls are not allowed on the preconfigured group $group")
+        val info = McpttInfo(requestType = PrivateServiceRules.GROUP_SELECTION, requestUri = group)
+        return send(target, info, "group selection change request to").also { if (it.status !in 200..299) throw failed(it) }
     }
 
     // Requests and responses from other users, passed on by the server.
@@ -389,6 +543,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
                 if (it.callBacksSent[from] == "PCCB-I4: cancel-pending") it.copy(callBacksSent = it.callBacksSent - from) else it
             }
             PrivateServiceRules.REMOTE_GROUP -> remoteGroup(from, info)
+            PrivateServiceRules.GROUP_SELECTION -> groupSelection(from, info)
             PrivateServiceRules.REMOTE_PRIVATE, PrivateServiceRules.TRANSFER, PrivateServiceRules.FORWARD -> placeFollowUp(type, from, info)
             else -> outcome(type, from, info)
         }
@@ -419,6 +574,31 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
             }
         }
         report(PrivateServiceRules.REMOTE_GROUP, from, group, success)
+    }
+
+    /**
+     * §10.1.4.2.2: another user asks this client to make the group in <mcptt-calling-group-id> its selected group.
+     * 1) With <affiliation-required> "true": affiliate to the group (§9.2.1.2), subscribing to the affiliation status
+     * first if no subscription is in force (§9.2.1.3), and learn from the NOTIFY whether it worked
+     * ([McxClient.affiliateForSelection]); 2) affiliated, or no affiliation asked for: make the group the selected one
+     * and determine whether that worked; 3), 5), 6) the response to the requester (its <mcptt-calling-user-id>) with the
+     * outcome, "fail" when the affiliation or the change failed; 4) the user is told the outcome.
+     */
+    private suspend fun groupSelection(from: String, info: McpttInfo) {
+        val group = info.callingGroupId
+        val affiliate = info.service["affiliation-required"] == "true"
+        event("group selection change request from $from for $group${if (affiliate) " (affiliation required)" else ""}")
+        if (group == null) return
+        record(ServiceRecord(PrivateServiceRules.GROUP_SELECTION, from, group), notify = false)
+        val affiliated = if (affiliate) client.affiliateForSelection(McService.MCPTT, group) else true
+        val success = affiliated && PrivateServiceRules.selectable(group, Affiliation.counts(client.status.value.mcptt.affiliations[group]),
+            client.wantedGroups(McService.MCPTT) + client.profile?.groups.orEmpty(), inCall = calls.active != null)
+        if (success) {
+            _state.update { it.copy(selectedGroup = group) }
+            event("selected group $group, as $from asked")
+        }
+        report(PrivateServiceRules.GROUP_SELECTION, from, group, success)
+        _state.value.handled.lastOrNull { it.type == PrivateServiceRules.GROUP_SELECTION && it.target == group }?.let { listener?.invoke(it) }
     }
 
     /**
@@ -501,10 +681,16 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         _state.update { it.copy(outcomes = (it.outcomes + r).takeLast(20)) }
         event("$type from $from: $outcome")
         listener?.invoke(r)
-        // §11.1.8.2.1: a successful transfer ends the requester's call with the transferred user.
+        // §11.1.8.2.1: a successful transfer ends the requester's call with the transferred user; 2) a) an announced
+        // one the call with the target too (the target may have ended it already, replaced, RFC 3891).
         if (type == "transfer-private-call-response" && outcome == "success") {
             calls.current.firstOrNull { it.type == CallType.PRIVATE && it.peer == from && it.ambientType == null }
-                ?.let { runCatching { calls.hangup(it) } }
+                ?.let { runCatching { calls.hangup(it, releaseAll = false) } }
+            announcedCalls?.let { (_, placed) ->
+                announcedCalls = null
+                _state.update { it.copy(announced = null) }
+                placed?.takeIf { it.state != "released" }?.let { runCatching { calls.hangup(it, releaseAll = false) } }
+            }
         }
     }
 

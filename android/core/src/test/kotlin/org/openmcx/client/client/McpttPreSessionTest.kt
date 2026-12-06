@@ -107,14 +107,15 @@ class McpttPreSessionTest {
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
     /** The core answers the session's INVITE with the session's SDP answer and URI, every REFER 200 (or [referStatus]). */
-    private fun start(referStatus: Int? = null): Lab {
+    private fun start(referStatus: Int? = null, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), noHttp,
             connector = { _, _ -> FakeSipCore(
                 statusFor = { r -> if (r.method == "REFER" && r.headers["Refer-To"]?.contains("cid:") == true) referStatus else null },
                 headersFor = { r -> if (r.method == "INVITE" && r.uri.endsWith(";mcptt-pre-established")) listOf("Contact" to "<$sessionUri>") else emptyList() },
                 bodyFor = { r -> if (r.method == "INVITE" && r.body.isNotEmpty())
-                    "application/sdp" to McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia).toByteArray() else null }).also { cores += it } })
+                    "application/sdp" to McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia).toByteArray()
+                    else if (r.method == "REFER") referBody(r) else null }).also { cores += it } })
         labs += client
         client.tokens = tokens()
         client.serviceProtection = mapOf("mcptt" to (false to false))
@@ -345,6 +346,158 @@ class McpttPreSessionTest {
         val c = lab.service.calls.value.single()
         waitFor("established") { c.state == "established" }
         assertEquals(adhoc, c.groupId)
+    }
+
+    private val adhocGroup = "sip:adhoc-9@mcx.test"
+
+    /** The REFER's 2xx naming the ad hoc group (TS 24.379 §17.2.2.2.1 2xx 3)) and [preconfigured] (2xx 2)). */
+    private fun adhocAnswer(preconfigured: String? = null): (SipRequest) -> Pair<String, ByteArray>? = { r ->
+        if (r.headers["Refer-To"]?.contains("method=BYE") == true) null
+        else McpttInfo.CONTENT_TYPE to McpttInfo(callingGroupId = adhocGroup, preconfiguredGroupId = preconfigured).encode().toByteArray()
+    }
+
+    private fun adhocLab(rights: List<String> = emptyList()): Lab =
+        start(referBody = adhocAnswer()).also { lab ->
+            lab.client.mcpttAdhocSupported = true
+            lab.client.serviceResourcePriorities = mapOf("mcptt" to mapOf("emergency" to "mcpttp.15", "imminent" to "mcpttp.14"))
+            lab.client.profile = org.openmcx.client.documents.UserProfile.parse(
+                "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"$alice\"><ruleset xmlns=\"urn:ietf:params:xml:ns:common-policy\">" +
+                    "<rule id=\"r\"><actions>" + rights.joinToString("") { "<$it xmlns=\"urn:3gpp:mcptt:user-profile:1.0\">true</$it>" } +
+                    "</actions></rule></ruleset></mcptt-user-profile>")
+            runBlocking { lab.service.preSession.establish() }
+        }
+
+    private fun lastRefer(lab: Lab) = lab.core.requests.last { it.method == "REFER" }
+
+    /**
+     * TS 24.379 §17.2.2.2.1: an ad hoc group call over the session: the REFER to the session's identity, Refer-To a cid
+     * URL naming the resource list (7) a), c)), one entry per user with the two Accept-Contact and no hname "body" (7)
+     * b)), the MCPTT-Info a body of the REFER (12): <session-type> "adhoc", the client ID), no SDP without an implicit
+     * floor request (14)), the Contact with the MCPTT feature tags (17)); its 2xx names the ad hoc group (2xx 3)), the
+     * Connect establishes the call. §17.2.3.2.1: the originator's release for all: the REFER "BYE" with its Reason.
+     */
+    @Test fun anAdhocCallGoesByReferWithItsOwnBodies() = runBlocking {
+        val lab = adhocLab()
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(listOf(bob, "sip:carol.mcptt@mcx.test")) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        assertEquals(sessionUri, refer.uri)
+        assertEquals("false", refer.headers["Refer-Sub"])
+        assertEquals("multiple-refer", refer.headers["Require"])
+        assertTrue(refer.headers["Target-Dialog"]!!.startsWith(preInvite(lab).callId + ";local-tag="))
+        assertTrue(refer.headers["Contact"]!!.contains("+g.3gpp.mcptt"))
+        assertNull(refer.headers["Resource-Priority"])
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        assertTrue("no SDP offer without an implicit floor request", parts.none { it.mediaType == "application/sdp" })
+        val list = parts.single { it.mediaType == ResourceLists.CONTENT_TYPE }
+        assertTrue(list.headers.contains("Content-ID" to "<$cid>"))
+        val entries = ResourceLists.parse(list.text)
+        assertEquals(listOf(bob, "sip:carol.mcptt@mcx.test"), entries.map { it.substringBefore('?') })
+        entries.forEach { e ->
+            assertEquals(2, Regex("Accept-Contact=").findAll(e).count())
+            assertFalse(e.contains("body="))
+        }
+        val info = McpttInfo.parse(parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }.text)
+        assertEquals("adhoc", info.sessionType)
+        assertEquals("urn:uuid:1", info.clientId)
+        assertNull(info.adhocEmergency)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        assertEquals(McpcReasonCode.ACCEPTED, receiveControl().reasonCode)
+        val c = call.await()
+        assertEquals("established", c.state)
+        assertTrue(c.preEstablished)
+        assertEquals(adhocGroup, c.groupId)
+        assertEquals(callIdentity, c.sessionUri)
+        lab.service.hangup(c)
+        val leave = lastRefer(lab)
+        assertEquals("<$callIdentity;method=BYE>", leave.headers["Refer-To"])
+        assertEquals("SIP;cause=200;text=\"User requested release\"", leave.headers["Reason"])
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * TS 24.379 §17.2.5.2.1: the rejoin over the session: Refer-To the MCPTT session identity with the two Accept-Contact,
+     * Content-Type "application/vnd.3gpp.mcptt-info+xml" and the hname "body" the MCPTT-Info (<session-type> "adhoc")
+     * in its headers portion; no body. A call left in the emergency state is rejoined as an emergency call (§17.2.2.2.1
+     * 10), §6.2.8.1.21): <adhoc-emergency-ind> "true" and the emergency Resource-Priority.
+     */
+    @Test fun anEmergencyAdhocCallLeftIsRejoinedOverTheSession() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-emergency-adhoc-group-call"))
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(listOf(bob), priority = "emergency") }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val c = call.await()
+        assertEquals("emergency", c.priority)
+        lab.service.hangup(c, releaseAll = false)
+        assertNull(lastRefer(lab).headers["Reason"]) // left, not released for all (§17.2.4.2.1)
+        val rejoin = async(Dispatchers.Default) { lab.service.rejoinAdhoc() }
+        waitFor("rejoin REFER") { lab.core.requests.count { it.method == "REFER" } == 3 }
+        val refer = lastRefer(lab)
+        val referTo = refer.headers["Refer-To"]!!.removeSurrounding("<", ">")
+        assertEquals(callIdentity, referTo.substringBefore('?'))
+        assertEquals(2, Regex("Accept-Contact=").findAll(referTo).count())
+        val fields = referTo.substringAfter('?').split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+        val unescape = { v: String -> String(McdataPreSession.unescapeUriHeader(v)) }
+        assertEquals(McpttInfo.CONTENT_TYPE, unescape(fields.getValue("Content-Type")))
+        val info = McpttInfo.parse(unescape(fields.getValue("body")))
+        assertEquals("adhoc", info.sessionType)
+        assertEquals(true, info.adhocEmergency)
+        assertEquals("mcpttp.15", refer.headers["Resource-Priority"])
+        assertTrue(refer.body.isEmpty())
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val again = rejoin.await()
+        assertEquals("established", again.state)
+        assertEquals("emergency", again.priority)
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 8): an imminent peril ad hoc call by criteria (§6.2.8.1.25): Refer-To a cid URL naming the
+     * MCPTT-Info body (a), d)) with the criteria (f)) and <imminentperil-ind> "true", the two Accept-Contact on the
+     * REFER (b), c)), the imminent peril Resource-Priority. The re-INVITE in the session (§17.2.2.2.1, §6.2.8.1.26):
+     * 200 with the session's media; 2) b): <imminentperil-ind> "false" with <adhoc-emergency-ind> "true" makes it an
+     * emergency call (the NOTE).
+     */
+    @Test fun anImminentPerilAdhocCallByCriteriaAndTheFunctionsReInvite() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-imminent-peril-adhoc-group-call"))
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(emptyList(), "district-7", priority = "imminent") }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        assertEquals(2, refer.headers.all("Accept-Contact").size)
+        assertEquals("mcpttp.14", refer.headers["Resource-Priority"])
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        assertTrue(parts.none { it.mediaType == ResourceLists.CONTENT_TYPE })
+        val infoPart = parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }
+        assertTrue(infoPart.headers.contains("Content-ID" to "<$cid>"))
+        val info = McpttInfo.parse(infoPart.text)
+        assertEquals("district-7", info.participantCriteria)
+        assertEquals(true, info.imminentPeril)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val c = call.await()
+        assertEquals("imminent", c.priority)
+        // The participating function's re-INVITE: an SDP offer only grants the priority asked for.
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray())), listOf("Resource-Priority" to "mcpttp.14"))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        assertTrue(String(ok.body).contains("m=application ${clientFloorPort(lab)} "))
+        assertEquals("imminent", c.priority)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(imminentPeril = false, adhocEmergency = true).encode().toByteArray())))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        waitFor("emergency") { c.priority == "emergency" }
+    }
+
+    /** TS 24.379 §6.2.8.1.24: an emergency or imminent peril ad hoc call the user profile does not allow sends nothing. */
+    @Test fun anUnauthorisedPriorityAdhocCallIsNotPlaced() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-imminent-peril-adhoc-group-call"))
+        val refused = runCatching { lab.service.adhocCall(listOf(bob), priority = "emergency") }.exceptionOrNull()
+        assertTrue(refused?.message.orEmpty(), refused?.message?.contains("emergency ad hoc") == true)
+        assertTrue(lab.core.requests.none { it.method == "REFER" })
+        assertTrue(lab.service.preSession.usable)
     }
 
     /** An on-demand INVITE of the controlling function, outside the session's dialog, with [replaces] (RFC 3891). */

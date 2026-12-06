@@ -29,6 +29,16 @@ import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
 import org.openmcx.client.mcptt.CallType
+import org.openmcx.client.mcptt.GroupPriorityStates
+import org.openmcx.client.mcptt.Mea
+import org.openmcx.client.mcptt.Meg
+import org.openmcx.client.mcptt.Megc
+import org.openmcx.client.mcptt.Mig
+import org.openmcx.client.mcptt.Migc
+import org.openmcx.client.mcptt.Mepc
+import org.openmcx.client.mcptt.Mepp
+import org.openmcx.client.mcptt.Mpea
+import org.openmcx.client.mcptt.PrivatePriorityStates
 import org.openmcx.client.mcptt.LocalMedia
 import org.openmcx.client.mcptt.CallError
 import org.openmcx.client.mcptt.McpttInfo
@@ -110,12 +120,14 @@ class McpttCallTypesTest {
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
     private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {},
+                      statusFor: (SipRequest) -> Int? = { null }, headersFor: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
                       answer: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), cms(adhoc),
-            connector = { _, _ -> FakeSipCore(bodyFor = answer, onAnswer = onAnswer, headersFor = { r ->
+            connector = { _, _ -> FakeSipCore(bodyFor = answer, onAnswer = onAnswer, statusFor = statusFor, headersFor = { r ->
                 // The MCPTT session identity in the 200 (OK)'s Contact (§17.2.5.1.1).
-                if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList() }).also { cores += it } })
+                (if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList()) +
+                    headersFor(r) }).also { cores += it } })
         client.tokens = tokens()
         client.serviceProtection = mapOf("mcptt" to (false to false))
         val service = McpttService(client, codecs, silence)
@@ -498,6 +510,172 @@ class McpttCallTypesTest {
         assertEquals(false, sentInfo().alert)
         assertEquals(listOf(group), cancelled)
         assertEquals("normal", call.priority)
+        // §6.2.8.1.3 / §6.2.8.1.14 "MEG 3", then §10.1.1.2.1.4 (2xx) 2): "MEG 1: no-emergency".
+        assertEquals(Meg.NO_EMERGENCY, lab.service.groupStore.of(group).meg)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    private val priorities = mapOf("mcptt" to mapOf("emergency" to "mcpttp.15", "imminent" to "mcpttp.14", "normal" to "mcpttp.4"))
+
+    private fun reinviteFromCore(lab: Lab, invite: SipRequest, info: McpttInfo, branch: String, method: String = "INVITE") {
+        val body = if (method == "INVITE") Multipart.encode(listOf(Part("application/sdp", serverSdp().toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray()))) else McpttInfo.CONTENT_TYPE to info.encode().toByteArray()
+        fromCore(lab.core, method, invite.callId, body, toTag = invite.from.tag, branch = branch,
+            extra = if (method == "INFO") listOf("Info-Package" to "g.3gpp.mcptt-info") else emptyList())
+        assertEquals(200, lab.core.answer().status)
+    }
+
+    /**
+     * TS 24.379 annex G with §6.2.8.1.1 2), 5), §6.2.8.1.4 1) and §6.2.8.1.17 3): an emergency group call's INVITE moves
+     * the group to "MEGC 2", "MEG 4"; its 2xx to "MEGC 3", "MEG 2"; its release back to "MEGC 1" with the group left in
+     * "MEG 2: in-progress". The MCPTT emergency state is set (G.1).
+     */
+    @Test
+    fun emergencyGroupCallStates() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        lab.client.serviceResourcePriorities = priorities
+        val call = lab.service.groupCall(group, "emergency")
+        assertEquals(true, info(lab.core.requests.last { it.method == "INVITE" }).emergency)
+        val granted = lab.service.groupStore.of(group)
+        assertEquals(Meg.IN_PROGRESS, granted.meg)
+        assertEquals(Megc.GRANTED, granted.megc)
+        assertTrue(lab.service.groupStore.emergencyState.value)
+        lab.service.hangup(call)
+        waitFor("released") { lab.service.calls.value.none { it.state != "released" } }
+        assertEquals(GroupPriorityStates(meg = Meg.IN_PROGRESS), lab.service.groupStore.of(group))
+        lab.client.stop()
+    }
+
+    /** §6.2.8.1.5 1) a), b): a refused emergency group call: "MEGC 1", "MEG 4" back to "MEG 1". */
+    @Test
+    fun refusedEmergencyGroupCallStates() = runBlocking {
+        val lab = start(statusFor = { r -> if (r.method == "INVITE" && r.to.tag == null) 403 else null })
+        lab.client.serviceResourcePriorities = priorities
+        assertTrue(runCatching { lab.service.groupCall(group, "emergency") }.isFailure)
+        assertEquals(GroupPriorityStates(), lab.service.groupStore.of(group))
+        assertTrue(lab.service.groupStore.shown.value.isEmpty())
+        lab.client.stop()
+    }
+
+    /**
+     * §6.2.8.1.9, §6.2.8.1.4 2) and §6.2.8.1.13 3): an imminent peril upgrade whose 2xx has warning 149 stays requested
+     * ("MIGC 2", "MIG 4"); the INFO then says the group is in its emergency state: "MIG 1", "MIGC 1", "MEG 2".
+     */
+    @Test
+    fun imminentPerilUpgradeSettledByInfo() = runBlocking {
+        val lab = start(headersFor = { r -> if (r.method == "INVITE" && r.to.tag != null) listOf("Warning" to "399 mcptt.test \"149 SIP INFO request pending\"") else emptyList() },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        lab.client.serviceResourcePriorities = priorities
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        lab.service.setPriority(emergency = false, enabled = true)
+        assertEquals(true, info(lab.core.requests.last { it.method == "INVITE" }).imminentPeril)
+        val pending = lab.service.groupStore.of(group)
+        assertEquals(Migc.REQUESTED, pending.migc)
+        assertEquals(Mig.CONFIRM_PENDING, pending.mig)
+        reinviteFromCore(lab, invite, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true, imminentPeril = false), "z9hG4bKip1", "INFO")
+        waitFor("emergency") { call.priority == "emergency" }
+        assertEquals(GroupPriorityStates(meg = Meg.IN_PROGRESS), lab.service.groupStore.of(group))
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * §6.2.8.1.3 third case 2) b), §10.1.1.2.1.4 (2xx) 4) and §6.2.8.1.13 4): the user's own alert ("MEA 3", in the
+     * store the app shares with the EmergencyAlerts) cancelled with the call's emergency is "MEA 4"; a 2xx with warning
+     * 149 leaves it so, and the INFO's <alert-ind> "false" ends it ("MEA 1"). The app is not told before (no
+     * onOwnAlertCancelled).
+     */
+    @Test
+    fun alertCancelWithTheCallSettledByInfo() = runBlocking {
+        val lab = start(headersFor = { r -> if (r.method == "INVITE" && r.to.tag != null) listOf("Warning" to "399 mcptt.test \"149 SIP INFO request pending\"") else emptyList() },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val told = CopyOnWriteArrayList<String>()
+        lab.service.onOwnAlertCancelled = { told += it }
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        reinviteFromCore(lab, invite, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true), "z9hG4bKai1")
+        waitFor("emergency") { call.priority == "emergency" }
+        lab.service.groupStore.update(group) { it.copy(mea = Mea.INITIATED) }
+        lab.service.setPriority(emergency = true, enabled = false, withAlert = true)
+        assertEquals(false, info(lab.core.requests.last { it.method == "INVITE" }).alert)
+        assertEquals(Mea.CANCEL_PENDING, lab.service.groupStore.of(group).mea)
+        assertTrue(told.isEmpty())
+        reinviteFromCore(lab, invite, McpttInfo(callingGroupId = group, callingUserId = alice, alert = false), "z9hG4bKai2", "INFO")
+        waitFor("MEA 1") { lab.service.groupStore.of(group).mea == Mea.NO_ALERT }
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §6.2.8.3.2 with its alert: <emergency-ind> and <alert-ind> "true" and the alert's location (3) b));
+     * "MEPC 2", "MEPP 4", "MPEA 2" and the MCPTT emergency state set as it goes; the 2xx (§6.2.8.3.4) "MEPC 3", "MEPP 2",
+     * "MPEA 3". The cancel with the alert (§6.2.8.3.6 third case) sends <alert-ind> "false", "MPEA 4", the state
+     * cleared; its 2xx (§11.1.1.2.1.4) "MEPP 1", "MEPC 1", "MPEA 1".
+     */
+    @Test
+    fun emergencyPrivateCallWithAlertStates() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
+        lab.client.serviceResourcePriorities = priorities
+        lab.service.emergencyLocation = { "<?xml version=\"1.0\"?><location-info/>" }
+        val call = lab.service.privateCall(bob, emergency = true, alert = true)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        assertEquals(true, info(invite).emergency)
+        assertEquals(true, info(invite).alert)
+        assertNotNull(part(invite, org.openmcx.client.location.LocationService.MCPTT.mime))
+        assertEquals(PrivatePriorityStates(Mepc.GRANTED, Mepp.IN_PROGRESS, Mpea.INITIATED), call.privateStates)
+        assertTrue(lab.service.groupStore.emergencyState.value)
+        lab.service.setPriority(emergency = true, enabled = false, withAlert = true)
+        val cancel = lab.core.requests.last { it.method == "INVITE" }
+        assertEquals(false, info(cancel).emergency)
+        assertEquals(false, info(cancel).alert)
+        assertEquals(PrivatePriorityStates(), call.privateStates)
+        assertFalse(lab.service.groupStore.emergencyState.value)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.1.2.1.4 (4xx to 6xx) 3): a refused cancel without an MCPTT-Info body leaves the call in "MEPP 2"; §11.1.1.2.1.3
+     * 2) b), c): the peer's re-INVITE with <emergency-ind> "false" then "MEPP 1", "MEPC 1"; §6.2.8.1.18 on release.
+     */
+    @Test
+    fun emergencyPrivateCallCancelRefusedThenIndicated() = runBlocking {
+        var refuse = false
+        val lab = start(statusFor = { r -> if (refuse && r.method == "INVITE" && r.to.tag != null) 403 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
+        lab.client.serviceResourcePriorities = priorities
+        val call = lab.service.privateCall(bob, emergency = true)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        assertNull(part(invite, org.openmcx.client.location.LocationService.MCPTT.mime))
+        assertEquals(PrivatePriorityStates(Mepc.GRANTED, Mepp.IN_PROGRESS), call.privateStates)
+        refuse = true
+        assertTrue(runCatching { lab.service.setPriority(emergency = true, enabled = false) }.isFailure)
+        refuse = false
+        assertEquals(PrivatePriorityStates(Mepc.GRANTED, Mepp.IN_PROGRESS), call.privateStates)
+        reinviteFromCore(lab, invite, McpttInfo(callingUserId = bob, emergency = false), "z9hG4bKpc1")
+        waitFor("MEPP 1") { call.privateStates == PrivatePriorityStates() }
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /** §10.1.1.2.1.4 (4xx to 6xx) 1): a refused emergency cancel puts the group back in "MEG 2: in-progress". */
+    @Test
+    fun refusedEmergencyCancel() = runBlocking {
+        var refuse = false
+        val lab = start(statusFor = { r -> if (refuse && r.method == "INVITE" && r.to.tag != null) 403 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        reinviteFromCore(lab, invite, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true), "z9hG4bKrc1")
+        waitFor("emergency") { call.priority == "emergency" }
+        assertEquals(Meg.IN_PROGRESS, lab.service.groupStore.of(group).meg)
+        refuse = true
+        assertTrue(runCatching { lab.service.setPriority(emergency = true, enabled = false) }.isFailure)
+        assertEquals(Meg.IN_PROGRESS, lab.service.groupStore.of(group).meg)
+        assertEquals("emergency", call.priority)
+        refuse = false
         lab.service.hangup(call)
         lab.client.stop()
     }

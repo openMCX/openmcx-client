@@ -323,6 +323,7 @@ interface UiActions {
     /** §11.1.7.2.1: ask [remote] to call [target]; §10.1.5.2.1: ask [remote] to call [group]. */
     fun remoteCall(remote: String, target: String) {}
     fun remoteGroupCall(remote: String, group: String) {}
+    fun remoteSelectGroup(remote: String, group: String) {}
     /** §11.1.8.2.1: transfer the private call to [target]; §11.1.9.2.1: forward the ringing private call to [target]. */
     fun transfer(target: String) {}
     fun forward(target: String) {}
@@ -716,7 +717,7 @@ object EngineActions : UiActions {
         Engine.scope.launch { runCatching { block() }.onFailure { Engine.log.add("ui action failed: ${it.message}") } }
     }
 
-    override fun selectGroup(group: String) { Engine.selectedGroup.value = group }
+    override fun selectGroup(group: String) { Engine.selectedGroup.value = group; Engine.mcptt?.services?.select(group) }
     /** Place a call; a failure is logged and shown on the Call tab. */
     private fun place(target: String, block: suspend () -> Unit) {
         Engine.callFailure.value = null
@@ -801,6 +802,8 @@ object EngineActions : UiActions {
         request("${remote.short()} calling ${target.short()}") { Engine.mcptt?.services?.remotePrivateCall(remote, target) }
     override fun remoteGroupCall(remote: String, group: String) =
         request("${remote.short()} calling ${group.short()}") { Engine.mcptt?.services?.remoteGroupCall(remote, group) }
+    override fun remoteSelectGroup(remote: String, group: String) =
+        request("${remote.short()} selecting ${group.short()}") { Engine.mcptt?.services?.changeSelectedGroup(remote, group) }
     override fun transfer(target: String) = request("Transfer to ${target.short()}") { Engine.mcptt?.services?.transfer(target) }
     override fun forward(target: String) = request("Forward to ${target.short()}") { Engine.mcptt?.services?.forward(target) }
     override fun setForwardTarget(target: String?) = Engine.setForwardTarget(target)

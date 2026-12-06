@@ -1957,6 +1957,27 @@ class McxClient(
             .isSuccess && Affiliation.counts(subscription.affiliations[group])
     }
 
+    /**
+     * TS 24.379 §10.1.4.2.2 step 1 (<affiliation-required> "true" in a remote group selection change request): b) the
+     * affiliation status subscription of §9.2.1.3 made first when none is in force (never made, or ended), so that the
+     * NOTIFY of c) reaches this client; a) the PUBLISH of §9.2.1.2 with [group] among the groups wanted; c) true when a
+     * NOTIFY after it says the user is affiliated to [group]. As every affiliation of this client ([affiliate]), c) is
+     * judged from the affiliation status the NOTIFYs give rather than their <p-id>. A failed affiliation leaves [group]
+     * out of the groups wanted again, so that later PUBLISHes do not keep asking for it.
+     */
+    suspend fun affiliateForSelection(service: McService, group: String): Boolean {
+        if (subscriptions[service] == null) {
+            if (runCatching { subscribe(service) }.onFailure { event("${service.name} remote group selection: subscription: ${it.message}") }.isFailure)
+                return false
+        }
+        val wanted = group in wantedGroups(service)
+        val done = runCatching { changeAffiliation(service, listOf(group), emptyList()) }
+            .onFailure { event("${service.name} remote group selection: affiliation to $group: ${it.message}") }.isSuccess
+        val affiliated = done && Affiliation.counts(subscriptions[service]?.affiliations?.get(group))
+        if (!affiliated && !wanted) extraGroups[service] = extraGroups[service].orEmpty() - group
+        return affiliated
+    }
+
     /** The affiliation PUBLISH of [service]'s wanted groups while up: the phase returns to what it was ("ready"). */
     private suspend fun reaffiliate(service: McService) {
         val phase = _status.value.phase

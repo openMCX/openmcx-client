@@ -87,10 +87,10 @@ class DebugControl(private val context: Context) {
         // The process ends as on a crash (SIGKILL, as kill -9) just after the reply, so that the tests can check that
         // Android restarts the sticky service without root on the phone.
         "die" -> "dying".also { Thread { Thread.sleep(300); android.os.Process.killProcess(android.os.Process.myPid()) }.start() }
-        // private <target> [auto|manual|force] [no-floor] [emergency] [implicit|explicit] [granted] [<wav>]
+        // private <target> [auto|manual|force] [no-floor] [emergency [alert]] [implicit|explicit] [granted] [<wav>]
         "private" -> call { it.privateCall(args[0], when (args.getOrNull(1) ?: "auto") {
             "manual" -> Commencement.MANUAL; "force" -> Commencement.FORCED; else -> Commencement.AUTOMATIC }, floorControl = "no-floor" !in args,
-            emergency = "emergency" in args, implicit = implicitChoice(args)) }
+            emergency = "emergency" in args, implicit = implicitChoice(args), alert = "alert" in args) }
         // Functional aliases (TS 24.379 §9A), as the reference client: fa activate|takeover|deactivate <alias>..., fa use <alias>|none
         "fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCPTT)
         // The same for MCData (TS 24.282 §22) and MCVideo (TS 24.281 §20), as the reference client's mcdata-fa and mcvideo-fa.
@@ -113,12 +113,37 @@ class DebugControl(private val context: Context) {
         // (TS 24.379 §6.2.8.1.3 third case, group calls)
         "priority" -> { mcptt().setPriority(args[0] == "emergency", args.getOrNull(1) != "off", withAlert = args.getOrNull(2) == "alert")
             mcptt().active?.priority ?: "no call" }
-        // adhoc [broadcast] <MCPTT ID>... | adhoc [broadcast] criteria <criteria> (TS 24.379 §17.2.2.1.1 steps 9, 11, 12)
+        // emergency-state-cancel [<group>] [alert]: the in-progress emergency state of a group with no call ongoing,
+        // cancelled by MESSAGE (TS 24.379 §12.1.1.5), with the user's own alert on it ("alert", 6))
+        "emergency-state-cancel" -> {
+            val handler = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?: throw IllegalStateException("MCPTT not started")
+            val group = args.firstOrNull { it.startsWith("sip:") } ?: Engine.selectedGroup.value ?: throw IllegalArgumentException("no group")
+            handler.cancelGroupEmergency(group, withAlert = "alert" in args)
+            Engine.alertsChanged()
+            "sent"
+        }
+        // imminent-state-cancel [<group>]: the in-progress imminent peril state of a group with no call ongoing, cancelled
+        // by MESSAGE (TS 24.379 §10.1.6.2.1, "MIG 3" until the answer); a call ongoing on the group is cancelled in it
+        // (§10.1.1.2.1.5, as "priority imminent off")
+        "imminent-state-cancel" -> {
+            val handler = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?: throw IllegalStateException("MCPTT not started")
+            val group = args.firstOrNull { it.startsWith("sip:") } ?: Engine.selectedGroup.value ?: throw IllegalArgumentException("no group")
+            val call = mcptt().active?.takeIf { it.groupId == group && it.state == "established" }
+            if (call != null) mcptt().setPriority(emergency = false, enabled = false, call = call) else handler.cancelGroupImminent(group)
+            Engine.alertsChanged()
+            JSONObject().put("in_call", call != null).put("mig", handler.groupStore.of(group).mig.text)
+        }
+        // adhoc [broadcast] [emergency|imminent] <MCPTT ID>... | adhoc [broadcast] [emergency|imminent] criteria <criteria>
+        // (TS 24.379 §17.2.2.1.1 steps 9, 11, 12; §6.2.8.1.21, §6.2.8.1.25; over the pre-established session §17.2.2.2.1)
         "adhoc" -> call {
             val broadcast = args.firstOrNull() == "broadcast"
-            val rest = if (broadcast) args.drop(1) else args
-            if (rest.firstOrNull() == "criteria") it.adhocCall(emptyList(), rest.drop(1).joinToString(" "), broadcast)
-            else it.adhocCall(rest, broadcast = broadcast)
+            var rest = if (broadcast) args.drop(1) else args
+            val priority = rest.firstOrNull()?.takeIf { p -> p == "emergency" || p == "imminent" } ?: "normal"
+            if (priority != "normal") rest = rest.drop(1)
+            if (rest.firstOrNull() == "criteria") it.adhocCall(emptyList(), rest.drop(1).joinToString(" "), broadcast, priority)
+            else it.adhocCall(rest, broadcast = broadcast, priority = priority)
         }
         // adhoc-modify add <MCPTT ID>... [remove <MCPTT ID>...] | adhoc-modify remove ... | adhoc-modify criteria <criteria> (§17.2.6.1.1)
         "adhoc-modify" -> {
@@ -190,6 +215,8 @@ class DebugControl(private val context: Context) {
         //   remote-call <remote ID> <target ID> [auto|manual|force-auto] [silent] [priority=<namespace.value>]
         //   remote-group-call <remote ID> <group> [silent] [priority=<namespace.value>]
         //   transfer <MCPTT ID> [fa] | forward <MCPTT ID> [fa] | call-services
+        //   remote-select <MCPTT ID> <group> (the remote change of a selected group, §10.1.4.2.1)
+        //   transfer <MCPTT ID> announced|complete|cancel (the announced transfer, §11.1.8.2.3)
         "callback" -> resultJson(mcptt().services.requestCallBack(args[0], args.getOrNull(1) ?: "normal"))
         "callback-cancel" -> resultJson(mcptt().services.cancelCallBack(args.single()))
         "callback-fulfil" -> callJson(mcptt().services.fulfilCallBack(args.single()))
@@ -205,7 +232,16 @@ class DebugControl(private val context: Context) {
             resultJson(mcptt().services.remoteGroupCall(args[0], args[1], notify = "silent" !in args,
                 priority = args.firstOrNull { it.startsWith("priority=") }?.removePrefix("priority=")))
         }
-        "transfer" -> resultJson(mcptt().services.transfer(args[0], toAlias = args.getOrNull(1) == "fa"))
+        "remote-select" -> {
+            require(args.size == 2) { "usage: remote-select <MCPTT ID> <group>" }
+            resultJson(mcptt().services.changeSelectedGroup(args[0], args[1]))
+        }
+        "transfer" -> when (args.getOrNull(1)) {
+            "announced" -> callJson(mcptt().services.announceTransfer(args[0]))
+            "complete" -> resultJson(mcptt().services.completeTransfer())
+            "cancel" -> { mcptt().services.cancelTransfer(); "cancelled" }
+            else -> resultJson(mcptt().services.transfer(args[0], toAlias = args.getOrNull(1) == "fa"))
+        }
         "forward" -> resultJson(mcptt().services.forward(args[0], toAlias = args.getOrNull(1) == "fa"))
         "call-services" -> callServicesJson()
         "answer" -> mcptt().answer()
@@ -962,6 +998,13 @@ class DebugControl(private val context: Context) {
                 JSONObject().put("service", n.service.lower).put("alert_area", n.alertArea).put("entered", n.entered).put("group", n.group).put("alerted", n.alerted).put("affiliation", n.affiliation).put("at", n.at)
             } }))
             .put("result", Engine.alertResult.value)
+            // TS 24.379 annex G.5 (TS 24.282 annex G.4 MDEA): this user's alert state on each group it is not "1: no-alert"
+            // on, by service; G.1: the emergency state the service's own alerts and calls set.
+            .put("mea", JSONObject(Engine.alertHandlers.filter { it.service != org.openmcx.client.location.LocationService.MCVIDEO }.associate { h ->
+                h.service.lower to JSONObject(h.groupStore.all.value.filterValues { it.states.mea != org.openmcx.client.mcptt.Mea.NO_ALERT }
+                    .mapValues { it.value.states.mea.text }) }))
+            .put("emergency_state", JSONObject(Engine.alertHandlers.filter { it.service != org.openmcx.client.location.LocationService.MCVIDEO }
+                .associate { h -> h.service.lower to h.inEmergencyState() }))
             .put("events", JSONArray(Engine.alertHandlers.flatMap { h -> h.events.toList() }))
     }
 
@@ -1019,11 +1062,20 @@ class DebugControl(private val context: Context) {
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
 
+    private fun annexG(call: Call): Any {
+        val service = Engine.mcptt ?: return JSONObject.NULL
+        val group = call.groupId?.takeIf { call.type == org.openmcx.client.mcptt.CallType.PREARRANGED || call.type == org.openmcx.client.mcptt.CallType.CHAT }
+        if (call.type == org.openmcx.client.mcptt.CallType.PRIVATE) return JSONObject(call.privateStates.names())
+        return group?.let { JSONObject(service.groupStore.of(it).names()) } ?: JSONObject.NULL
+    }
+
     private fun callJson(call: Call): JSONObject = JSONObject()
         .put("id", call.id).put("pre_established", call.preEstablished).put("session_uri", call.sessionUri).put("type", call.type.sessionType).put("outgoing", call.outgoing)
         .put("peer", call.peer).put("group", call.groupId).put("state", call.state).put("reason", call.releaseReason)
         .put("floor", call.media?.let { if (it.isStarted) it.floor.state.value.name else null })
         .put("floor_control", call.floorControl).put("muted", call.media?.muted == true).put("priority", call.priority)
+        // TS 24.379 annex G: the priority states of the call's group (G.3 to G.8) or of the private call (G.10 to G.12).
+        .put("annex_g", annexG(call))
         .put("calling_alias", call.callingAlias).put("called_alias", call.calledAlias)
         .put("talker", call.media?.let { if (it.isStarted) it.floor.talker else null })
         .put("queue_position", call.media?.takeIf { it.isStarted }?.floor?.queuePosition?.value)
@@ -1058,8 +1110,17 @@ class DebugControl(private val context: Context) {
                 JSONObject().put("urgency", r.urgency).put("time", r.time ?: JSONObject.NULL) }))
             .put("handled", JSONArray(st.handled.map(::record))).put("outcomes", JSONArray(st.outcomes.map(::record)))
             .put("last_request", st.lastRequest?.let(::resultJson) ?: JSONObject.NULL)
+            .put("selected_group", Engine.selectedGroup.value ?: JSONObject.NULL)
+            .put("alert_cancel_pending", JSONArray(Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?.alertCancelPending().orEmpty().toList()))
+            .put("announced_transfer", st.announced?.let { a -> JSONObject().put("transferred", a.transferred).put("target", a.target)
+                .put("state", a.state).put("replaces", a.replaces ?: JSONObject.NULL) } ?: JSONObject.NULL)
             .put("group_states", JSONObject(Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }?.groupStates?.value?.mapValues { (_, g) ->
-                JSONObject().put("emergency", g.emergency).put("imminent_peril", g.imminentPeril).put("by", g.by ?: JSONObject.NULL) } ?: emptyMap<String, JSONObject>()))
+                JSONObject().put("emergency", g.emergency).put("imminent_peril", g.imminentPeril).put("by", g.by ?: JSONObject.NULL)
+                    // TS 24.379 annex G.3, G.4, G.7, G.8: the group's states by their names ("MEG 2: in-progress").
+                    .put("meg", g.states.meg.text).put("megc", g.states.megc.text).put("mig", g.states.mig.text).put("migc", g.states.migc.text)
+                    .put("mea", g.states.mea.text)
+            } ?: emptyMap<String, JSONObject>()))
     }
 
     private fun status(): JSONObject {

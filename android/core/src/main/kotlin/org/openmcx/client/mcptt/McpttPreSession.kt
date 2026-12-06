@@ -51,8 +51,9 @@ import java.net.InetSocketAddress
 // across a lost flow and refreshed with the new Contact, or made anew, on the next MCPTT authorisation.
 //
 // Not implemented: ICE connectivity checks; protected calls over the session (the PCK I_MESSAGE of a Connect, the key
-// re-INVITE of a first-to-answer call: such calls are refused 'Not Accepted' and go on demand); ad hoc group calls
-// over the session (TS 24.379 §17 has none); the location of the REFER (§11.1.1.2.2.1 step 13).
+// re-INVITE of a first-to-answer call: such calls are refused 'Not Accepted' and go on demand; a protected ad hoc
+// group call offered by re-INVITE, §17.2.2.2.2, is refused 488); the ad hoc REFER following an emergency alert
+// (§17.2.2.2.1 9)); the location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 5368, RFC 3891, RFC 8445, RFC 8839, RFC 4028.
@@ -123,7 +124,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     /**
      * An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it. Not for a
-     * protected call (the PCK of TS 24.380 §8.3.3.10 is not handled) or an ad hoc one.
+     * protected call (the PCK of TS 24.380 §8.3.3.10 is not handled), but for a protected ad hoc one (its GMK named by
+     * the REFER's 2xx, TS 24.379 §17.2.2.2.1 2xx 2)).
      */
     val usable: Boolean get() = phase == "established" && call == null && remote != null && ports != null &&
         control.state == PreSessionControlState.NOT_IN_USE
@@ -328,6 +330,73 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         resourcePriority?.let { request.headers.add("Resource-Priority", it) }
         val (type, body) = Multipart.encode(listOf(Part(ResourceLists.CONTENT_TYPE, list.toByteArray(), listOf("Content-ID" to "<$contentId>"))))
         request.headers.add("Content-Type", type)
+        event("call ${c.id}: REFER to ${targets.joinToString()} (${info.sessionType})")
+        return refer(c, SipRequest("REFER", request.uri, request.headers, body)).first
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 (§17.2.5.2.1 for a [rejoin] of the MCPTT session identity it names): the ad hoc group call
+     * REFER outside a dialog to the session's identity (1)), Refer-Sub "false" (2)), Supported "norefersub" (3)),
+     * Require "multiple-refer" (4)), P-Preferred-Service (6)), Target-Dialog (16)), the Contact with the MCPTT feature
+     * tags (17)) and the Resource-Priority of a priority call. Unlike the other calls' REFERs, its MCPTT-Info (12):
+     * <session-type> "adhoc", the client ID, the criteria of 8) f)) and SDP offer (14), the session's media with the
+     * call's implicit floor request, §6.4; only with one, [offered], as the Linux client) are bodies of the REFER
+     * itself, multipart/mixed with the SDP first (15), §6.5):
+     *  - 7) the users [targets]: a) the Refer-To a cid URL naming the resource list (c) its Content-ID), b) one entry
+     *    per user with the two Accept-Contact header fields in the headers portion of its "uri";
+     *  - 8) the [criteria]: a) the Refer-To a cid URL naming the MCPTT-Info body (d) its Content-ID); b), c) the two
+     *    Accept-Contact header fields, which have no entry to go in, on the REFER;
+     *  - §17.2.5.2.1: the Refer-To the session identity with, in the headers portion of its URI, the two Accept-Contact,
+     *    Content-Type "application/vnd.3gpp.mcptt-info+xml" and the hname "body" the MCPTT-Info (<session-type> "adhoc").
+     * Its 2xx (§17.2.2.2.1 2xx 3)): the ad hoc group identity in <mcptt-calling-group-id>, if given (else the Connect's).
+     * Returned: the Connect and the 2xx's MCPTT-Info (its <preconfigured-group-id>, 2xx 2)).
+     */
+    internal suspend fun originateAdhoc(c: Call, targets: List<String>, criteria: Boolean, rejoin: String?, info: McpttInfo,
+                                        offered: LocalMedia?, resourcePriority: String?): Pair<McpcMessage, McpttInfo?> {
+        val d = dialog ?: throw CallError("no pre-established session")
+        val session = uri ?: throw CallError("no pre-established session")
+        if (rejoin == null && !criteria && targets.isEmpty()) throw CallError("an ad hoc group call names its participants or the criteria for them")
+        val contentId = "${newId()}@mcx"
+        val infoXml = info.encode().toByteArray()
+        val referTo = if (rejoin != null) {
+            // The MCPTT-Info in the Refer-To, protected as an entry's (§6.6.2.1).
+            val protectedInfo = svc.client.protection.mcpttBodies(listOf(Part(McpttInfo.CONTENT_TYPE, infoXml))).single()
+            "<" + uriWithHeaders(rejoin, ADHOC_ACCEPT_CONTACTS + listOf("Content-Type" to protectedInfo.contentType)) +
+                "&body=${escapeUriHeader(protectedInfo.content)}>"
+        } else "<cid:$contentId>"
+        val request = svc.ua.newRequest("REFER", session, NameAddr(preUri))
+        request.headers.add("Refer-To", referTo).add("Refer-Sub", "false").add("Supported", "norefersub")
+            .add("Require", "multiple-refer").add("Target-Dialog", targetDialog(d)).add("P-Preferred-Service", Icsi.MCPTT)
+            .add("Contact", svc.client.sessionContact(McService.MCPTT))
+        if (rejoin == null && criteria) ADHOC_ACCEPT_CONTACTS.forEach { (k, v) -> request.headers.add(k, v) }
+        resourcePriority?.let { request.headers.add("Resource-Priority", it) }
+        val parts = listOfNotNull(offered?.let { Part("application/sdp", offer(it).toByteArray()) }).toMutableList()
+        when {
+            rejoin != null -> Unit
+            criteria -> parts += Part(McpttInfo.CONTENT_TYPE, infoXml, listOf("Content-ID" to "<$contentId>"))
+            else -> {
+                parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(targets.map { uriWithHeaders(it, ADHOC_ACCEPT_CONTACTS) }).toByteArray(),
+                    listOf("Content-ID" to "<$contentId>"))
+                parts += Part(McpttInfo.CONTENT_TYPE, infoXml)
+            }
+        }
+        // A rejoin without an implicit floor request has no body (17.2.5.2.1: the MCPTT-Info is in the Refer-To).
+        val body = if (parts.isEmpty()) ByteArray(0) else Multipart.encode(parts).let { (type, bytes) -> request.headers.add("Content-Type", type); bytes }
+        event("call ${c.id}: ad hoc REFER " + when { rejoin != null -> "rejoining $rejoin"; criteria -> "by criteria ${info.participantCriteria}"
+            else -> "to ${targets.joinToString()}" })
+        val (connect, response) = refer(c, SipRequest("REFER", request.uri, request.headers, body))
+        val answered = runCatching { Multipart.parse(response.contentType, response.body) }.getOrDefault(emptyList())
+            .firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { runCatching { McpttInfo.parse(it.text) }.getOrNull() }
+        answered?.callingGroupId?.let { c.groupId = it }
+        return connect to answered
+    }
+
+    /**
+     * The REFER of a call over the session, [request]; its 2xx: 'U: Pre-established session in use' (TS 24.380
+     * §9.2.2.3.5) and the Connect that follows (§4.1.2.2), returned with the 2xx; a refusal or no Connect: a CallError.
+     */
+    private suspend fun refer(c: Call, request: SipRequest): Pair<McpcMessage, SipResponse> {
+        val d = dialog ?: throw CallError("no pre-established session")
         val waiting = CompletableDeferred<McpcMessage?>()
         mutex.withLock {
             if (!usable) throw CallError("the pre-established session is in use")
@@ -335,8 +404,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             c.preEstablished = true; c.dialog = d
             publish()
         }
-        event("call ${c.id}: REFER to ${targets.joinToString()} (${info.sessionType})")
-        val response = try { svc.ua.send(SipRequest("REFER", request.uri, request.headers, body)) }
+        val response = try { svc.ua.send(request) }
             catch (e: Exception) { free(c); throw CallError("REFER: ${e.message}") }
         if (c.type == CallType.PRIVATE) svc.privateCallAnswered(response.status, response.headers["Warning"])
         if (!response.isSuccess) {
@@ -358,7 +426,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             if (call === c) free(c)
             throw CallError(if (lastControl?.startsWith("Disconnect") == true) "refused (Disconnect)" else "no Connect for the call over the pre-established session")
         }
-        return connect
+        return connect to response
     }
 
     /**
@@ -366,7 +434,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
      * Refer-To the MCPTT session identity with method "BYE", Refer-Sub "false", Supported "norefersub", Target-Dialog
      * (steps 2-10); its 2xx: 'U: Pre-established session not in use' (TS 24.380 §9.2.2.4.6) and the call ends.
      */
-    internal suspend fun leave(c: Call) {
+    internal suspend fun leave(c: Call, releaseAll: Boolean = false) {
         val d = dialog
         val session = uri
         if (d != null && session != null) {
@@ -375,8 +443,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             request.headers.add("Refer-To", "<$identity;method=BYE>").add("Refer-Sub", "false").add("Supported", "norefersub")
                 .add("Target-Dialog", targetDialog(d)).add("P-Preferred-Service", Icsi.MCPTT)
                 .add("Contact", svc.client.sessionContact(McService.MCPTT))
+            // §17.2.3.2.1 1): the originator's release of its ad hoc group session for all (§6.2.5.2) says so.
+            if (releaseAll) request.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
             val response = runCatching { withTimeoutOrNull(5_000) { svc.ua.send(request) } }.getOrNull()
-            event("call ${c.id}: REFER BYE: ${response?.status}")
+            event("call ${c.id}: REFER BYE${if (releaseAll) " (release for all)" else ""}: ${response?.status}")
             if (response?.isSuccess == true) control.leaveAccepted()
         }
         free(c)
@@ -490,6 +560,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         m.externalFloor = true
         c.media = m
         c.sessionUri = connect.sessionIdentity ?: c.sessionUri
+        // TS 24.379 §17.2.2.2.1 (2xx 3)): an ad hoc call's group identity, when the REFER's 2xx did not give it.
+        if (c.type == CallType.ADHOC && c.groupId == null) c.groupId = connect.groupIdentity
         // TS 24.380 §9.3.2.4.10 step 1 g: a first-to-answer call's Connect names the user who answered.
         if (c.firstToAnswer && connect.invitedUser != null) c.peer = connect.invitedUser
         val r = remote!!.copy(floorControl = !noControl)
@@ -534,7 +606,12 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val c = call
         if (request.method == "INVITE" && c != null && offer != null) {
             // §6.2.8.1.16 (and the first-to-answer key re-INVITE, not handled: protected calls do not go over the session).
-            info?.let { svc.notePriority(c, it); svc.noteAlertCancelled(c, it) }
+            // §17.2.2.2.1 (re-INVITE 1) to 5)), §6.2.8.1.26: in this client's emergency or imminent peril ad hoc call, a
+            // re-INVITE without the indications grants the priority asked for (the call keeps it); with them,
+            // <adhoc-emergency-ind> "true" makes it an emergency call (2) b) with its NOTE), <imminentperil-ind> "true"
+            // an imminent peril one; the answer is the session's media.
+            svc.notePreSessionPriority(c, info)
+            if (c.type == CallType.ADHOC && c.priority != "normal") event("call ${c.id}: ${c.priority} ad hoc call granted (§6.2.8.1.26)")
             tx.respond(200, body = answer(offer, (c.media?.local ?: local!!)).toByteArray(), contentType = "application/sdp",
                 extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
             return true
@@ -716,6 +793,18 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         const val CONNECT_TIMEOUT_MS = 15_000L
         const val SOCKET_TIMEOUT_MS = 500
         const val ENTRY_BOUNDARY = "mcx-entry"
+        /**
+         * TS 24.379 §17.2.2.2.1 7) b) i), ii), 8) b), c), 9) b): the two Accept-Contact header fields of an ad hoc group
+         * call REFER's entries (the MCPTT feature tag and the ICSI, "require" and "explicit").
+         */
+        val ADHOC_ACCEPT_CONTACTS = listOf("Accept-Contact" to "*;+g.3gpp.mcptt;require;explicit",
+            "Accept-Contact" to "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCPTT)}\";require;explicit")
+
+        private fun escapeUriHeader(value: ByteArray) = org.openmcx.client.mcdata.McdataPreSession.escapeUriHeader(value)
+
+        /** RFC 3261 §19.1.1: [target] with [headers] in the headers portion of its URI. */
+        fun uriWithHeaders(target: String, headers: List<Pair<String, String>>): String =
+            "$target?" + headers.joinToString("&") { (k, v) -> "${escapeUriHeader(k.toByteArray())}=${escapeUriHeader(v.toByteArray())}" }
 
         private fun newId() = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
 

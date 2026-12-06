@@ -7,6 +7,7 @@ package org.openmcx.client.alert
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import org.openmcx.client.body.Affiliation
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.McService
 import org.openmcx.client.body.Part
@@ -16,7 +17,12 @@ import org.openmcx.client.client.ServiceHandler
 import org.openmcx.client.location.LocationService
 import org.openmcx.client.mcdata.McdataInfo
 import org.openmcx.client.mcptt.FunctionalAliasRules
+import org.openmcx.client.mcptt.GroupPriorityStates
+import org.openmcx.client.mcptt.GroupPriorityStore
+import org.openmcx.client.mcptt.Mea
+import org.openmcx.client.mcptt.Step
 import org.openmcx.client.mcptt.McpttInfo
+import org.openmcx.client.mcptt.PriorityTransitions
 import org.openmcx.client.mcvideo.EmergencyLocation
 import org.openmcx.client.mcvideo.McvideoInfo
 import org.openmcx.client.sip.NameAddr
@@ -31,11 +37,10 @@ data class EmergencyAlert(val service: LocationService, val user: String, val gr
                           val location: EmergencyLocation?, val criteria: String? = null, val at: Long = System.currentTimeMillis())
 
 /**
- * A group's in-progress emergency and imminent peril states as the server notified them (TS 24.379 §12.1.1.3 steps 3 to
- * 6: "MEG 2: in-progress", "MIG 2: in-progress"), with the user named in the last notification.
+ * A group's emergency and imminent peril states (TS 24.379 annex G.3 to G.8), with the user named in the last
+ * notification (§12.1.1.3 steps 3 to 6); its emergency and imminentPeril are "MEG 2"/"MEG 3" and "MIG 2"/"MIG 3".
  */
-data class GroupPriorityState(val emergency: Boolean = false, val imminentPeril: Boolean = false, val by: String? = null,
-                              val at: Long = System.currentTimeMillis())
+typealias GroupPriorityState = org.openmcx.client.mcptt.GroupPriorityState
 
 /** This user's ad hoc group emergency alert: the group identity the server gave it, and its criteria. */
 data class OwnAdhocAlert(val group: String, val criteria: String)
@@ -76,24 +81,29 @@ class EmergencyAlerts(
     private val _alerts = MutableStateFlow<Map<String, EmergencyAlert>>(emptyMap())
     /** Other users' active alerts, by user and group. */
     val alerts: StateFlow<Map<String, EmergencyAlert>> = _alerts
-    private val _alerting = MutableStateFlow<Set<String>>(emptySet())
-    /** The groups on which this user's own alert is active. */
-    val alerting: StateFlow<Set<String>> = _alerting
     /**
-     * The groups on which this client set the user's emergency state by its own alert (§12.1.1.1, TS 24.282 §16.2.1.1),
-     * until it or an authorised user cancels it. An own alert the server only reports ([alerting]: one this client did
-     * not raise, e.g. kept by the server across a restart of the app) is shown and may be cancelled, but it does not
-     * set the emergency state that §12.1.1.6 1)a)ii) (TS 24.282 §16.2.1.5) tests.
+     * The annex G states of the groups (MEG, MEGC, MIG, MIGC), this user's alert on each (MEA, G.5) and the MCPTT
+     * emergency state (G.1); the MCPTT call control's too: the app gives McpttService this store (its groupStore).
      */
-    private val emergencyState: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-    /** Whether this client set the user's emergency state with an alert on any group (see [emergencyState]). */
-    fun inEmergencyState(): Boolean = emergencyState.isNotEmpty()
+    val groupStore = GroupPriorityStore()
+    /**
+     * The groups on which this user's own alert is up: "MEA 3: emergency-alert-initiated", or "MEA 4" until its
+     * cancellation is confirmed (an alert being raised, "MEA 2", is not up yet).
+     */
+    val alerting: StateFlow<Set<String>> = groupStore.alerting
+    /**
+     * TS 24.379 annex G.1 (TS 24.282 annex G.4 for MCData): whether the user is in the MCPTT emergency state, set by
+     * this client's own alert (§12.1.1.1 6), TS 24.282 §16.2.1.1) or emergency call (§6.2.8.1.1, §6.2.8.3.2) and cleared
+     * by their cancellation. An own alert the server only reports ([alerting]: one this client did not raise, e.g. kept
+     * by the server across a restart of the app) is shown and may be cancelled, but it does not set the emergency state
+     * that §12.1.1.6 1)a)ii) (TS 24.282 §16.2.1.5) tests.
+     */
+    fun inEmergencyState(): Boolean = groupStore.emergencyState.value
     private val _adhoc = MutableStateFlow<OwnAdhocAlert?>(null)
     val adhoc: StateFlow<OwnAdhocAlert?> = _adhoc
     val notices: MutableList<AreaNotice> = CopyOnWriteArrayList()
-    private val _groupStates = MutableStateFlow<Map<String, GroupPriorityState>>(emptyMap())
-    /** The emergency and imminent peril states of the groups (§12.1.1.3 steps 3 to 6), by group. */
-    val groupStates: StateFlow<Map<String, GroupPriorityState>> = _groupStates
+    /** The emergency and imminent peril states of the groups not in their initial states (§12.1.1.3 steps 3 to 6), by group. */
+    val groupStates: StateFlow<Map<String, GroupPriorityState>> = groupStore.shown
     val events: MutableList<String> = CopyOnWriteArrayList()
     var listener: AlertListener? = null
     /** Where the phone is, for an alert the area notice raises; the group it goes to. */
@@ -144,18 +154,21 @@ class EmergencyAlerts(
                          val alertReceived: Boolean? = null, val adhocAlert: Boolean? = null, val adhocAlertReceived: Boolean? = null,
                          val criteria: String? = null, val alertArea: Boolean? = null, val groupArea: Boolean? = null,
                          val associatedGroup: String? = null, val reqType: String? = null,
-                         val emergency: Boolean? = null, val imminentPeril: Boolean? = null, val functionalAlias: String? = null)
+                         val emergency: Boolean? = null, val imminentPeril: Boolean? = null, val functionalAlias: String? = null,
+                         val emergencyReceived: Boolean? = null)
 
     private fun Fields.withAlias(alias: String) = Fields(requestUri, callingUser, callingGroup, clientId, alert, originatedBy,
-        alertReceived, adhocAlert, adhocAlertReceived, criteria, alertArea, groupArea, associatedGroup, reqType, emergency, imminentPeril, alias)
+        alertReceived, adhocAlert, adhocAlertReceived, criteria, alertArea, groupArea, associatedGroup, reqType, emergency, imminentPeril, alias,
+        emergencyReceived)
 
     private val infoType = when (service) {
         LocationService.MCPTT -> McpttInfo.CONTENT_TYPE; LocationService.MCDATA -> McdataInfo.CONTENT_TYPE; LocationService.MCVIDEO -> McvideoInfo.CONTENT_TYPE
     }
 
     private fun encode(f: Fields): String = when (service) {
-        LocationService.MCPTT -> McpttInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy,
-            adhocAlert = f.adhocAlert, participantCriteria = f.criteria, functionalAlias = f.functionalAlias).encode()
+        LocationService.MCPTT -> McpttInfo(requestUri = f.requestUri, clientId = f.clientId, emergency = f.emergency, alert = f.alert,
+            imminentPeril = f.imminentPeril,
+            originatedBy = f.originatedBy, adhocAlert = f.adhocAlert, participantCriteria = f.criteria, functionalAlias = f.functionalAlias).encode()
         LocationService.MCDATA -> McdataInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy).encode()
         LocationService.MCVIDEO -> McvideoInfo(requestUri = f.requestUri, clientId = f.clientId, adhocAlert = f.adhocAlert,
             participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
@@ -165,7 +178,7 @@ class EmergencyAlerts(
         LocationService.MCPTT -> McpttInfo.parse(text).let {
             Fields(it.requestUri, it.callingUserId, it.callingGroupId, it.clientId, it.alert, it.originatedBy, it.alertReceived,
                 it.adhocAlert, it.adhocAlertReceived, it.participantCriteria, it.emergencyAlertArea, it.groupGeoArea, it.associatedGroupId,
-                emergency = it.emergency, imminentPeril = it.imminentPeril)
+                emergency = it.emergency, imminentPeril = it.imminentPeril, emergencyReceived = it.emergencyReceived)
         }
         LocationService.MCDATA -> McdataInfo.parse(text).let {
             Fields(it.requestUri, it.callingUserId, it.callingGroupId, it.clientId, it.alert, it.originatedBy, it.alertReceived,
@@ -222,15 +235,159 @@ class EmergencyAlerts(
             (client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
             throw AlertError("emergency alerts are not allowed on the preconfigured group $group")
         if (on && location == null) throw AlertError("an emergency alert needs this phone's location")
-        val response = message(Fields(requestUri = group, clientId = client.config.clientId, alert = on,
-            originatedBy = originatedBy?.takeIf { it != userId }), if (on) location else null)
+        val own = originatedBy == null || originatedBy == userId
+        // §12.1.1.1 6), 7): the MCPTT emergency state set, "MEA 2: emergency-alert-confirm-pending"; §12.1.1.2 7): this
+        // user's own alert's cancellation (no <originated-by>) "MEA 4: Emergency-alert-cancel-pending".
+        if (own) moveAlert(group, if (on) "raise sent (§12.1.1.1)" else "cancel sent (§12.1.1.2)") {
+            if (on) PriorityTransitions.alertRequested(it) else PriorityTransitions.alertCancelRequested(it)
+        }
+        val response = try {
+            message(Fields(requestUri = group, clientId = client.config.clientId, alert = on,
+                originatedBy = originatedBy?.takeIf { it != userId }), if (on) location else null)
+        } catch (e: Exception) {
+            if (own) alertAnswered(group, on, 408, null)
+            throw e
+        }
+        if (own) alertAnswered(group, on, response.status, responseInfo(response)?.alert)
         if (!response.isSuccess) throw failure("alert on $group ${if (on) "raise" else "cancel"}", response)
-        if (originatedBy == null || originatedBy == userId) {
-            _alerting.value = if (on) _alerting.value + group else _alerting.value - group
-            if (on) emergencyState += group else emergencyState -= group
-        } else _alerts.value = _alerts.value - key(originatedBy, group)
+        if (!own) _alerts.value = _alerts.value - key(originatedBy!!, group)
         event("alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancelled"}" +
             (originatedBy?.let { " (of $it)" } ?: "") + ": ${response.status}")
+    }
+
+    /**
+     * The answer to this user's own alert (§12.1.1.1: 2xx "MEA 3", 4xx to 6xx "MEA 1", the MCPTT emergency state left set,
+     * NOTE 3) or to its cancellation (§12.1.1.2: 4xx to 6xx with <alert-ind> "true" or none, "MEA 3"). The cancellation's
+     * 2xx ends the alert here ("MEA 1"), as before: §12.1.1.2 leaves it to the controlling function's receipt (alert-ind-rcvd),
+     * which still settles it ("MEA 3" when it says the alert stays), but the user sees the cancellation done when it is
+     * accepted, and a client whose receipt is lost is not left with the alert shown.
+     */
+    private fun alertAnswered(group: String, on: Boolean, status: Int, alert: Boolean?) {
+        if (status < 200) return
+        moveAlert(group, "${if (on) "raise" else "cancel"} answered $status") { s ->
+            when {
+                on -> Step(PriorityTransitions.alertAnswered(s, status))
+                status >= 300 -> PriorityTransitions.alertCancelRefused(s, alert)
+                s.mea == Mea.CANCEL_PENDING -> Step(s.copy(mea = Mea.NO_ALERT))
+                else -> Step(s)
+            }
+        }
+    }
+
+    /** Move [group]'s alert state (and the MCPTT emergency state) by [change] and say so. */
+    private fun moveAlert(group: String, why: String, change: (GroupPriorityStates) -> Step<GroupPriorityStates>) {
+        val (before, after) = groupStore.step(group, null, change)
+        if (before != after) event("own alert on $group $why${changesOf(before, after)}")
+    }
+
+    private fun responseInfo(response: org.openmcx.client.sip.SipResponse): Fields? =
+        runCatching { Multipart.parse(response.contentType, response.body) }.getOrNull()
+            ?.firstOrNull { it.mediaType == infoType }?.let { runCatching { decode(it.text) }.getOrNull() }
+
+    /**
+     * The in-progress emergency group state cancellations sent out of a call (§12.1.1.5) and not yet confirmed, by
+     * group: true when it carried <alert-ind> "false", the user's own alert then "MEA 4: Emergency-alert-cancel-pending".
+     */
+    private val stateCancels = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** The groups whose own alert awaits the receipt of its cancellation sent with the emergency state's ("MEA 4"). */
+    fun alertCancelPending(): Set<String> = stateCancels.filterValues { it }.keys
+
+    /**
+     * TS 24.379 §12.1.1.5: cancel the in-progress emergency state of [group], on which no call is ongoing (a call's is
+     * cancelled in its dialog, McpttService.setPriority), by an out-of-dialog MESSAGE (NOTE 1). 1) §6.2.8.1.7 leaves the
+     * authorisation to local policy: as the Linux client, a user affiliated to the group; an unauthorised user is told
+     * and nothing is sent. 2), 3) the MCPTT ICSI; 5) <mcptt-request-uri> the group, <emergency-ind> "false"; 6) with
+     * [withAlert], the user's own alert on the group cancelled too, <alert-ind> "false": only when it is up ("MEA 3";
+     * with "MEA 1" there is none to cancel) and the profile allows its cancellation (§6.2.8.1.6; otherwise the user is
+     * told and the emergency state alone is cancelled); 7) to the PSI; 8) "MEA 4: Emergency-alert-cancel-pending". The
+     * outcome comes in the controlling function's receipt (<emergency-ind-rcvd>, [stateCancelReceipt]); a 4xx to 6xx
+     * leaves the alert as it was ("MEA 3").
+     */
+    suspend fun cancelGroupEmergency(group: String, withAlert: Boolean = false) {
+        check(service == LocationService.MCPTT) { "the in-progress emergency group state cancellation is the MCPTT procedure here" }
+        if (!Affiliation.counts(client.status.value.mcptt.affiliations[group]))
+            throw AlertError("not authorised to cancel the in-progress emergency state of $group: not affiliated to it")
+        var cancelAlert = withAlert && group in alerting.value
+        if (withAlert && !cancelAlert) event("no own alert on $group to cancel (MEA 1): the emergency state alone is cancelled")
+        if (cancelAlert && client.profile?.allows("allow-cancel-emergency-alert") == false) {
+            cancelAlert = false
+            event("cancelling the emergency alert is not allowed for this user: the emergency state of $group alone is cancelled")
+        }
+        stateCancels[group] = cancelAlert
+        // 8): with <alert-ind> "false", "MEA 4: Emergency-alert-cancel-pending" (and the MCPTT emergency state cleared, G.1).
+        if (cancelAlert) moveAlert(group, "cancel sent with the emergency state's (§12.1.1.5)") { PriorityTransitions.alertCancelRequested(it) }
+        val response = try {
+            message(Fields(requestUri = group, clientId = client.config.clientId, emergency = false,
+                alert = if (cancelAlert) false else null), null)
+        } catch (e: Exception) {
+            stateCancels.remove(group)
+            if (cancelAlert) moveAlert(group, "cancel not sent") { PriorityTransitions.alertCancelRefused(it, null) }
+            throw e
+        }
+        if (!response.isSuccess) {
+            stateCancels.remove(group)
+            // 4xx to 6xx 1): <alert-ind> "true" "MEA 3"; with none, the alert as it was ("MEA 3", as §12.1.1.2 2)).
+            if (cancelAlert) moveAlert(group, "cancel refused ${response.status} (§12.1.1.5)") {
+                PriorityTransitions.alertCancelRefused(it, responseInfo(response)?.alert)
+            }
+            throw failure("emergency state of $group cancel", response)
+        }
+        event("emergency state of $group cancel sent${if (cancelAlert) " with the own alert (MEA 4)" else ""}: ${response.status}")
+    }
+
+    /**
+     * TS 24.379 §10.1.6.2.1: cancel the in-progress imminent peril state of [group], on which no call is ongoing (a call's
+     * is cancelled in its dialog, McpttService.setPriority, §10.1.1.2.1.5), by an out-of-dialog MESSAGE (NOTE 1). 1)
+     * without <allow-cancel-imminent-peril> (§6.2.8.1.10; a profile not read leaves it to the server) the user is told
+     * and nothing is sent; 2), 3) the MCPTT ICSI; 5) a) <mcptt-request-uri> the group, b) <imminentperil-ind> "false", c)
+     * the client ID, d) the functional alias in use; 6) to the PSI; 7) "MIG 3: cancel-pending". The 2xx sets "MIG 1:
+     * no-imminent-peril", a 4xx, 5xx or 6xx "MIG 2: in-progress".
+     */
+    suspend fun cancelGroupImminent(group: String) {
+        check(service == LocationService.MCPTT) { "the in-progress imminent peril state cancellation is the MCPTT procedure here" }
+        if (client.profile?.allows("allow-cancel-imminent-peril") == false)
+            throw AlertError("not authorised to cancel the in-progress imminent peril state of $group")
+        moveImminent(group, "cancel sent (§10.1.6.2.1 7))") { PriorityTransitions.imminentCancelRequested(it) }
+        val response = try {
+            message(Fields(requestUri = group, clientId = client.config.clientId, imminentPeril = false), null)
+        } catch (e: Exception) {
+            moveImminent(group, "cancel not sent") { PriorityTransitions.imminentCancelAnswered(it, 408, inCall = false) }
+            throw e
+        }
+        moveImminent(group, "cancel answered ${response.status} (§10.1.6.2.1)") {
+            PriorityTransitions.imminentCancelAnswered(it, response.status, inCall = false)
+        }
+        if (!response.isSuccess) throw failure("imminent peril state of $group cancel", response)
+    }
+
+    private fun moveImminent(group: String, why: String, change: (GroupPriorityStates) -> GroupPriorityStates) {
+        val (before, after) = groupStore.update(group, null, change)
+        event("imminent peril state of $group $why${changesOf(before, after)}")
+    }
+
+    /**
+     * TS 24.379 §12.1.1.5, on the receipt (<emergency-ind-rcvd> "true" with this client's <mcptt-client-id>; the
+     * caller checked both) of an in-progress emergency group state cancellation: the group is the one the MESSAGE
+     * names, else the one cancellation pending (§6.3.3.1.20 names only this user). 1) <emergency-ind> "false": "MEG 1:
+     * no-emergency"; with the own alert's cancellation pending ("MEA 4", sent with <alert-ind> "false"): 2) <alert-ind>
+     * "true", the alert was not cancelled ("MEA 3: emergency-alert-initiated"); 3) "false": "MEA 1: no-alert" and the
+     * emergency state cleared.
+     */
+    private fun stateCancelReceipt(info: Fields) {
+        val group = info.callingGroup?.takeIf { stateCancels.containsKey(it) } ?: stateCancels.keys.singleOrNull() ?: info.callingGroup
+        if (group == null) { event("emergency state cancel receipt for no pending cancellation"); return }
+        val sentAlert = stateCancels.remove(group) == true
+        val (before, after) = groupStore.step(group, info.callingUser) {
+            PriorityTransitions.emergencyStateCancelReceipt(it, info.emergency, info.alert, sentAlert)
+        }
+        if (info.emergency == false) {
+            onGroupState?.invoke(group, info.callingUser, false, null)
+            event("$group: emergency cancelled" + (info.callingUser?.let { " ($it)" } ?: "") + changesOf(before, after))
+        }
+        if (sentAlert && info.alert == true) event("own alert on $group not cancelled (MEA 3)")
+        if (sentAlert && info.alert == false) event("own alert on $group cancelled with its emergency state (MEA 1)")
+        event("emergency state of $group cancel received" + (info.emergency?.let { if (it) ": the emergency stays" else "" } ?: ""))
     }
 
     /**
@@ -249,10 +406,9 @@ class EmergencyAlerts(
      * of a group call (the re-INVITE of McpttService.setPriority): "MEA 1: no-alert", the emergency state cleared.
      */
     fun ownAlertCancelledWithCall(group: String) {
-        if (group !in _alerting.value) return
-        _alerting.value = _alerting.value - group
-        emergencyState -= group
-        event("alert on $group cancelled with the call's emergency")
+        moveAlert(group, "cancelled with the call's emergency") { s ->
+            if (s.mea == Mea.NO_ALERT) Step(s) else Step(s.copy(mea = Mea.NO_ALERT), mes = false)
+        }
     }
 
     /**
@@ -344,6 +500,14 @@ class EmergencyAlerts(
         if (request.method != "MESSAGE") return false
         val parts = Multipart.parse(request.contentType, request.body)
         val info = parts.firstOrNull { it.mediaType == infoType }?.let { runCatching { decode(it.text) }.getOrNull() } ?: return false
+        // §12.1.1.5: the receipt of this client's in-progress emergency group state cancellation; one naming another
+        // client of the user is not this client's to act on.
+        if (info.emergencyReceived == true && groupAlerts) {
+            tx.respond(200)
+            if (info.clientId == client.config.clientId) stateCancelReceipt(info)
+            else event("emergency state cancel receipt for client ${info.clientId} ignored")
+            return true
+        }
         val group = info.alert != null && groupAlerts
         // §12.1.1.3 steps 3 to 6: a notification of a group's emergency or imminent peril state, without an alert (an
         // imminent peril group call, another user in the emergency group call, or the state's cancellation).
@@ -376,7 +540,7 @@ class EmergencyAlerts(
      */
     fun callIndication(group: String, user: String?, emergency: Boolean?, imminent: Boolean?) {
         if (emergency == null && imminent == null) return
-        groupState(Fields(callingGroup = group, callingUser = user, emergency = emergency, imminentPeril = imminent))
+        groupState(Fields(callingGroup = group, callingUser = user, emergency = emergency, imminentPeril = imminent), inCall = true)
     }
 
     private fun groupAlert(info: Fields, location: EmergencyLocation?) {
@@ -384,10 +548,19 @@ class EmergencyAlerts(
         val group = info.callingGroup ?: info.requestUri
         val originator = info.originatedBy ?: info.callingUser
         if (info.alertReceived == true || originator == null || originator == userId) {
-            // The receipt of our own alert or its cancellation, or an authorised user cancelled it.
-            if (group != null) _alerting.value = if (on) _alerting.value + group else _alerting.value - group
-            // A cancellation ends the emergency state; an alert only reported does not set it (see [emergencyState]).
-            if (group != null && !on) emergencyState -= group
+            // The receipt of our own alert or its cancellation (§12.1.1.2: with "MEA 4", <alert-ind> "false" "MEA 1" and
+            // the emergency state cleared, "true" "MEA 3"), or an authorised user cancelled it (§12.1.1.3 2) b) "MEA 1",
+            // G.1: the emergency state cleared); the server's report of the alert up: "MEA 3", which does not set the
+            // emergency state (an alert only reported, see [inEmergencyState]).
+            if (group != null) moveAlert(group, if (info.alertReceived == true) "receipt" else "reported") { s ->
+                when {
+                    s.mea == Mea.CANCEL_PENDING && info.alertReceived == true -> PriorityTransitions.alertCancelReceipt(s, on)
+                    on -> Step(s.copy(mea = Mea.INITIATED))
+                    else -> PriorityTransitions.notified(s, null, null, alert = false, ownAlertNamed = true).let {
+                        if (it.mes == null) it.copy(mes = false) else it
+                    }
+                }
+            }
             val by = info.callingUser?.takeIf { it != userId && info.alertReceived != true }
             event("own alert on $group ${if (on) "active" else "cancelled"}${by?.let { " by $it" } ?: ""}")
             if (!on && by != null && group != null) listener?.ownCancelled(service, group, by)
@@ -400,23 +573,24 @@ class EmergencyAlerts(
     }
 
     /**
-     * §12.1.1.3 steps 2 c), 3 to 6: <emergency-ind> true sets the group's emergency state "MEG 2: in-progress", false
-     * "MEG 1: no-emergency"; <imminentperil-ind> the same for "MIG 2: in-progress" and "MIG 1: no-imminent-peril".
+     * §12.1.1.3 steps 2 c), 3 to 6 (a MESSAGE notification, PriorityTransitions.notified): <emergency-ind> "true" sets
+     * the group's "MEG 2: in-progress", "false" "MEG 1: no-emergency" and "MEGC 1"; <imminentperil-ind> the same for "MIG
+     * 2" and "MIG 1"/"MIGC 1"; [inCall]: a group call's indications (§10.1.1.2.1.6, PriorityTransitions.callIndicated).
      */
-    private fun groupState(info: Fields) {
+    private fun groupState(info: Fields, inCall: Boolean = false) {
         val group = info.callingGroup ?: info.requestUri ?: return
-        val before = _groupStates.value[group] ?: GroupPriorityState()
         onGroupState?.invoke(group, info.callingUser, info.emergency, info.imminentPeril)
         // §6.2.8.1.13 3) a) i) (and the NOTE of §6.3.3.1.6 step 3) d)): the emergency state takes over from an imminent
         // peril state, which ends ("MIG 1: no-imminent-peril") even when <imminentperil-ind> is absent.
-        val imminent = if (info.emergency == true) false else info.imminentPeril ?: before.imminentPeril
-        val after = before.copy(emergency = info.emergency ?: before.emergency, imminentPeril = imminent,
-            by = info.callingUser ?: before.by, at = System.currentTimeMillis())
-        _groupStates.value = if (!after.emergency && !after.imminentPeril) _groupStates.value - group else _groupStates.value + (group to after)
+        val (before, after) = if (inCall) groupStore.update(group, info.callingUser) { PriorityTransitions.callIndicated(it, info.emergency, info.imminentPeril) }
+            else groupStore.step(group, info.callingUser) { PriorityTransitions.notified(it, info.emergency, info.imminentPeril) }
         event("$group: " + listOfNotNull(info.emergency?.let { if (it) "emergency in progress" else "emergency cancelled" },
             info.imminentPeril?.let { if (it) "imminent peril in progress" else "imminent peril cancelled" }).joinToString(", ") +
-            (info.callingUser?.let { " ($it)" } ?: ""))
+            (info.callingUser?.let { " ($it)" } ?: "") + changesOf(before, after))
     }
+
+    private fun changesOf(before: GroupPriorityStates, after: GroupPriorityStates) =
+        GroupPriorityStore.changes(before, after).let { if (it.isEmpty()) "" else ": $it" }
 
     private fun adhoc(info: Fields, location: EmergencyLocation?) {
         val on = info.adhocAlert!!
@@ -460,7 +634,7 @@ class EmergencyAlerts(
         var notice = AreaNotice(service, alertArea, entered, info.associatedGroup)
         val own = serviceGroupAlert
         val raising = groupAlerts || own != null
-        if (alertArea && entered && raising && (if (groupAlerts) emergencyState else own!!.alerting()).isEmpty()) {
+        if (alertArea && entered && raising && (if (groupAlerts) !inEmergencyState() else own!!.alerting().isEmpty())) {
             // §12.1.1.6 (TS 24.282 §16.2.1.5, TS 24.281 §11.2.1.5 1) a) ii)): entering an emergency alert area raises an
             // alert, unless the user is in the emergency state: one this client's own alert set. An own alert the server
             // reports after a restart of the app (still active there) is not that state: the alert is raised again.

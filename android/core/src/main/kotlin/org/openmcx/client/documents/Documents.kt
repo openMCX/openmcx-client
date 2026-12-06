@@ -35,6 +35,11 @@ data class UserProfile(
      * <entry> of <FunctionalAliasList> in the <anyExt> of <OnNetwork>.
      */
     val functionalAliases: List<String> = emptyList(),
+    /**
+     * §8.3.2.1 item 10 g i): the <uri-entry> of each <entry> of <RemoteGroupSelectionURIList> in the <anyExt> of
+     * <OnNetwork>, the users whose selected group this user may change (TS 24.379 §10.1.4.2.1 step 1).
+     */
+    val remoteSelectionTargets: List<String> = emptyList(),
     /** §8.3.2.1 item 8 e) v): the <Priority> of <MCPTT-group-call> in <Common>, the user's group call priority. */
     val groupCallPriority: Int? = null,
     /**
@@ -79,6 +84,8 @@ data class UserProfile(
                     .flatMap { it.kids("PrivateCallURI") }.mapNotNull { it.uriEntry() },
                 functionalAliases = root.kids("OnNetwork").flatMap { it.kids("anyExt") }.flatMap { it.kids("FunctionalAliasList") }
                     .flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() },
+                remoteSelectionTargets = root.kids("OnNetwork").flatMap { it.kids("anyExt") }.flatMap { it.kids("RemoteGroupSelectionURIList") }
+                    .flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() }.distinct(),
                 groupCallPriority = common.flatMap { it.kids("MCPTT-group-call") }.firstNotNullOfOrNull { it.kid("Priority") }
                     ?.text()?.trim()?.toIntOrNull(),
                 emergencyAlertEntry = common.flatMap { it.kids("MCPTT-group-call") }.flatMap { it.kids("EmergencyAlert") }

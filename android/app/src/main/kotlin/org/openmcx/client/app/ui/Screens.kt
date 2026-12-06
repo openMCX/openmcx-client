@@ -201,6 +201,7 @@ object Tags {
     fun ambientLocal(target: String) = "ambient-local-$target"
     fun ambientStop(target: String) = "ambient-stop-$target"
     fun remoteGroup(target: String) = "remote-group-$target"
+    fun remoteSelect(target: String) = "remote-select-$target"
     fun transferTo(target: String) = "transfer-to-$target"
     fun forwardTo(target: String) = "forward-to-$target"
     const val TRANSFER = "transfer"
@@ -1257,6 +1258,9 @@ private fun CallOptions(target: String, enabled: Boolean, actions: UiActions, gr
             group?.let { g ->
                 DropdownMenuItem(text = { Text("Have them call ${g.short()}") }, modifier = Modifier.testTag(Tags.remoteGroup(target)),
                     onClick = { open = false; actions.remoteGroupCall(target, g) })
+                // §10.1.4.2.1: make the selected group theirs too.
+                DropdownMenuItem(text = { Text("Make ${g.short()} their selected group") }, modifier = Modifier.testTag(Tags.remoteSelect(target)),
+                    onClick = { open = false; actions.remoteSelectGroup(target, g) })
             }
         }
     }

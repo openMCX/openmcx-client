@@ -35,6 +35,12 @@ data class McpttInfo(
     val clientId: String? = null,
     /** The server's receipt of this client's alert (§12.1.1.1 step 7). */
     val alertReceived: Boolean? = null,
+    /**
+     * In `<anyExt>` (annex F.1.2 declares it a global element, F.1.3 its value in <mcpttBoolean>): <emergency-ind-rcvd>,
+     * the controlling function's receipt of this client's in-progress emergency group state cancellation (§12.1.1.5,
+     * §12.1.3.3 1) b) vi), 2) h)); also read from <mcptt-Params>, where older peers put it.
+     */
+    val emergencyReceived: Boolean? = null,
     /** In `<anyExt>`: the ad hoc group emergency alert (§12.1A) and its receipt, with the participant criteria. */
     val participantCriteria: String? = null,
     /** In `<anyExt>`: entry into (true) or exit from an emergency alert area or a group's geographic area (§6.3.2.4). */
@@ -43,8 +49,8 @@ data class McpttInfo(
     val adhocAlert: Boolean? = null,
     val adhocAlertReceived: Boolean? = null,
     /**
-     * In `<anyExt>` (annex F.1.3): <adhoc-emergency-ind>, the emergency of an ad hoc group call (§6.2.8.1.21,
-     * §17.2.2.1.2 4) b)); read only, this client originates no ad hoc emergency call.
+     * In `<anyExt>` (annex F.1.3): <adhoc-emergency-ind>, the emergency of an ad hoc group call (§6.2.8.1.21 2),
+     * §17.2.2.1.2 4) b)).
      */
     val adhocEmergency: Boolean? = null,
     /**
@@ -105,20 +111,22 @@ data class McpttInfo(
             wrapped("mcptt-client-id", clientId, "mcpttString")
             alertReceived?.let { wrapped("alert-ind-rcvd", it.toString(), "mcpttBoolean") }
             if (participantCriteria != null || emergencyAlertArea != null || groupGeoArea != null || adhocAlert != null ||
-                adhocAlertReceived != null || functionalAlias != null || calledFunctionalAlias != null ||
+                adhocAlertReceived != null || adhocEmergency != null || functionalAlias != null || calledFunctionalAlias != null ||
                 callToFunctionalAlias != null || requestType != null || forwardingSequenceNumber != null || releaseReason != null ||
                 preconfiguredGroupId != null || ambientListeningType != null || service.isNotEmpty() ||
-                remotelyInitiatedCallRequest != null || endToEndSecurity != null || forwardingLists != null) element("anyExt") {
+                remotelyInitiatedCallRequest != null || endToEndSecurity != null || forwardingLists != null || emergencyReceived != null) element("anyExt") {
                 leaf("ambient-listening-type", ambientListeningType)
                 leaf("call-participants-criterias", participantCriteria)
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())
                 leaf("group-geo-area-ind", groupGeoArea?.toString())
                 leaf("adhoc-alert-ind", adhocAlert?.toString())
                 leaf("adhoc-alert-ind-rcvd", adhocAlertReceived?.toString())
+                leaf("adhoc-emergency-ind", adhocEmergency?.toString())
                 leaf("end-to-end-security", endToEndSecurity?.toString())
                 wrapped("functional-alias-URI", functionalAlias, "mcpttURI")
                 wrapped("called-functional-alias-URI", calledFunctionalAlias, "mcpttURI")
                 leaf("call-to-functional-alias-ind", callToFunctionalAlias?.toString())
+                emergencyReceived?.let { wrapped("emergency-ind-rcvd", it.toString(), "mcpttBoolean") }
                 // The service elements in the schema's order (annex F.1.2), <forwarding-sequence-number> among them.
                 leaf("request-type", requestType)
                 for (name in SERVICE_ELEMENTS) leaf(name, if (name == "forwarding-sequence-number") forwardingSequenceNumber?.toString() else service[name])
@@ -148,9 +156,11 @@ data class McpttInfo(
 
         /**
          * TS 24.379 annex F.1.2: the private call service elements of <anyExt> after <request-type>, in schema order
-         * (as the OpenMCX servers write them); <forwarding-sequence-number> is [forwardingSequenceNumber].
+         * (as the OpenMCX servers write them), with those of the remote change of a selected group (§10.1.4);
+         * <forwarding-sequence-number> is [forwardingSequenceNumber].
          */
-        val SERVICE_ELEMENTS = listOf("response-type", "urgency-ind", "time-of-request", "notify-remote-user",
+        val SERVICE_ELEMENTS = listOf("response-type", "urgency-ind", "time-of-request", "selected-group-change-outcome",
+            "affiliation-required", "notify-remote-user",
             "ric-app-level-priority", "ric-commencement-mode", "remotely-initiated-call-outcome", "call-transfer-ind",
             "transfer-call-outcome", "transfer-announced-ind", "replaces-header-value", "call-forwarding-ind",
             "forwarding-reason", "forwarded-by-mcptt-id", "forwarding-target-id", "forwarding-target-orig-id",
@@ -165,7 +175,7 @@ data class McpttInfo(
             }?.text()
             val known = setOf("mcptt-access-token", "session-type", "mcptt-request-uri", "mcptt-calling-user-id",
                 "mcptt-called-party-id", "mcptt-calling-group-id", "emergency-ind", "alert-ind", "imminentperil-ind", "broadcast-ind", "associated-group-id",
-                "originated-by", "mcptt-client-id", "alert-ind-rcvd", "anyExt")
+                "originated-by", "mcptt-client-id", "alert-ind-rcvd", "emergency-ind-rcvd", "anyExt")
             // The elements of the forwarding lists' entries are not the request's own (annex F.1.2 mcpttIdListType).
             fun inList(e: org.w3c.dom.Node): Boolean = generateSequence(e.parentNode) { it.parentNode }
                 .any { it.localName in ForwardingLists.NAMES }
@@ -186,6 +196,8 @@ data class McpttInfo(
                 originatedBy = value("originated-by"),
                 clientId = value("mcptt-client-id"),
                 alertReceived = value("alert-ind-rcvd")?.toBooleanStrictOrNull(),
+                emergencyReceived = (value("emergency-ind-rcvd") ?: params.child("anyExt")?.descendants("emergency-ind-rcvd")?.firstOrNull()
+                    ?.let { (it.child("mcpttBoolean") ?: it).text() })?.trim()?.let { it == "true" || it == "1" },
                 participantCriteria = ext("call-participants-criterias"),
                 emergencyAlertArea = flag("emergency-alert-area-ind"),
                 groupGeoArea = flag("group-geo-area-ind"),

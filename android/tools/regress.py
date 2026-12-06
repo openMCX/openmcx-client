@@ -117,9 +117,11 @@ UNITS = [
     # signalling scenarios (V1-V4; V6, homed in remote-affiliation, as in every regression).
     unit("location", ["mcptt", "mcdata", "mcvideo", "location"], LOCATION,
          ["S1"] + keys("V", (1, 4), 6) + keys("S", 13, 14, 17, (40, 45)), also=["S1", "V6"]),
-    # Private call services: ambient listening, call-back, remote calls, transfer, forwarding.
+    # Private call services: ambient listening, call-back, remote calls, transfer, forwarding; the out-of-call imminent
+    # peril state cancel (S86: client-c must lack <allow-cancel-imminent-peril>, which --chat grants it) and the
+    # emergency alert of an emergency private call (S87).
     unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority"],
-         keys("S", 1, (32, 39)), also=["S1"]),
+         keys("S", 1, (32, 39), 86, 87), also=["S1"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
     # the clear scenarios run again under protection.
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,

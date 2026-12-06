@@ -2900,6 +2900,188 @@ class Lab:
         self.idle_everywhere([A, B, C])
         self.cmd(A, "pre-session-release")
 
+    # TS 24.379 annex G at the server and the other party (S86, S87): the in-progress imminent peril state of a group
+    # cancelled with no call ongoing, and the emergency alert of an emergency private call raised and cancelled with it.
+
+    def received_all(self, client: str, start: str, containing: str = "") -> list[str]:
+        """Every message [client] received whose start line begins with [start] (and that contains [containing])."""
+        blocks = [b for b in self.sip_trace(client).split("----- ") if " recv\n" in b.split("\n", 1)[0] + "\n"]
+        return [b for b in blocks if b.split("\n", 1)[1].startswith(start) and containing in b]
+
+    @staticmethod
+    def call_id_of(message: str | None) -> str:
+        return next((l.split(":", 1)[1].strip() for l in (message or "").splitlines() if l.lower().startswith("call-id:")), "?")
+
+    @staticmethod
+    def mcptt_bool(message: str | None, element: str) -> bool | None:
+        """The value of an mcpttBoolean element of the message's MCPTT-Info (<emergency-ind>, <alert-ind>, ...); None
+        when it has none."""
+        m = re.search(rf"<(?:[\w-]+:)?{element}(?:\s[^>]*)?>\s*(?:<(?:[\w-]+:)?mcpttBoolean(?:\s[^>]*)?>\s*)?(true|false)", message or "")
+        return None if m is None else m.group(1) == "true"
+
+    def server_events(self, kind: str) -> list[dict]:
+        """The MCPTT server's events of [kind] (the JSON lines it writes on its standard output), oldest first."""
+        container = f"{self.meta['project']}-{self.meta.get('mcptt_server') or 'mcptt-server'}-1"
+        out = subprocess.run(["docker", "logs", container], capture_output=True, text=True, timeout=60)
+        events = []
+        for line in out.stdout.splitlines():
+            if line.startswith("{") and f'"{kind}"' in line:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("event") == kind:
+                    events.append(e)
+        return events
+
+    def gdd_fetch(self, client: str, group: str = GROUP) -> dict:
+        """The group's dynamic data as the server has it now (TS 24.379 §9.2.1.6, a fetch: Expires 0, one NOTIFY)."""
+        entry = lambda: self.procedures(client)["group_dynamic_data"].get(group) or {}
+        before = entry().get("notifications", 0)
+        r = self.cmd(client, "gdd-subscribe", group, "fetch")
+        if r.get("status") != 200:
+            raise Failed(f"{client}'s group dynamic data fetch of {group}: {r}")
+        return self.wait(f"{client} gets the dynamic data of {group}", lambda: (g := entry()).get("notifications", 0) > before and g,
+                         timeout=15)
+
+    def s86_imminent_state_cancel(self) -> None:
+        """TS 24.379 §10.1.6.2.1 on a lab made with --priority and without --chat (which gives client-c
+        <allow-cancel-imminent-peril>): after alice's imminent peril group call, the group stays in
+        imminent peril at the server (its dynamic data says "in-peril", §9.2.1.6) and at every phone ("MIG 2", annex
+        G.7). client-c, without <allow-cancel-imminent-peril> (§6.2.8.1.10), may not cancel it. alice cancels it with no
+        call ongoing by an out-of-dialog MESSAGE (<imminentperil-ind> "false", the group, her client ID); the 2xx sets
+        "MIG 1". The server clears the state (§10.1.6.3.1.1, §10.1.6.4.1.1: no "in-peril", its priority_changed event)
+        and tells bob, client-c and alice herself in MESSAGEs that they answer 200 ("MIG 1", §12.1.1.3 6)); a new
+        group call is then a normal one."""
+        if not self.needs("priority", "S86"):
+            return
+        mig = lambda c: (self.services(c)["group_states"].get(GROUP) or {}).get("mig", "MIG 1: no-imminent-peril")
+        others = [B, C]
+        events_before = len(self.server_events("priority_changed"))
+        self.cmd(A, "group", GROUP, "imminent", timeout=30)
+        for c in others:
+            self.wait(f"{c} joins the imminent peril call", lambda c=c: (x := self.call(c)) and x.get("state") == "established"
+                      and x.get("priority") == "imminent", timeout=20)
+        self.check("alice's imminent peril group call reaches bob and client-c as one", True)
+        self.hangup(A)
+        self.idle_everywhere([A, *others])
+        cancelled = False
+        try:
+            g = self.gdd_fetch(A)
+            self.check("after the call the server keeps the group in imminent peril, set by alice (dynamic data)",
+                       g.get("group_status") == "in-peril" and g.get("modified_by") == MCPTT[A] and g.get("call_ongoing") is False, gdd=g)
+            for c in (A, *others):
+                self.check(f"{c}'s app keeps the group's imminent peril state (MIG 2)", mig(c) == "MIG 2: in-progress", mig=mig(c))
+            refused = self.cmd(C, "imminent-state-cancel", GROUP, ok=False)
+            self.check("client-c may not cancel the imminent peril state", not refused.get("ok"), reply=refused)
+            g = self.gdd_fetch(A)
+            self.check("the group is still in imminent peril at the server after client-c's attempt", g.get("group_status") == "in-peril", gdd=g)
+            notices = {c: len(self.received_all(c, "MESSAGE ", "imminentperil-ind")) for c in (A, *others)}
+            r = self.cmd(A, "imminent-state-cancel", GROUP, timeout=30)
+            cancelled = True
+            self.check("alice cancels it with no call ongoing; the 2xx sets MIG 1",
+                       r.get("in_call") is False and r.get("mig") == "MIG 1: no-imminent-peril", result=r)
+            message = self.last_sent(A, "MESSAGE ", "imminentperil-ind") or ""
+            self.check("alice's MESSAGE: <imminentperil-ind> false, the group, her client ID, no emergency or alert",
+                       self.mcptt_bool(message, "imminentperil-ind") is False and GROUP in message and "mcptt-client-id" in message
+                       and self.mcptt_bool(message, "emergency-ind") is None and self.mcptt_bool(message, "alert-ind") is None)
+            self.check("the server accepted it (200)", self.last_received(A, "SIP/2.0 200", self.call_id_of(message)) is not None)
+            g = self.gdd_fetch(A)
+            self.check("the server no longer has the group in imminent peril (dynamic data)", g.get("group_status") is None, gdd=g)
+            changed = [e for e in self.server_events("priority_changed")[events_before:] if e.get("group_id") == GROUP]
+            self.check("the server's last priority change of the group is alice's, to normal",
+                       bool(changed) and changed[-1].get("priority") == "normal" and changed[-1].get("user_id") == MCPTT[A],
+                       events=changed[-3:])
+            for c in (*others, A):
+                who = "alice herself" if c == A else c
+                try:
+                    got = self.wait(f"{c} is told of the cancellation", lambda c=c: next((m for m in self.received_all(c, "MESSAGE ", "imminentperil-ind")[notices[c]:]
+                                    if self.mcptt_bool(m, "imminentperil-ind") is False), None), timeout=15)
+                except Failed:
+                    got = None
+                self.check(f"{who} gets the server's MESSAGE with <imminentperil-ind> false and answers 200",
+                           got is not None and self.last_sent(c, "SIP/2.0 200", self.call_id_of(got)) is not None)
+                if c != A:
+                    try:
+                        self.wait(f"{c} is back to MIG 1", lambda c=c: mig(c) == "MIG 1: no-imminent-peril", timeout=10)
+                    except Failed:
+                        pass
+                    self.check(f"{c}'s app clears the group's imminent peril state (MIG 1)", mig(c) == "MIG 1: no-imminent-peril", mig=mig(c))
+            self.cmd(B, "group", GROUP, timeout=30)
+            got = self.established(A)
+            self.check("a new group call on the group is a normal one at both ends",
+                       got.get("priority") == "normal" and (self.call(B) or {}).get("priority") == "normal", call=got)
+            self.hangup(B)
+            self.idle_everywhere([A, *others])
+        finally:
+            if not cancelled:
+                # Leave the group as the next scenarios expect it.
+                self.cmd(A, "imminent-state-cancel", GROUP, ok=False, timeout=30)
+
+    def s87_private_emergency_alert(self) -> None:
+        """TS 24.379 §6.2.8.3 on a lab made with --private-services --priority: alice's emergency private call to bob with
+        her emergency alert (§11.1.1.2.1.1 step 10 a), §6.2.8.3.2 3)): the INVITE carries <emergency-ind> and <alert-ind>
+        "true" with her Emergency location report; the 2xx gives "MEPC 3", "MEPP 2", "MPEA 3" (§6.2.8.3.4) and the MCPTT
+        emergency state. bob's INVITE from the server carries alice's emergency and alert ("MEPP 2"). alice cancels the
+        emergency with her alert (§6.2.8.3.6 third case, §11.1.1.2.1.4: <emergency-ind> and <alert-ind> "false", "MPEA
+        4", then on the 2xx "MPEA 1", "MEPP 1", "MEPC 1", the emergency state cleared); the server drops her alert (its
+        private_priority_changed event) and re-INVITEs bob with both "false" (§11.1.1.4.5, §11.1.1.2.1.3: "MEPP 1")."""
+        if not self.needs("private_services", "S87"):
+            return
+        states = lambda c: (self.call(c) or {}).get("annex_g") or {}
+        priority = lambda c: (self.call(c) or {}).get("priority")
+        emergency_state = lambda c: self.alerts(c).get("emergency_state", {}).get("mcptt")
+        # The alert's Emergency location report (§6.2.9.1) needs a position: a fixed one, as a GPS fix.
+        self.cmd(A, "location-position", "48.8566", "2.3522")
+        try:
+            invites = len(self.received_all(B, "INVITE ", "emergency-ind"))
+            call = self.cmd(A, "private", MCPTT[B], "auto", "emergency", "alert", timeout=30)
+            self.check("alice's emergency private call with her alert is established, on demand", call["state"] == "established"
+                       and call["priority"] == "emergency" and not call["pre_established"], call=call)
+            invite = self.last_sent(A, "INVITE ", "alert-ind") or ""
+            self.check("alice's INVITE: <emergency-ind> and <alert-ind> true, with her Emergency location report",
+                       self.mcptt_bool(invite, "emergency-ind") is True and self.mcptt_bool(invite, "alert-ind") is True
+                       and "application/vnd.3gpp.mcptt-location-info+xml" in invite)
+            try:
+                own = self.wait("alice's alert initiated (MPEA 3)", lambda: (s := states(A)).get("mpea") == "MPEA 3: emergency-alert-initiated" and s, timeout=10)
+            except Failed:
+                own = states(A)
+            self.check("the 2xx: MEPC 3, MEPP 2, MPEA 3 at alice", own == {"mepc": "MEPC 3: emergency-pc-granted",
+                       "mepp": "MEPP 2: in-progress", "mpea": "MPEA 3: emergency-alert-initiated"}, states=own)
+            self.check("alice is in the MCPTT emergency state", emergency_state(A) is True)
+            self.established(B)
+            self.wait("bob's phone shows the emergency private call", lambda: priority(B) == "emergency")
+            got = self.wait("bob receives the INVITE", lambda: (x := self.received_all(B, "INVITE ", "emergency-ind")[invites:]) and x[0])
+            self.check("bob's INVITE from the server carries alice's emergency and her alert",
+                       self.mcptt_bool(got, "emergency-ind") is True and self.mcptt_bool(got, "alert-ind") is True and MCPTT[A] in got)
+            self.check("bob's app has the call's emergency in progress (MEPP 2)", states(B).get("mepp") == "MEPP 2: in-progress", states=states(B))
+            invites = len(self.received_all(B, "INVITE ", "emergency-ind"))
+            events_before = len(self.server_events("private_priority_changed"))
+            r = self.cmd(A, "priority", "emergency", "off", "alert", timeout=30)
+            self.check("alice cancels the emergency with her alert", r == "normal", result=r)
+            reinvite = self.last_sent(A, "INVITE ", "emergency-ind") or ""
+            self.check("alice's re-INVITE: <emergency-ind> and <alert-ind> false",
+                       self.mcptt_bool(reinvite, "emergency-ind") is False and self.mcptt_bool(reinvite, "alert-ind") is False)
+            try:
+                own = self.wait("alice's alert cancelled (MPEA 1)", lambda: (s := states(A)).get("mpea") == "MPEA 1: no-alert" and s, timeout=10)
+            except Failed:
+                own = states(A)
+            self.check("the 2xx: MEPC 1, MEPP 1, MPEA 1 at alice", own == {"mepc": "MEPC 1: emergency-pc-capable",
+                       "mepp": "MEPP 1: no-emergency", "mpea": "MPEA 1: no-alert"}, states=own)
+            self.check("alice is out of the MCPTT emergency state", emergency_state(A) is False)
+            changed = [e for e in self.server_events("private_priority_changed")[events_before:] if e.get("user_id") == MCPTT[A]]
+            self.check("the server ends the call's emergency and drops alice's alert",
+                       bool(changed) and changed[-1].get("priority") == "normal" and changed[-1].get("alerts") == [], events=changed[-3:])
+            self.wait("bob's phone shows the emergency cancelled", lambda: priority(B) == "normal")
+            got = self.wait("bob receives the re-INVITE", lambda: (x := self.received_all(B, "INVITE ", "emergency-ind")[invites:]) and x[-1])
+            self.check("bob's re-INVITE from the server cancels alice's emergency and her alert",
+                       self.mcptt_bool(got, "emergency-ind") is False and self.mcptt_bool(got, "alert-ind") is False)
+            self.check("bob's app has the call's emergency over (MEPP 1)", states(B).get("mepp") == "MEPP 1: no-emergency", states=states(B))
+            self.hangup(A)
+            self.idle_everywhere([A, B])
+        finally:
+            self.cmd(A, "location-position", "clear", ok=False)
+
     SCENARIOS = {"S1": s1_startup, "S2": s2_private_automatic, "S3": s3_private_manual, "S4": s4_group, "S5": s5_adhoc, "S6": s6_sds,
                  "S7": s7_refresh_and_recovery, "S8": s8_lifecycle, "S9": s9_impaired, "S10": s10_latency,
                  "S11": s11_product, "S12": s12_private_no_floor, "S13": s13_location,
@@ -2924,7 +3106,8 @@ class Lab:
                  "S70": s70_pre_session_sds, "S71": s71_pre_session_offered, "S72": s72_pre_session_priority,
                  "S73": s73_pre_session_release, "S74": s74_pre_session_flow_loss,
                  "S75": s75_pre_group_call, "S76": s76_pre_connect, "S77": s77_pre_private, "S78": s78_pre_modify_release,
-                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces}
+                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces,
+                 "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.
