@@ -1387,7 +1387,16 @@ Client::McvideoCall Client::new_mcvideo_call(const Json *chosen) {
   local.audio_port = static_cast<std::uint16_t>(ports.at("audio_port").get<unsigned>());
   local.rtcp_port = static_cast<std::uint16_t>(local.audio_port + 1);
   local.floor_port = static_cast<std::uint16_t>(ports.at("control_port").get<unsigned>());
-  local.floor_ssrc = random_ssrc();
+  // TS 24.581 clause 4.3.3.1: "The SSRC allocated by a receiving entity shall be unique for that receiving entity"
+  // (clauses 14.2.7 and 14.3.9, as offerer and as answerer): none of the SSRCs this client already expects on a media
+  // plane control channel (the MCPTT call's and pre-established session's, the MCVideo pre-established session's, a
+  // held MCVideo call's).
+  std::set<std::uint32_t> held{local_.floor_ssrc};
+  if (pre_session_) held.insert(pre_session_->local.floor_ssrc);
+  if (mcvideo_pre_) held.insert(mcvideo_pre_->local.floor_ssrc);
+  if (mcvideo_call_) held.insert(mcvideo_call_->local.floor_ssrc);
+  do local.floor_ssrc = random_ssrc();
+  while (held.contains(local.floor_ssrc));
   local.audio_ssrc = random_ssrc();
   // mc_queueing (TS 24.581 clause 14.2.2): this client queues its Transmission Requests
   // unless mcvideo.queueing is false.

@@ -209,3 +209,19 @@ target_compile_options(test_mcvideo_presession PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_mcvideo_presession PRIVATE mcx_client_under_test mcx_sip_without_engine
     mcx_client_under_test Threads::Threads)
 add_test(NAME mcvideo_presession COMMAND test_mcvideo_presession)
+# TS 24.581 clause 9: the MCVideo transmission control messages the client sends, encoded octet by octet, the ones it
+# receives decoded field by field, and the receiver rules of clause 9.1.4 (the codec of openmcx-server
+# src/media/transmission.cpp).
+add_executable(test_mcvideo_tc_codec tests/test_mcvideo_tc_codec.cpp)
+target_compile_options(test_mcvideo_tc_codec PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_tc_codec PRIVATE mcx_core)
+add_test(NAME mcvideo_tc_codec COMMAND test_mcvideo_tc_codec)
+# TS 24.581 clauses 6.2.4 and 6.2.5: the MCVideo transmission participant as the client runs it (the basic transmission
+# control machine, the reception control machines, T100 to T104 and C100 to C104 on a test clock, the messages with
+# no procedure in the state discarded), the control channel SSRC's uniqueness (clauses 4.3.3.1, 14.2.7, 14.3.9) and
+# TS 24.281 clause 22.2.2.1.1 p4 1).
+add_executable(test_mcvideo_24581 tests/test_mcvideo_24581.cpp)
+target_compile_options(test_mcvideo_24581 PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_24581 PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcvideo_24581 COMMAND test_mcvideo_24581)

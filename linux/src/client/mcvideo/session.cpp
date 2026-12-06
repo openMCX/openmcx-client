@@ -804,14 +804,21 @@ bool Client::mcvideo_media(std::string_view dialog, const MediaDescription &medi
   // TS 24.581 clauses 11.1.1 and 11.2.1: the participant's timers, for a session with transmission control.
   if (media.control != MediaControl::none && !mcvideo_call_->timers) {
     mcvideo_call_->timers.emplace(mcvideo_timer_options());
+    mcvideo_call_->receiving = false; // TS 24.581 clause 6.2.5.2: 'U: reception controller', no permission yet
     // TS 24.581 clause 6.2.4.2.2 step 4: a session set up with an implicit Transmission request that the answer
     // accepted (mc_implicit_request in both, TS 24.581 clause 14): 'U: pending request to transmit' with T100
-    // running, whose expiry sends the Transmission Request. Not for the originator of a remotely initiated ambient
-    // viewing call, whose implicit request asks to grant the other party (TS 24.281 clause 6.4).
-    if (mcvideo_call_->local.implicit_request && media.implicit_request && mcvideo_call_->requesting &&
-        mcvideo_call_->ambient_type != "remote-init")
+    // running, whose expiry sends the Transmission Request. TS 24.581 clause 6.2.1 step 1: the INVITE is an implicit
+    // Transmission request whenever one is negotiated: a group call set up with one, the pushing caller of a
+    // one-to-one video push (TS 24.281 clause 13.2.2.1 step 2) and the locally initiated ambient viewing caller. The
+    // pulled callee and the viewed-to callee of a remotely initiated ambient viewing call request implicitly in their
+    // answer (TS 24.281 clauses 12.2.2.2 step 1 and 15.2.1.1 step 13), so the grant that follows finds them in 'U:
+    // pending request to transmit' too. Not for the viewing user, whose implicit request asks to grant the other
+    // party (TS 24.281 clause 6.4). A re-join is never an implicit request (clause 6.2.1 step 2): its INVITE has none.
+    if (mcvideo_call_->local.implicit_request && media.implicit_request && mcvideo_call_->ambient_role != "viewing") {
       mcvideo_call_->timers->expect_implicit_request(
           {transmission::Type::Request, false, media.floor_ssrc, mcvideo_request_fields()}, monotonic_ms());
+      mcvideo_call_->requesting = true;
+    }
   }
   // TS 24.581 clause 14.4: "the offerer shall use the returned values from the "mc_audio_ssrc" and "mc_video_ssrc"
   // fmtp attribute of SDP answer even if [they] were not present in the associated offer": the SSRCs of the RTP
@@ -1233,7 +1240,56 @@ void Client::mcvideo_control_message(const transmission::Packet &packet) {
   // The state before the message decides the procedures that need it (clause 6.2.4.9.6: 'U: queued transmission').
   const bool was_queued = call.timers ? call.timers->state() == transmission::ParticipantState::Queued
                                       : call.requesting && call.queue_position.has_value();
-  if (call.timers) call.timers->receive(packet, monotonic_ms());
+  // TS 24.581 clauses 6.2.4.1 and 6.2.5.1: "If a transmission control message arrives in a state where there is no
+  // specific procedure specified for received transmission control message, the transmission participant shall
+  // discard the transmission control message and shall remain in the current state" (no acknowledgement either: step
+  // 1 is part of the procedure). The procedures by state: Transmission Granted in 'U: pending request to transmit' and
+  // 'U: queued transmission' (6.2.4.4.6, 6.2.4.9.9), Transmission Rejected in 'U: pending request to transmit'
+  // (6.2.4.4.2), Queue Position Info in those two (6.2.4.4.5, 6.2.4.9.2), Transmission Revoked and the server's
+  // Transmission End Request in 'U: has permission to transmit' (6.2.4.5.5, 6.2.4.5.7), Transmission End Response in
+  // 'U: pending end of transmission' (6.2.4.6.4), Transmission cancel request notify in 'U: queued transmission'
+  // (6.2.4.9.6); Receive Media Response in 'U: pending request to receive' (6.2.5.4.2, 6.2.5.4.5), Media reception end
+  // request and Media reception override notify in 'U: has permission to receive' (6.2.5.5.5, 6.2.5.5.4), Media
+  // reception end response in 'U: pending reception release' (6.2.5.6.4). In 'Call releasing' none (6.2.4.7.2 step 1,
+  // 6.2.5.3.5 step 1). The general reception machine's 'U: reception controller' takes the Media Transmission
+  // Notification and Transmission end notify (6.2.5.3.2, 6.2.5.3.4) whatever the basic machines' states.
+  // Exceptions: a Transmission Granted in 'U: has no permission to transmit' (no TS 24.581 procedure, 6.2.4.3.3 is
+  // Void) is the grant of a remotely initiated transmission (TS 23.281 clause 7.7.1.3.7): taken. One in 'U: has
+  // permission to transmit' repeats the grant the participant holds (the grant of an implicit request in a re-INVITE,
+  // TS 24.581 6.2.3 FFS, or of a remotely initiated ambient viewing call, whose answer already granted it): acknowledged
+  // when asked, the state unchanged.
+  if (call.timers) {
+    using transmission::ParticipantState;
+    using transmission::ReceptionState;
+    using transmission::Type;
+    const auto state = call.timers->state();
+    const auto reception = call.timers->reception_state();
+    bool procedure = state != ParticipantState::CallReleasing;
+    switch (packet.type) {
+    case Type::Granted:
+      procedure = state == ParticipantState::PendingRequest || state == ParticipantState::Queued ||
+                  state == ParticipantState::NoPermission || state == ParticipantState::HasPermission;
+      break;
+    case Type::QueuePositionInfo:
+      procedure = state == ParticipantState::PendingRequest || state == ParticipantState::Queued;
+      break;
+    case Type::Rejected: procedure = state == ParticipantState::PendingRequest; break;
+    case Type::Revoked:
+    case Type::EndRequest: procedure = state == ParticipantState::HasPermission; break;
+    case Type::EndResponse: procedure = state == ParticipantState::PendingEnd; break;
+    case Type::CancelRequestNotify: procedure = state == ParticipantState::Queued; break;
+    case Type::ReceiveMediaResponse: procedure = reception == ReceptionState::PendingRequest; break;
+    case Type::ReceptionEndRequest:
+    case Type::ReceptionOverrideNotification: procedure = reception == ReceptionState::HasPermission; break;
+    case Type::ReceptionEndResponse: procedure = reception == ReceptionState::PendingRelease; break;
+    default: break;
+    }
+    if (!procedure) {
+      event("mcvideo_control_discarded", {{"message", static_cast<int>(packet.type)}});
+      return;
+    }
+    call.timers->receive(packet, monotonic_ms());
+  }
   // TS 24.581 clause 6.2 (e.g. 6.2.4.4.6, 6.2.4.6.4, 6.2.4.9.2, 6.2.5.4.5, 6.2.5.5.5), step 1 for every message the
   // server sends with the x bit set (clause 9.2.2.1): a Transmission control Ack (clause 9.2.31) with the Source field
   // '0' (the participant) and the Message Name and Message Type (clauses 9.2.3.18 and 9.2.3.10: the subtype with its
@@ -1368,9 +1424,11 @@ void Client::mcvideo_control_message(const transmission::Packet &packet) {
       call.transmitter_audio_ssrc = read_audio_ssrc(*field);
     if (const auto *field = transmission::find(packet, Field::VideoSsrc))
       call.transmitter_video_ssrc = transmission::read_video_ssrc(*field);
-    call.granted = false;
-    // Step 5: Reception Mode '0' (automatic, TS 24.581 clause 9.2.3.22) gives permission to receive at once;
-    // otherwise the user asks for it (clause 6.2.5.3.3), at once unless mcvideo.auto_receive is false.
+    // Step 7: the general reception machine stays in 'U: reception controller'; the transmission machine has no
+    // procedure for it (clause 6.2.4.1): this client's own permission to transmit, if it has one, is unchanged.
+    // Step 5: Reception Mode '0' (automatic, TS 24.581 clause 9.2.3.22) gives permission to receive at once (the
+    // timers entered 'U: has permission to receive'); otherwise the user asks for it (clause 6.2.5.3.3), at once
+    // unless mcvideo.auto_receive is false.
     const auto *mode = transmission::find(packet, Field::ReceptionMode);
     const bool automatic = mode && transmission::read_reception_mode(*mode);
     call.receiving = automatic;
@@ -1430,6 +1488,8 @@ void Client::mcvideo_control_message(const transmission::Packet &packet) {
     break;
   default: break;
   }
+  // TS 24.581 clause 6.2.5: with transmission control, this client receives in 'U: has permission to receive' only.
+  if (call.timers) call.receiving = call.timers->reception_state() == transmission::ReceptionState::HasPermission;
 }
 
 //------------------------------------------------------------------------------
@@ -1441,6 +1501,15 @@ void Client::mcvideo_video_packet(const Datagram &datagram, bool multicast) {
       !(multicast ? from_server_address(datagram.source, call.remote->address)
                   : sent_by_server(datagram.source, call.remote->address, call.remote->video->port)))
     return;
+  // TS 24.581 clause 6.2.5.1: "If an RTP media packet arrives in a state where there is no specific procedure
+  // specified for the RTP media packets [...] the transmission participant shall discard [...] the RTP media packet";
+  // only 'U: has permission to receive' has one (clause 6.2.5.5.2), and the Media reception end request discards
+  // what follows (clause 6.2.5.5.5 step 4), as does the call release (clause 6.2.5.3.5 step 2). Unicast reception with
+  // transmission control (the timers); video over an MBMS subchannel follows clause 10.
+  if (!multicast && call.timers && call.timers->reception_state() != transmission::ReceptionState::HasPermission) {
+    ++call.rtp_discarded;
+    return;
+  }
   if (mcvideo_duplicate(datagram.bytes, multicast)) return;
   // TS 24.281 clause 4.7.1: SRTP under the GMK, keyed per sender: the user the server names as transmitting.
   // A private call's PCK needs no sender; a group call's GMK is keyed by the sender.
@@ -1556,6 +1625,7 @@ void Client::mcvideo_call_status() {
                             "mcvideo_session_uri",
                             "mcvideo_participants",
                             "mcvideo_receiving",
+                            "mcvideo_rtp_discarded",
                             "mcvideo_reception_notifications",
                             "mcvideo_reception_ends",
                             "mcvideo_transmitter_ssrcs",
@@ -1612,6 +1682,7 @@ void Client::mcvideo_call_status() {
     status_["mcvideo_reject_cause"] = call.revoke_cause;
     status_["mcvideo_session_uri"] = call.session_uri;
     status_["mcvideo_receiving"] = call.receiving;
+    status_["mcvideo_rtp_discarded"] = call.rtp_discarded;
     status_["mcvideo_reception_notifications"] = call.reception_notifications;
     status_["mcvideo_reception_ends"] = call.reception_ends;
     // The SSRCs this client transmits with (TS 24.581 clauses 6.2.4.4.6 step 2 and 14.4).

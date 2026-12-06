@@ -1821,6 +1821,8 @@ private:
     std::unique_ptr<video::Decoder> decoder, reference;
     video::Depacketizer depacketizer;
     unsigned sent = 0, received = 0, undecoded = 0, revocations = 0;
+    // RTP video discarded outside 'U: has permission to receive' (TS 24.581 clauses 6.2.5.1, 6.2.5.5.5 step 4).
+    unsigned rtp_discarded = 0;
     std::optional<unsigned> queue_position; // from Queue Position Info (TS 24.581 clause 9.2.12)
     unsigned queue_cancellations = 0;       // queued requests the server cancelled (TS 24.581 clause 6.2.4.9.6)
     // TS 24.581 clauses 11.1.1 and 11.2.1: the transmission participant's timers T100 to T104 and counters C100 to
