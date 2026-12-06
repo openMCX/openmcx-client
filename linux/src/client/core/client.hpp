@@ -866,6 +866,8 @@ class Client {
 
   EmergencyLocation configured_emergency_location() const;
   std::string emergency_alert_location_xml() const;
+  static std::optional<std::string> emergency_information_report(const location::Reporter &reporter,
+                                                                 location::Service service);
 
   void update_priority(const McpttInfo &info, std::optional<EmergencyLocation> location = {});
 
@@ -1602,9 +1604,10 @@ private:
 
   std::string mcvideo_service_uri() const { return cfg_.at("mcvideo").at("service_uri"); }
 
-  // The selected group: the configured one until a remote change of the selected
-  // group (TS 24.281 clause 9.2.4.2.2) replaces it.
+  // The selected group: the configured one until the user selects another (mcvideo-group, mcvideo_select_group) or a
+  // remote change of the selected group (TS 24.281 clause 9.2.4.2.2) replaces it.
   std::string mcvideo_selected_group_;
+  void mcvideo_select_group(const std::string &group, bool affiliate);
 
   std::string mcvideo_group() const;
 
@@ -1756,6 +1759,8 @@ private:
     // <release-reason> in a BYE.
     std::string ambient_type, ambient_role, release_reason;
     bool may_release = true;
+    // TS 24.281 clause 15.2.1.2 step 8: the ambient viewing INVITE carried Alert-Info "<file:///dev/null>".
+    bool null_alert = false;
     unsigned generation = 0;                   // matches a late INVITE response to this call
     std::string priority = "normal";           // emergency, imminent or normal, as the server last said (clause 4.6)
     // TS 24.281 clauses 6.2.8.3.2 to 6.2.8.3.7: the MCVideo private emergency alert state of a private call ("MVPEA 1:
@@ -1776,6 +1781,9 @@ private:
     MediaDescription local;
     std::optional<MediaDescription> remote;
     std::unique_ptr<UdpSocket> audio, video, control;
+    // The call is over the MCVideo pre-established session (mcvideo/pre_established.cpp): its dialog is a local
+    // identifier ("mcvideo-pre-call-..."), its media are the session's, and its end gives them back to the session.
+    bool over_pre = false;
     // Transmission control that arrives before the SDP answer: with a participating
     // server in the path, the grant of an implicit request (TS 24.581 clause 6.4) can
     // overtake the 200 (OK) the SIP core carries. Held until the answer names its source.
@@ -1883,6 +1891,51 @@ private:
     }
   };
 
+  // ---- MCVideo pre-established session (mcvideo/pre_established.cpp; decision D3 of the TS 24.281 step 6) ----
+  // TS 24.281 defines the calls over a pre-established session (clauses 6.2.5.2, 15.2.2, 22.2.x.2) but not the session
+  // itself (clause 22.2.2.2 Editor's Note) nor its media plane call control (clauses 15.2.2.1 and 15.2.2.5 Editor's
+  // Notes, TS 24.581 has none): the session is set up as TS 24.379 clause 8.2.1 does it, with the MCVideo ICSI and the
+  // MCVideo media of TS 24.281 clause 6.2.1, on ports of its own (mcvideo.pre_established.media; by default the call
+  // ports + 10), so that on-demand calls go on beside it. A call over it takes its sockets and negotiated media (the
+  // MCVideo call in mcvideo_call_, McvideoCall::over_pre) and gives them back at its end. The call is established when
+  // the final 2xx to its REFER comes (the participating function answers the REFER once the controlling function has
+  // answered the call, TS 24.281 clause 22.3.2.2.1 2xx steps; the Contact of that 2xx is the MCVideo session identity,
+  // as the 2xx of an on-demand call's INVITE gives it) and ends on the 2xx to the REFER "BYE" of clause 6.2.5.2 or on
+  // a SIP INFO with a <release-reason> in the session's dialog (clause 15.2.2.4).
+  struct McvideoPreSession {
+    std::string dialog, uri, state = "establishing"; // "establishing", "established", "releasing"
+    MediaDescription local;
+    std::optional<MediaDescription> remote;
+    std::unique_ptr<UdpSocket> audio, video, control; // none while a call holds them
+    std::string replaced_by; // the dialog of an INVITE with Replaces naming the session (TS 24.281 6.2.3.1.1 9))
+  };
+  std::unique_ptr<McvideoPreSession> mcvideo_pre_;
+  [[nodiscard]] Json mcvideo_pre_ports() const;
+  [[nodiscard]] std::string mcvideo_pre_target() const;
+  // "mcvideo-pre-establish" / "mcvideo-pre-release".
+  void mcvideo_pre_establish();
+  void mcvideo_pre_release();
+  [[nodiscard]] bool mcvideo_pre_usable() const;
+  bool mcvideo_pre_state(std::string_view dialog, SipCallState state);
+  bool mcvideo_pre_media(std::string_view dialog, const MediaDescription &media);
+  // A request in the session's dialog (TS 24.281 clauses 15.2.2.4, 22.2.2.2.1 re-INVITE, 22.2.2.2.2); none when not.
+  std::optional<SipResponse> mcvideo_pre_request(const SipMessage &message);
+  // The new call in mcvideo_call_ takes the session's media (its sockets, local and remote media).
+  void mcvideo_pre_take_media(McvideoCall &call);
+  void mcvideo_pre_return_media(McvideoCall &call);
+  // TS 24.281 clause 15.2.2.1: an ambient viewing call over the session; clauses 22.2.2.2.1 and 22.2.5.2.1: an ad hoc
+  // group call over it (from a list, criteria, or rejoined by its session identity).
+  void mcvideo_pre_ambient_call(const std::string &target, const std::string &type);
+  void mcvideo_pre_adhoc_refer(const std::vector<std::string> &targets, const std::string &criteria,
+                               const McpttInfo &info, const std::vector<SipHeader> &priority_headers,
+                               const std::string &rejoin_uri);
+  void mcvideo_pre_refer_answered(unsigned generation, const SipResponse &response);
+  // TS 24.281 clause 6.2.5.2 (release; clause 15.2.2.3 for an ambient viewing call; clause 22.2.3.2.1 with the Reason
+  // for the release of an ad hoc group session for all) and clause 22.2.4.2.1 (leave): the REFER "BYE".
+  void mcvideo_pre_release_call(const std::string &reason, bool release_for_all);
+  void mcvideo_pre_status();
+  std::vector<SipHeader> mcvideo_pre_refer_headers(std::vector<SipHeader> headers) const;
+
   Json mcvideo_last_call_;
   // Conference subscriptions of ended calls: their final NOTIFY is still answered 200.
   std::set<std::string> mcvideo_retired_subscriptions_;
@@ -1906,8 +1959,9 @@ private:
   // Emergency alerts (TS 24.281 clause 11.2): this user's, and those received by origin.
   bool mcvideo_alerting_ = false;
   Json mcvideo_alerts_ = Json::object(), mcvideo_alert_result_;
-  // The MCVideo emergency alert state of an alert sent with an emergency group call (TS 24.281 annex G.5): 1 "MVEA 1:
-  // no-alert", 2 "MVEA 2: emergency-alert-confirm-pending", 3 "MVEA 3: emergency-alert-initiated".
+  // The MCVideo emergency alert state (TS 24.281 annex G.5) of this user's emergency alert, sent with an emergency
+  // group call or alone (clause 11.2.1): 1 "MVEA 1: no-alert", 2 "MVEA 2: emergency-alert-confirm-pending", 3 "MVEA 3:
+  // emergency-alert-initiated", 4 "MVEA 4: Emergency-alert-cancel-pending"; mcvideo_alerting_ is true in 3 and 4.
   int mcvideo_group_alert_state_ = 1;
   // The generation of the emergency group call whose INVITE carried that alert: its final response sets the state
   // even when the failed INVITE's dialog has ended the call first (SipCallState::disconnected comes first).
@@ -1950,19 +2004,69 @@ private:
   // after the final response to a re-INVITE of the private call.
   void mcvideo_private_alert_answer(const SipResponse &response, bool upgrade, bool alert_requested, bool third_party);
 
-  void mcvideo_alert(bool enabled);
+  // TS 24.281 clauses 11.2.1.1 and 11.2.1.2: the user's emergency alert or its cancellation; a cancellation of another
+  // user's alert ([originated_by]), on [group] (the selected group when empty), with the group's in-progress emergency
+  // state ([cancel_emergency]).
+  void mcvideo_alert(bool enabled, const std::string &originated_by = {}, const std::string &group = {},
+                     bool cancel_emergency = false);
+  // The <originated-by> of the last emergency alert (cancellation) MESSAGE sent (empty: none, this user's own alert).
+  std::string mcvideo_alert_sent_originated_by_;
 
   // TS 24.281 clause 9.2.5.2 (annex G.7): the MCVideo imminent peril group state of each group with one known
-  // ("MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending"), from the imminent peril indications
-  // received and this user's cancellations.
+  // ("MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending", "MVIG 4: confirm-pending"), from the
+  // imminent peril indications received and this user's requests and cancellations.
   Json mcvideo_imminent_groups_ = Json::object();
   void mcvideo_set_imminent_state(const std::string &group, int state);
+  // TS 24.281 annex G.3, G.4 and G.8: per MCVideo group, the MCVideo emergency group state (MVEG, "MVEG 1:
+  // no-emergency" to "MVEG 4: confirm-pending"), the MCVideo emergency group call state (MVEGC 1 to 3) and the MCVideo
+  // imminent peril group call state (MVIGC 1 to 3), in the status document (mcvideo_emergency_groups,
+  // mcvideo_emergency_group_calls, mcvideo_imminent_group_calls); a group without an entry is in the initial state 1.
+  // The MCVideo imminent peril group state (annex G.7, MVIG 1 to 4) is mcvideo_imminent_groups_ above.
+  enum class McvideoGroupState { mveg, mvegc, mvig, mvigc };
+  Json mcvideo_emergency_groups_ = Json::object(), mcvideo_emergency_group_calls_ = Json::object(),
+       mcvideo_imminent_group_calls_ = Json::object();
+  int mcvideo_group_state(McvideoGroupState which, const std::string &group) const;
+  void mcvideo_set_group_state(McvideoGroupState which, const std::string &group, int state);
+  // TS 24.281 annex G.10 and G.11: the MCVideo emergency private priority state (MVEPP 1 to 4) and the MCVideo
+  // emergency private call state (MVEPC 1 to 3) of the current (or last) private call, in the status document
+  // (mcvideo_private_priority_state, mcvideo_private_call_state); a new private call starts in state 1.
+  int mcvideo_mvepp_ = 1, mcvideo_mvepc_ = 1;
+  void mcvideo_set_private_priority_state(int state);
+  void mcvideo_set_private_call_state(int state);
+  // The group or private call request whose final response is outstanding (clauses 6.2.8.1.4, 6.2.8.1.5, 6.2.8.3.4,
+  // 6.2.8.3.5): its generation and its group (empty: a private call); the call may have ended before the response.
+  unsigned mcvideo_priority_generation_ = 0;
+  std::string mcvideo_priority_group_;
+  // TS 24.281 clauses 6.2.8.1.4 / 6.2.8.1.5 (from clauses 9.2.1.2.1.1, 9.2.1.2.1.3, 9.2.2.2.1.1, 9.2.2.2.1.4): the
+  // final response to a request for a group call on [group] while its MVEGC or MVIGC is requested or granted.
+  void mcvideo_group_priority_answer(const std::string &group, const SipResponse &response);
+  // TS 24.281 clauses 6.2.8.3.4 / 6.2.8.3.5 (from clauses 10.2.2.2.1, 10.2.2.2.5): the final response to a request for
+  // an MCVideo emergency private call.
+  void mcvideo_private_priority_answer(const SipResponse &response);
+  // TS 24.281 clauses 9.2.1.2.1.2, 9.2.1.2.1.6, 9.2.2.2.1.2, 9.2.2.2.1.6 (group) and 10.2.2.2.2, 10.2.2.2.3 (private
+  // call): the priority states set by the indications of a received INVITE or re-INVITE of the MCVideo call.
+  void mcvideo_invited_priority(const McpttInfo &info);
+  // TS 24.281 clause 6.2.8.1.13: a SIP INFO request in the dialog of a priority group call.
+  void mcvideo_group_priority_info(const McpttInfo &info);
+  // TS 24.281 clauses 6.2.8.1.17 and 6.2.8.1.18: the user releases a priority group or private call in progress or
+  // being established.
+  void mcvideo_priority_released();
+  // The call's priority (emergency, imminent peril or normal) as a received request indicates it (the Transmission
+  // Indicator, TS 24.581), without the state changes of mcvideo_invited_priority.
+  void mcvideo_note_call_priority(const McpttInfo &info);
+  // TS 24.281 clauses 11.2.1.2 (the <alert-ind-rcvd> receipt of this client's emergency alert or its cancellation)
+  // and 11.2.1.3 (an emergency notification about a group): the MCVideo emergency alert state and the group states.
+  void mcvideo_alert_notification(const McpttInfo &info);
+  // The MCVideo emergency alert state before an in-progress emergency group state cancellation (TS 24.281 clauses
+  // 9.2.1.2.1.4 and 9.2.2.2.1.3, 4xx step 3: it reverts to it).
+  int mcvideo_group_alert_before_ = 1;
   // TS 24.281 annex G.14, G.15, G.17 and G.18: per ad hoc group this client takes part in, the MCVideo emergency
   // adhoc group state (MVEAG), imminent peril adhoc group state (MVIAG) and the call states MVEAGC and MVIAGC, set by
   // clause 22.2.2.1.2 steps 4 and 5 (and clauses 6.2.8.1.24, 6.2.8.1.25 for an ongoing call and its release).
   Json mcvideo_adhoc_groups_ = Json::object();
   void mcvideo_adhoc_priority(const McpttInfo &info);
   void mcvideo_adhoc_released(const std::string &group);
+  Json &mcvideo_adhoc_states(const std::string &group);
   // TS 24.281 clause 22.2.7.1: the notifications of ad hoc group call redirection received (shown to the user).
   Json mcvideo_adhoc_redirections_ = Json::array();
   // TS 24.281 clause 9.2.5.2.1: cancel the in-progress imminent peril state of a group without an ongoing call
@@ -1975,7 +2079,9 @@ private:
 
   void mcvideo_invite_answered(unsigned generation, const SipResponse &response);
 
-  McvideoCall new_mcvideo_call();
+  // ports: the "audio_port", "video_port" and "control_port" to bind; mcvideo.media when none (the pre-established
+  // session's own: mcvideo_pre_ports).
+  McvideoCall new_mcvideo_call(const Json *ports = nullptr);
   // TS 24.581 clauses 14.2.4 and 14.5: the SDP offer of the call's initial INVITE (call.local with "mc_granted" when a
   // grant in the 200 (OK) is acceptable); sets call.offered_granted.
   MediaDescription mcvideo_initial_offer(McvideoCall &call) const;
@@ -2045,6 +2151,30 @@ private:
   std::set<std::string> mcvideo_aliases_by_location_;
   void mcvideo_alias_location(const location::Point &position);
 
+  // MCVideo rules based affiliation (mcvideo/location_rules.cpp): TS 24.281 clause 8.2.1.7.2 (the user profile's
+  // affiliation rules, evaluated on a functional alias change, clause 20.2.1.3, and on the position for their location
+  // criteria), clause 8.2.1.7.3 (the group documents' geographic areas) and clause 8.2.1.2 (the manual de-affiliation
+  // lock). Where the client was in each rule's areas at the last position (none before the first), the last position,
+  // the areas of the MCVideo group documents read, the groups left for being outside their mandatory area, and those a
+  // rule affiliated.
+  McpttProfileRules mcvideo_location_rules_;
+  std::map<std::string, bool> mcvideo_rule_area_inside_;
+  std::optional<location::Point> mcvideo_last_position_;
+  std::map<std::string, GroupGeographicAreas> mcvideo_group_areas_;
+  std::set<std::string> mcvideo_area_left_groups_, mcvideo_rule_affiliated_groups_;
+  void take_mcvideo_profile_rules(const std::string &profile);
+  bool mcvideo_rule_area_crossed(const std::string &key, const std::vector<location::Area> &areas, bool entry,
+                                 double lat, double lon);
+  void mcvideo_location_rules(const location::Point &position);
+  bool mcvideo_rule_aliases_met(const McpttAffiliationRule &rule) const;
+  void mcvideo_rules_aliases_changed(const std::set<std::string> &before);
+  void mcvideo_aliases_changed(const std::set<std::string> &before);
+  void mcvideo_apply_affiliation_rules(const std::map<std::string, std::pair<bool, bool>> &fulfilled,
+                                       const char *trigger);
+  bool mcvideo_affiliation_allowed_here(const std::string &group) const;
+  void mcvideo_group_areas();
+  void mcvideo_check_manual_deaffiliation(const std::vector<std::string> &groups);
+
   // TS 24.281 clause 20.2.1.3: status determination subscriptions, by dialog: the alias followed, or
   // empty for this user's own aliases. mcvideo_alias_users holds, per alias, the users
   // the last per-functional alias NOTIFY named; mcvideo_fa_notified the last p-id-fa.
@@ -2083,6 +2213,8 @@ private:
   std::string mcvideo_location_request_;
 
   bool mcvideo_location_emergency() const;
+  bool mcvideo_emergency_alert_location_available() const;
+  std::string mcvideo_emergency_alert_location_xml() const;
 
   void mcvideo_send_location_report(location::Report report);
 
@@ -2151,6 +2283,11 @@ private:
                           const std::string &priority = {}, const std::string &rejoin_uri = {});
 
   void mcvideo_ambient_call(const std::string &target, const std::string &type);
+  // TS 24.281 clauses 15.2.1.1 p6 3), 15.2.1.2 8), 15.2.1.3 p3 2) and 15.2.1.4 p2 2): whether the MCVideo call is an
+  // ambient viewing call this user gets no indication of (the viewed-to user, or an INVITE with Alert-Info
+  // "<file:///dev/null>"); its call events are then reported as "mcvideo_ambient_<kind>", not as user indications.
+  bool mcvideo_ambient_hidden() const;
+  void mcvideo_call_event(std::string_view kind, const Json &detail = Json::object());
 
   static bool ambient_release_capability(const std::vector<SipHeader> &headers);
 

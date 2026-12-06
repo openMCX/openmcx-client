@@ -163,7 +163,7 @@ void test_mcvideo_alert_on_preconfigured_group() {
   auto c = mcvideo_client(true);
   const bool was_refused = refused([&] { c->mcvideo_alert(true); });
   check(mcx::fake_sip::count("MESSAGE") == 0 && !c->mcvideo_alerting_ && !c->mcvideo_emergency_state_,
-        "TS 24.281 11.2.1.1 p1 2): preconfigured-group-use-only \"true\": the remainder skipped, no alert MESSAGE");
+        "TS 24.281 11.2.1.1 p2 2): preconfigured-group-use-only \"true\": the remainder skipped, no alert MESSAGE");
   check(was_refused && told(*c, vgroup),
         "TS 24.281 11.2.1.1 p1 1): the user is told that alerts are not allowed on the indicated group");
 

@@ -93,7 +93,11 @@ void Client::mcvideo_functional_alias(const std::string &action, const std::vect
                       for (const auto &alias : aliases) mcvideo_takeover_wanted_.erase(alias);
                     const bool followed = std::any_of(mcvideo_alias_dialogs_.begin(), mcvideo_alias_dialogs_.end(),
                                                       [](const auto &dialog) { return dialog.second.empty(); });
-                    if (response.status_code == 200 && !followed) mcvideo_aliases_ = mcvideo_aliases_standing_ = wanted;
+                    if (response.status_code == 200 && !followed) {
+                      const auto before = mcvideo_aliases_;
+                      mcvideo_aliases_ = mcvideo_aliases_standing_ = wanted;
+                      mcvideo_aliases_changed(before); // TS 24.281 clause 8.2.1.7.2 (mcvideo/location_rules.cpp)
+                    }
                     if ((response.status_code != 200 || !followed) && mcvideo_alias_publish_open_ == pid)
                       mcvideo_alias_publish_open_.clear();
                     event("mcvideo_functional_alias_result", mcvideo_fa_result_);
@@ -221,7 +225,11 @@ SipResponse Client::mcvideo_alias_notify(const SipMessage &message) {
           possible.insert(entry.alias);
         if (entry.status == "activated" || entry.status == "activating") standing.insert(entry.alias);
       }
+      const auto before = mcvideo_aliases_;
       mcvideo_aliases_ = active;
+      // TS 24.281 clause 20.2.1.3: a functional alias activation or deactivation detected: clause 8.2.1.7
+      // (mcvideo/location_rules.cpp).
+      mcvideo_aliases_changed(before);
       mcvideo_aliases_standing_ = standing;
       mcvideo_takeover_possible_ = possible;
       mcvideo_alias_status_known_ = true;

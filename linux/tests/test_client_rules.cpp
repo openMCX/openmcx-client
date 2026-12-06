@@ -495,7 +495,8 @@ void test_call_key_group() {
 void test_adhoc_security() {
   using mcx::client_rules::adhoc_key_group;
   using mcx::client_rules::mcvideo_adhoc_security_groups;
-  check(adhoc_key_group("sip:adhoc-security@x", "") == "sip:adhoc-security@x", "the received preconfigured group");
+  check(adhoc_key_group("sip:adhoc-security@x", "") == "sip:adhoc-security@x",
+        "TS 24.281 22.2.2.1.1 p3 3): the security information of the received preconfigured group");
   check(adhoc_key_group(" sip:adhoc-security@x\n", "") == "sip:adhoc-security@x", "surrounding white space dropped");
   check(adhoc_key_group("sip:new@x", "sip:old@x") == "sip:new@x", "a newly received group replaces the kept one");
   check(adhoc_key_group("", "sip:old@x") == "sip:old@x", "a re-INVITE without the element keeps the call's group");

@@ -189,15 +189,23 @@ std::optional<EmergencyLocation> Client::message_location(const SipMessage &mess
 // indicated by the <EmergencyLocationInformation> element" (the elements it asks for, of what the UE knows) and ii)
 // skip the rest; d) without one, i) a <CurrentCoordinate> (configured_emergency_location).
 std::string Client::emergency_alert_location_xml() const {
-  if (location_.configured() && location_.configuration().emergency) {
-    auto reporter = location_;
-    reporter.set_emergency(true);
-    auto report = reporter.current();
-    report.emergency = true;
-    report.location.timestamp = utc_timestamp();
-    return location::to_xml(report, location::Service::Mcptt);
-  }
+  if (auto report = emergency_information_report(location_, location::Service::Mcptt)) return *report;
   return emergency_location_xml(configured_emergency_location());
+}
+
+//------------------------------------------------------------------------------
+// Helper: TS 24.379 clause 6.2.9.1 2) c) (and TS 24.281 clause 6.2.9.1 p2 2) for MCVideo): with an
+// <EmergencyLocationInformation> in the location reporting configuration [reporter] holds, the Emergency <Report>
+// whose <CurrentLocation> carries the elements it asks for, of what the UE knows; nothing without one.
+std::optional<std::string> Client::emergency_information_report(const location::Reporter &reporter,
+                                                                location::Service service) {
+  if (!reporter.configured() || !reporter.configuration().emergency) return std::nullopt;
+  auto emergency = reporter;
+  emergency.set_emergency(true);
+  auto report = emergency.current();
+  report.emergency = true;
+  report.location.timestamp = utc_timestamp();
+  return location::to_xml(report, service);
 }
 
 //------------------------------------------------------------------------------

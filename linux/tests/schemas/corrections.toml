@@ -23,3 +23,21 @@ defect = """The element declaration <functional-alias> carries use="optional". "
 correction = 'use="optional" removed (an element child of <entry> is optional through the RFC 4826 wildcard anyway).'
 old = '''<xs:element name="functional-alias" type="xs:anyURI" use="optional"/>'''
 new = '''<xs:element name="functional-alias" type="xs:anyURI"/>'''
+
+[[correction]]
+id = "XSD-7"
+file = "24.281/F.1.2.xsd"
+clause = "TS 24.281 V19.6.0 F.1.2"
+defect = """The schema imports the namespace urn:3gpp:ns:mcvideoGKTP:1.0 (prefix mvgktp) and types <MKFC-GKTPs> as \
+mvgktp:singleTypeGKTPsType, but no specification defines that namespace: the GKTP schema is TS 24.481 7.7.4.2, \
+namespace urn:3gpp:ns:mcpttGKTP:1.0, which TS 24.379 F.1.2 imports for the same element. The type cannot be \
+resolved, so the schema does not compile. TS 37.579-5 V19.1.0 annex D.1 NOTE 3 makes the same assumption."""
+correction = "The mvgktp prefix and the import are bound to urn:3gpp:ns:mcpttGKTP:1.0 (TS 24.481 7.7.4.2)."
+old = '''  xmlns:mvgktp="urn:3gpp:ns:mcvideoGKTP:1.0">
+
+  <xs:import namespace="http://www.w3.org/2001/04/xmlenc#"/>
+  <xs:import namespace="urn:3gpp:ns:mcvideoGKTP:1.0"/>'''
+new = '''  xmlns:mvgktp="urn:3gpp:ns:mcpttGKTP:1.0">
+
+  <xs:import namespace="http://www.w3.org/2001/04/xmlenc#"/>
+  <xs:import namespace="urn:3gpp:ns:mcpttGKTP:1.0"/>'''

@@ -39,9 +39,13 @@ std::vector<SipHeader> Client::service_message_headers(const ServiceProfile &ser
 //      "group-selection-change-request", and the targeted user in a resource-lists body (RFC 5366);
 //   3), 4) to the PSI of the participating function. A 4xx-6xx answer is the failure of the request (its status and
 //      warning in the result).
-// Deviation for MCVideo: steps 1 and 1A are left to the server, which refuses with 403 and warning 155 or 167 (TS
-// 24.281 clause 9.2.4.3.1 step 3a, 9.2.4.4 step 2A); the lab checks those refusals (mcvideo_group_selection
-// MV-SG-04, MV-SG-06), which a client-side check would hide.
+//   MCVideo (TS 24.281 clause 9.2.4.2.1): 1) with the MCVideo user profile read, a targeted user missing from its
+//      <RemoteGroupSelectionURIList>, or no such list with an <entry>: the user is told (a), mcvideo_not_authorised)
+//      and the rest is skipped (b)); 1A) a group whose document carries <preconfigured-group-use-only> "true": the
+//      user is told that calls are not allowed (a), mcvideo_call_not_allowed) and the remainder is skipped (b)).
+//      mcvideo.enforce_profile_ruleset false (default true) leaves both to the server, which refuses with 403 and
+//      warning 155 or 167 (TS 24.281 clauses 9.2.4.3.1 step 3a, 9.2.4.4 step 2A): a test hook for the server's
+//      refusals (mcvideo_group_selection MV-SG-04, MV-SG-06), not the client's conformant behaviour.
 void Client::select_remote(const ServiceProfile &service, const std::string &target, const std::string &group) {
   if (!service_authorized(service))
     throw std::runtime_error(std::string("group selection change requires ") + service.label + " service authorisation");
@@ -56,6 +60,33 @@ void Client::select_remote(const ServiceProfile &service, const std::string &tar
                                   {{"Authorization", bearer()}});
     if (document.status == 200 && group_preconfigured_use_only(document.body))
       throw std::runtime_error("calls are not allowed on the preconfigured group");
+  } else if (cfg_.value("mcvideo", Json::object()).value("enforce_profile_ruleset", true)) {
+    // TS 24.281 clause 9.2.4.2.1 1) a) and b): no <RemoteGroupSelectionURIList> with the target among its <entry>
+    // elements: "a) should indicate [...] that they are not authorised [...]; and b) shall skip the rest of the steps".
+    if (mcvideo_profile_.contains("user_id")) {
+      const auto allowed = mcvideo_profile_.value("remote_selection_targets", Json::array());
+      if (std::find(allowed.begin(), allowed.end(), target) == allowed.end()) {
+        const Json refusal = {{"action", "RemoteGroupSelectionURIList"},
+                              {"request", "group selection change"},
+                              {"target", target}};
+        status_["mcvideo_not_authorised"] = refusal;
+        event("mcvideo_not_authorised", refusal);
+        throw std::runtime_error("not authorised to change the selected group of " + target);
+      }
+    }
+    // TS 24.281 clause 9.2.4.2.1 1A): the group document (served to members only; one that cannot be read leaves the
+    // decision to the server, 167) with <preconfigured-group-use-only> "true": "a) should indicate to the MCVideo user
+    // that calls are not allowed on the specific MCVideo group; and b) shall skip the remainder of this procedure".
+    bool allowed = true;
+    try {
+      allowed = calls_allowed_on(group);
+    } catch (const std::exception &) {
+    }
+    if (!allowed) {
+      event("mcvideo_call_not_allowed", {{"group", group}, {"reason", "preconfigured-group-use-only"}});
+      status_["mcvideo_call_not_allowed"] = group;
+      throw std::runtime_error("calls are not allowed on the preconfigured group");
+    }
   }
   McpttInfo info;
   info.request_uri = group;

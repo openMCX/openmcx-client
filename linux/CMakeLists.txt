@@ -55,6 +55,7 @@ add_executable(mcx-client
     src/client/mcvideo/functional_alias.cpp
     src/client/mcptt/location_rules.cpp
     src/client/mcdata/location_rules.cpp
+    src/client/mcvideo/location_rules.cpp
     src/client/mcvideo/group_selection.cpp
     src/client/mcvideo/live_video.cpp
     src/client/mcvideo/location.cpp
@@ -62,6 +63,7 @@ add_executable(mcx-client
     src/client/mcvideo/settings_affiliation.cpp
     src/client/mcvideo/session.cpp
     src/client/mcvideo/multicast.cpp
+    src/client/mcvideo/pre_established.cpp
     # mcdata
     src/client/mcdata/alert.cpp
     src/client/mcdata/dispatch.cpp
@@ -174,3 +176,36 @@ target_compile_options(test_alert_preconfigured PRIVATE -Wall -Wextra -Wpedantic
 target_link_libraries(test_alert_preconfigured PRIVATE mcx_client_under_test mcx_sip_without_engine
     mcx_client_under_test Threads::Threads)
 add_test(NAME alert_preconfigured COMMAND test_alert_preconfigured)
+# The MCVideo client's priority states (TS 24.281 annex G: MVEG, MVEGC, MVIG, MVIGC, MVEPP, MVEPC, MVEA, MVPEA, the ad
+# hoc group states and AH-MEA) and the procedures that set and read them (clauses 6.2.8, 9.2, 10.2.2.2, 11.2.1, 12.1A.1,
+# 22.2.2.1.2).
+add_executable(test_mcvideo_states tests/test_mcvideo_states.cpp)
+target_compile_options(test_mcvideo_states PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_states PRIVATE mcx_client_under_test mcx_sip_without_engine mcx_client_under_test
+    Threads::Threads)
+add_test(NAME mcvideo_states COMMAND test_mcvideo_states)
+set_tests_properties(mcvideo_states PROPERTIES SKIP_RETURN_CODE 77)
+# TS 24.281 MCVideo call and request procedures that are not about the priority states: the profile rights checked
+# before sending (clauses 15.2.1.1, 20.4.2.1), the remote change of the selected group (9.2.4.2.1 steps 1) and 1A)),
+# the busy rejection (9.2.1.2.1.2, 9.2.2.2.1.6, 15.2.1.2), Priv-Answer-Mode "Manual" (10.2.2.2.2), the functional
+# alias in the alerts (11.2.1, 12.1A.1) and the hidden ambient viewing call of the viewed-to user (15.2.1).
+add_executable(test_mcvideo_calls tests/test_mcvideo_calls.cpp)
+target_compile_options(test_mcvideo_calls PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_calls PRIVATE mcx_client_under_test mcx_sip_without_engine mcx_client_under_test
+    Threads::Threads)
+add_test(NAME mcvideo_calls COMMAND test_mcvideo_calls)
+# TS 24.281 (MCVideo): the client's stored data, caches, timers and key handling of the internal rows of
+# docs/mcvideo/TRIAGE_24281.csv (location, functional alias, regroups, settings, affiliation, group dynamic data,
+# remote group selection, alert states, ambient viewing, MIKEY-SAKKE).
+add_executable(test_mcvideo_internal tests/test_mcvideo_internal.cpp)
+target_compile_options(test_mcvideo_internal PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_internal PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcvideo_internal COMMAND test_mcvideo_internal)
+# TS 24.281 calls over the MCVideo pre-established session (clauses 6.2.3.1.1 6) and 9), 6.2.5.2, 6.2.8.1.24, 15.2.2,
+# 22.2.2.2, 22.2.3.2.1, 22.2.4.2.1, 22.2.5.2.1; mcvideo/pre_established.cpp).
+add_executable(test_mcvideo_presession tests/test_mcvideo_presession.cpp)
+target_compile_options(test_mcvideo_presession PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcvideo_presession PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcvideo_presession COMMAND test_mcvideo_presession)

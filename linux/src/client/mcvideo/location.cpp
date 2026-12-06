@@ -20,6 +20,8 @@ void Client::mcvideo_adhoc_alert(const std::string &arguments) {
   if (arguments.starts_with("modify ")) return mcvideo_adhoc_alert_modify(arguments.substr(7));
   McpttInfo info;
   info.client_id = client_id();
+  // TS 24.281 clauses 12.1A.1.1 p4 4) d) and 12.1A.1.2 p4 4) d): the functional alias in use, if any.
+  info.functional_alias = mcvideo_presented_alias();
   const bool cancel = arguments == "cancel";
   // TS 24.281 clause 6.2.8.1.27: the user's authorisation for the ad hoc group emergency alert or its cancellation.
   require_mcvideo_profile(cancel ? "allow-cancel-adhoc-group-emergency-alert" : "allow-activate-adhoc-group-emergency-alert",
@@ -37,9 +39,9 @@ void Client::mcvideo_adhoc_alert(const std::string &arguments) {
     mcvideo_ah_mea_ = 2;
   }
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
-  if (!cancel && cfg_.at("mcptt").contains("emergency_location"))
-    parts.push_back(
-        {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+  // TS 24.281 clause 12.1A.1.1 p4 5): the location information of clause 6.2.9.1.
+  if (!cancel && mcvideo_emergency_alert_location_available())
+    parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
   const auto boundary = "mcx-" + random_id();
   mcvideo_adhoc_alert_result_ = {{"cancel", cancel}, {"status", 0}, {"warning", ""}};
   const auto [type, body] = message_body(parts, boundary); // one part as it is, several as multipart/mixed
@@ -86,9 +88,8 @@ void Client::mcvideo_adhoc_alert_modify(const std::string &criteria) {
   info.functional_alias = mcvideo_presented_alias();   // step 4 c) iii)
   info.participant_criteria = criteria;                // step 4 c) v)
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
-  if (cfg_.at("mcptt").contains("emergency_location")) // step 5
-    parts.push_back(
-        {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+  if (mcvideo_emergency_alert_location_available()) // step 5: the location information of clause 6.2.9.1
+    parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
   const auto [type, body] = message_body(parts, "mcx-" + random_id());
   sip_.request("MESSAGE", mcvideo_service_uri(), type, body, mcvideo_call_headers(),
                [this, criteria](const SipResponse &response) {
@@ -98,6 +99,28 @@ void Client::mcvideo_adhoc_alert_modify(const std::string &criteria) {
                                                 {"warning", std::string(get_header(response.headers, "Warning"))}};
                });
   event("mcvideo_adhoc_alert_modify_requested", {{"group", mcvideo_adhoc_alert_group_}, {"criteria", criteria}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.2.9.1, the location information included with an emergency alert (clauses 11.2.1.1 p4 5) and 6),
+// 6.2.8.1.1, 6.2.8.3.2 3) b), 12.1A.1.1 p4 5), 12.1A.1.4 p2 5)): "1) shall include an
+// application/vnd.3gpp.location-info+xml MIME body as specified in Annex F.3 with a <Report> element [...]; and 2)
+// shall include in the <Report> element the specific location information configured for the specified location
+// trigger". The emergency alert's location information is the <EmergencyLocationInformation> of the location
+// reporting configuration (annex F.3.3, clause 18.3.2): the <CurrentLocation> carries the elements it asks for, of what
+// the UE knows (the MCPTT client's rule, TS 24.379 clause 6.2.9.1 2) c)). Without one, the Emergency <Report> with the
+// <CurrentCoordinate> of the emergency location (configured_emergency_location; it throws when there is none).
+std::string Client::mcvideo_emergency_alert_location_xml() const {
+  if (auto report = emergency_information_report(mcvideo_location_, location::Service::Mcvideo)) return *report;
+  return service_location_xml(configured_emergency_location(), mcvideo_service);
+}
+
+//------------------------------------------------------------------------------
+// Helper: whether the ad hoc group emergency alert has a location to include: the <EmergencyLocationInformation> of a
+// received location reporting configuration, or a configured emergency location.
+bool Client::mcvideo_emergency_alert_location_available() const {
+  return (mcvideo_location_.configured() && mcvideo_location_.configuration().emergency) ||
+         cfg_.at("mcptt").contains("emergency_location");
 }
 
 //------------------------------------------------------------------------------

@@ -48,6 +48,8 @@ SipResponse Client::incoming_clear(const SipMessage &message) {
     if (auto answer = pre_session_request(message)) return *answer;
     // TS 24.282 clauses 9.2.5, 18.3.3.1.2 and 18.3.4.1.2: requests in the MCData pre-established session's dialog.
     if (auto answer = mcdata_pre_request(message)) return *answer;
+    // TS 24.281 clauses 15.2.2.4, 22.2.2.2.1 and 22.2.2.2.2: requests in the MCVideo pre-established session's dialog.
+    if (auto answer = mcvideo_pre_request(message)) return *answer;
     if (message.method == "MESSAGE") return incoming_clear_message(message);
     if (message.method == "INFO") return incoming_clear_info(message);
     if (message.method == "NOTIFY") return incoming_clear_notify(message);
@@ -433,7 +435,12 @@ SipResponse Client::mcvideo_call_info(const SipMessage &message) {
   if (mcvideo_call_->type == "private" && get_header(message.headers, "Info-Package") == "g.3gpp.mcvideo-info" &&
       (info.alert || info.emergency || info.imminent_peril))
     mcvideo_private_alert_info(info);
-  mcvideo_note_priority(info);
+  // TS 24.281 clause 6.2.8.1.13: the same INFO in the dialog of a priority group call (prearranged or chat).
+  if ((mcvideo_call_->type == "prearranged" || mcvideo_call_->type == "chat") &&
+      get_header(message.headers, "Info-Package") == "g.3gpp.mcvideo-info" &&
+      (info.alert || info.emergency || info.imminent_peril))
+    mcvideo_group_priority_info(info);
+  mcvideo_note_call_priority(info);
   return response;
 }
 

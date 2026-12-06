@@ -149,7 +149,23 @@ void Client::mcvideo_adhoc_call(const std::vector<std::string> &targets, const s
     call.priority_requested = priority;
     status_["mcvideo_adhoc_priority_state"] = priority == "emergency" ? "MVEAGC 2: emergency-call-requested"
                                                                       : "MVIAGC 2: imminent-peril-call-requested";
+    // The ad hoc group's states (annex G.14, G.17; under the empty identity until the 2xx names the group, a re-join
+    // names it now): clause 6.2.8.1.19 1) the MCVideo emergency state set if clear, 3) "MVEAGC 2", 4) "MVEAG 4:
+    // confirm-pending"; clause 6.2.8.1.23 1) (from "MVIAGC 1" and "MVEAG 1") b) "MVIAGC 2", c) "MVIAG 4:
+    // confirm-pending".
+    auto &states = mcvideo_adhoc_states(call.group);
+    if (priority == "emergency") {
+      mcvideo_set_emergency_state(true, "emergency ad hoc group call");
+      states["emergency_call"] = "MVEAGC 2: emergency-call-requested";
+      states["emergency"] = "MVEAG 4: confirm-pending";
+    } else if (states["imminent_call"] == "MVIAGC 1: imminent-peril-gc-capable" &&
+               states["emergency"] == "MVEAG 1: no-emergency") {
+      states["imminent_call"] = "MVIAGC 2: imminent-peril-call-requested";
+      states["imminent"] = "MVIAG 4: confirm-pending";
+    }
   }
+  // TS 24.281 clauses 22.2.2.2.1 and 22.2.5.2.1: within an established pre-established session, by REFER.
+  if (mcvideo_pre_usable()) return mcvideo_pre_adhoc_refer(targets, criteria, info, headers, rejoin_uri);
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
   if (!targets.empty()) parts.push_back({resource_lists_mime, resource_list_xml(targets)}); // step 11
   // Step 1): the participating function's PSI; TS 24.281 clause 22.2.5.1.1: on a re-join, the MCVideo session
@@ -174,6 +190,15 @@ void Client::mcvideo_ambient_call(const std::string &target, const std::string &
   if (mcvideo_call_) throw std::runtime_error("an MCVideo call is in progress");
   if (target.empty() || target == mcvideo_user())
     throw std::runtime_error("ambient viewing requires another MCVideo ID");
+  // TS 24.281 clause 15.2.1.1 p1 (remote-init) and p2 (local-init): the <allow-request-remote-initiated-ambient-viewing>
+  // or <allow-request-locally-initiated-ambient-viewing> element of the <ruleset> absent or "false": "the MCVideo
+  // client shall inform the MCVideo user and shall exit this procedure" (nothing sent).
+  if (type == "local-init")
+    require_mcvideo_profile("allow-request-locally-initiated-ambient-viewing", "locally initiated ambient viewing call");
+  else
+    require_mcvideo_profile("allow-request-remote-initiated-ambient-viewing", "remotely initiated ambient viewing call");
+  // TS 24.281 clause 15.2.2.1: within an established pre-established session, the call is set up by REFER.
+  if (mcvideo_pre_usable()) return mcvideo_pre_ambient_call(target, type);
   auto headers = mcvideo_call_headers();
   headers.push_back({"Priv-Answer-Mode", "Auto"}); // step 14
   mcvideo_call_ = new_mcvideo_call();
@@ -216,6 +241,28 @@ void Client::mcvideo_ambient_call(const std::string &target, const std::string &
 bool Client::ambient_release_capability(const std::vector<SipHeader> &headers) {
   return get_header(headers, "Feature-Caps").find("g.3gpp.mcvideo.ambient-viewing-call-release") !=
          std::string_view::npos;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 15.2.1.1 p6 3) ("if this is a locally initiated ambient viewing call, shall not provide any
+// indication to the user that the call has been successfully established"), clause 15.2.1.2 8) (Alert-Info
+// "<file:///dev/null>": "shall not give any indication of the progress of the call to the MCVideo user"), clauses
+// 15.2.1.3 p3 2) and 15.2.1.4 p2 2) (the "viewed-to MCVideo user" is given "no indication that an ambient viewing
+// call has been terminated"): the viewed-to user's ambient viewing call is not shown, as the MCPTT client hides the
+// listened-to user's ambient listening call (TS 24.379 clause 11.1.6.2.0, Client::ambient_hidden).
+bool Client::mcvideo_ambient_hidden() const {
+  return mcvideo_call_ && !mcvideo_call_->ambient_type.empty() &&
+         (mcvideo_call_->ambient_role == "viewed-to" || mcvideo_call_->null_alert);
+}
+
+//------------------------------------------------------------------------------
+// Helper: a user indication of the MCVideo call ("mcvideo_<kind>"); that of a hidden ambient viewing call is no user
+// indication and is reported as "mcvideo_ambient_<kind>" (as floor_event does for MCPTT).
+void Client::mcvideo_call_event(std::string_view kind, const Json &detail) {
+  if (!mcvideo_ambient_hidden()) return event(kind, detail);
+  constexpr std::string_view prefix = "mcvideo_";
+  if (kind.starts_with(prefix)) kind.remove_prefix(prefix.size());
+  event("mcvideo_ambient_" + std::string(kind), detail);
 }
 
 //------------------------------------------------------------------------------
@@ -346,13 +393,28 @@ void Client::mcvideo_group_call(bool implicit, const std::string &chat_group, co
     if (mcvideo_group_alert_state_ == 1) info.alert = alert && authorised;
     if (info.alert == true) {
       call.group_alert = true;
-      parts.push_back(
-          {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+      parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
     }
   }
   // Clause 6.2.8.1.1, second case: an emergency group call the user requests sets the MCVideo emergency state.
   if (priority == "emergency") mcvideo_set_emergency_state(true, "emergency group call");
-  if (priority == "imminent" && !in_emergency_state) info.imminent_peril = true;
+  using S = McvideoGroupState;
+  if (info.emergency == true) {
+    // Clause 6.2.8.1.1 1) (both cases): "MVEGC 1: emergency-gc-capable" -> "MVEGC 2: emergency-call-requested"; 4) the
+    // group's "MVEG 3: confirm-pending" (annex G.3 numbers it "MVEG 4: confirm-pending") unless "MVEG 2: in-progress".
+    if (mcvideo_group_state(S::mvegc, call.group) == 1) mcvideo_set_group_state(S::mvegc, call.group, 2);
+    if (mcvideo_group_state(S::mveg, call.group) != 2) mcvideo_set_group_state(S::mveg, call.group, 4);
+  }
+  // Clause 6.2.8.1.9 1): with "MVIGC 1: imminent-peril-capable" and the group not in the in-progress emergency state
+  // ("MVEG 2: in-progress"), a) <imminentperil-ind> "true" and "MVIGC 2: imminent-peril-call-requested", b) "MVIG 3:
+  // confirm-pending" (annex G.7: "MVIG 4: confirm-pending") unless "MVIG 2: in-progress". Otherwise (NOTE) the call
+  // has the group's priority without the indication.
+  if (priority == "imminent" && !in_emergency_state && mcvideo_group_state(S::mvigc, call.group) == 1 &&
+      mcvideo_group_state(S::mveg, call.group) != 2) {
+    info.imminent_peril = true;
+    mcvideo_set_group_state(S::mvigc, call.group, 2);
+    if (mcvideo_group_state(S::mvig, call.group) != 2) mcvideo_set_group_state(S::mvig, call.group, 4);
+  }
   // TS 24.281 clause 9.2.1.2.1.1: a broadcast group call (<broadcast-ind> true).
   if (priority == "broadcast") {
     info.broadcast = true;
@@ -362,7 +424,17 @@ void Client::mcvideo_group_call(bool implicit, const std::string &chat_group, co
                   : priority.empty() || priority == "broadcast" ? "normal"
                                                                 : priority;
   auto headers = mcvideo_call_headers();
-  for (const auto &header : mcvideo_priority_headers(info)) headers.push_back(header);
+  // TS 24.281 clauses 9.2.1.2.1.1 12) and 13) (9.2.2.2.1.1 11) and 12)) with clauses 6.2.8.1.2 and 6.2.8.1.12: the
+  // emergency Resource-Priority also when the group is in "MVEG 2: in-progress" (another user's emergency), the
+  // imminent peril one when it is in "MVIG 2: in-progress" or "MVIG 4: confirm-pending".
+  {
+    McpttInfo level;
+    level.emergency =
+        info.emergency == true || mcvideo_emergency_state_ || mcvideo_group_state(S::mveg, call.group) == 2;
+    const int mvig = mcvideo_group_state(S::mvig, call.group);
+    level.imminent_peril = info.imminent_peril == true || mvig == 2 || mvig == 4;
+    for (const auto &header : mcvideo_priority_headers(level)) headers.push_back(header);
+  }
   // TS 24.281 clause 9.2.1.2.4.1: a re-join sends this INVITE to the MCVideo session identity instead of the PSI.
   const auto request_uri = std::exchange(mcvideo_rejoin_target_, std::string());
   parts.front().body = service_info_xml(info, mcvideo_service);
@@ -376,6 +448,9 @@ void Client::mcvideo_group_call(bool implicit, const std::string &chat_group, co
     mcvideo_set_group_alert_state(2);
     mcvideo_group_alert_generation_ = call.generation;
   }
+  // Clauses 9.2.1.2.1.1 and 9.2.2.2.1.1: the final response performs clause 6.2.8.1.4 or 6.2.8.1.5 for the group.
+  mcvideo_priority_generation_ = call.generation;
+  mcvideo_priority_group_ = call.group;
   event("mcvideo_call_requested", {{"group", call.group}, {"alert", call.group_alert}});
 }
 
@@ -417,15 +492,37 @@ SipResponse Client::mcvideo_invite(const SipMessage &message) {
     response.status_code = 403;
     return response;
   }
+  // TS 24.281 clause 6.2.3.1.1 (clause 15.2.2.2 NOTE: the terminating client of an ambient viewing call; NOTE: a new
+  // emergency call): an INVITE with a Replaces header field (RFC 3891) naming the pre-established session.
+  bool replaces_pre = false;
+  if (const auto replaces = get_header(message.headers, "Replaces"); !replaces.empty() && mcvideo_pre_)
+    if (const auto ids = sip_.dialog_identifiers(mcvideo_pre_->dialog)) {
+      try {
+        replaces_pre = replaces_names(parse_replaces(replaces), *ids);
+      } catch (const std::exception &) {
+        replaces_pre = false;
+      }
+      if (replaces_pre && (mcvideo_call_ || !mcvideo_pre_->audio)) {
+        response.status_code = 486; // the session carries a call
+        return response;
+      }
+    }
   if (mcvideo_call_ && mcvideo_call_->dialog != message.dialog_id) {
     response.status_code = 486;
-    // TS 24.281 clause 22.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call is
-    // rejected with "appropriate reject code [...] and warning texts as specified in clause 4.4.2".
+    // A client busy in another call rejects the invitation with "appropriate reject code [...] and warning texts as
+    // specified in clause 4.4.2" (this client has one MCVideo call at a time): TS 24.281 clause 22.2.2.1.2 1) a), 2)
+    // (ad hoc group call), clauses 9.2.1.2.1.2 p3 2) (prearranged group call) and 9.2.2.2.1.6 p3 2) (chat group
+    // emergency or imminent peril call): "103 maximum simultaneous MCVideo group calls reached"; clauses 10.2.2.2.2 2)
+    // (private call and the one-to-one video calls built on it) and 15.2.1.2 2) a) i) (ambient viewing call): "124
+    // maximum number of private calls reached". The user is not authorised to restrict the reason (no SIP 480).
+    std::string session_type;
     try {
-      if (message_info(message, mcvideo_service).session_type == "adhoc")
-        response.headers = {{"Warning", "399 mcx \"103 maximum simultaneous MCVideo group calls reached\""}};
+      session_type = message_info(message, mcvideo_service).session_type;
     } catch (const std::exception &) {
     }
+    response.headers = {{"Warning", one_to_one_video(session_type)
+                                        ? busy_warning
+                                        : "399 mcx \"103 maximum simultaneous MCVideo group calls reached\""}};
     return response;
   }
   const auto info = message_info(message, mcvideo_service);
@@ -436,11 +533,20 @@ SipResponse Client::mcvideo_invite(const SipMessage &message) {
   // A new call: refused (488, 136, ...) or failing, it leaves no call behind.
   mcvideo_adopt_invited_call(message, info);
   const McvideoCallSetup setup{mcvideo_call_};
+  if (replaces_pre) {
+    // Step 6): the SDP answer has "the parameters used for the pre-established session": the call takes the session's
+    // media; step 9): the session is released once the call is established (mcvideo_call_state).
+    mcvideo_pre_take_media(*mcvideo_call_);
+    mcvideo_pre_->replaced_by = message.dialog_id;
+    event("mcvideo_pre_session_replace_offered", {{"session", mcvideo_pre_->dialog}, {"by", message.dialog_id}});
+  }
   auto answer = mcvideo_answer_invite(message, info);
   if (answer.status_code >= 300) {
     if (mcvideo_call_->pck_id) mcvideo_protection_.end_private(mcvideo_call_->pck_id);
+    mcvideo_pre_return_media(*mcvideo_call_);
     mcvideo_call_.reset();
   }
+  mcvideo_pre_status();
   return answer;
 }
 
@@ -518,10 +624,13 @@ SipResponse Client::mcvideo_answer_invite(const SipMessage &message, const Mcptt
   bool manual = false;
   if (mcvideo_call_->type == "private") {
     // TS 24.281 clause 6.2.3: a private call rings unless automatic commencement applies (Priv-Answer-Mode
-    // Auto forces it; Answer-Mode Manual, or mcvideo.answer_mode manual, asks the user). TS 24.281 clause 15.2.1.2
-    // step 6: an ambient viewing call is always answered automatically.
-    const bool forced = answer_mode_value(get_header(message.headers, "Priv-Answer-Mode")) == "Auto";
-    manual = mcvideo_call_->ambient_type.empty() && !forced && (answer_mode == "Manual" || setting_manual);
+    // Auto forces it, clause 10.2.2.2.2 7) c); Answer-Mode Manual, or mcvideo.answer_mode manual, asks the user).
+    // Clause 10.2.2.2.2 8) c): Priv-Answer-Mode "Manual" forces manual commencement, whatever the setting. TS 24.281
+    // clause 15.2.1.2 step 6: an ambient viewing call is always answered automatically.
+    const auto priv_answer_mode = answer_mode_value(get_header(message.headers, "Priv-Answer-Mode"));
+    const bool forced = priv_answer_mode == "Auto";
+    manual = mcvideo_call_->ambient_type.empty() &&
+             (priv_answer_mode == "Manual" || (!forced && (answer_mode == "Manual" || setting_manual)));
   } else {
     // TS 24.281 clause 9.2.1.2.1.2 steps 7 and 8 (prearranged and chat group calls; clause 22.2.2.1.2 for an ad hoc
     // group call): Answer-Mode "Auto" is answered automatically (clause 6.2.3.1.2), the service setting being
@@ -550,7 +659,7 @@ SipResponse Client::mcvideo_answer_invite(const SipMessage &message, const Mcptt
     }
     return ringing;
   }
-  event("mcvideo_call_invited", {{"group", mcvideo_call_->group}});
+  mcvideo_call_event("mcvideo_call_invited", {{"group", mcvideo_call_->group}});
   return response;
 }
 
@@ -587,6 +696,9 @@ void Client::mcvideo_adopt_invited_call(const SipMessage &message, const McpttIn
     mcvideo_call_->type = "private";
     mcvideo_call_->group.clear();
     mcvideo_call_->peer = info.calling_user;
+    // TS 24.281 annex G.10, G.11: a new private call starts in "MVEPP 1" and "MVEPC 1".
+    mcvideo_set_private_priority_state(1);
+    mcvideo_set_private_call_state(1);
     if (info.session_type == "ambient-viewing") {
       // TS 24.281 clause 15.2.1.2 steps 7 and 10: the type and this client's role. The viewed-to user of
       // a remote-init call gets no indication (steps 8 and 9, NOTE 4); may release only with
@@ -594,6 +706,8 @@ void Client::mcvideo_adopt_invited_call(const SipMessage &message, const McpttIn
       mcvideo_call_->ambient_type = info.ambient_listening_type;
       mcvideo_call_->ambient_role = info.ambient_listening_type == "remote-init" ? "viewed-to" : "viewing";
       mcvideo_call_->may_release = ambient_release_capability(message.headers);
+      // Step 8: Alert-Info "<file:///dev/null>": no indication of the call's progress (mcvideo_ambient_hidden).
+      mcvideo_call_->null_alert = get_header(message.headers, "Alert-Info") == "<file:///dev/null>";
     } else if (info.session_type != "private") {
       // TS 24.281 clause 13.2.2.2 step 1: the user is shown that this is a video push call.
       mcvideo_call_->video_mode = info.session_type;
@@ -723,7 +837,7 @@ bool Client::mcvideo_media(std::string_view dialog, const MediaDescription &medi
     call.transmitter = mcvideo_user();
     call.audio_ssrc = call.answer_audio_ssrc;
     mcvideo_start_sending(call.answer_video_ssrc ? call.answer_video_ssrc : call.local.video->ssrc);
-    event("mcvideo_transmission_granted", {{"video_ssrc", call.video_ssrc}, {"by", "sdp"}});
+    mcvideo_call_event("mcvideo_transmission_granted", {{"video_ssrc", call.video_ssrc}, {"by", "sdp"}});
   }
   if (!mcvideo_call_->early_control.empty())
     schedule([this, generation = mcvideo_call_->generation] {
@@ -748,8 +862,16 @@ bool Client::mcvideo_media(std::string_view dialog, const MediaDescription &medi
 bool Client::mcvideo_call_state(std::string_view dialog, SipCallState state) {
   if (!mcvideo_call_ || mcvideo_call_->dialog != dialog) return false;
   if (state == SipCallState::confirmed) {
+    // TS 24.281 clause 6.2.3.1.1 step 9): the call whose INVITE had a Replaces naming the pre-established session is
+    // established: the session is released (RFC 3891 section 3: once the new dialog is confirmed).
+    if (mcvideo_pre_ && !mcvideo_pre_->replaced_by.empty() && mcvideo_pre_->replaced_by == dialog) {
+      mcvideo_pre_->state = "releasing";
+      event("mcvideo_pre_session_replaced", {{"session", mcvideo_pre_->dialog}, {"by", mcvideo_pre_->replaced_by}});
+      sip_.bye(mcvideo_pre_->dialog);
+      mcvideo_pre_status();
+    }
     mcvideo_call_->state = "active";
-    event("mcvideo_call_active", {{"group", mcvideo_call_->group}});
+    mcvideo_call_event("mcvideo_call_active", {{"group", mcvideo_call_->group}});
     // TS 24.281 clause 18.3.4.1: the MCVideo signalling event triggers of a non-emergency call.
     if (mcvideo_call_->priority == "normal")
       mcvideo_location_.signal(mcvideo_call_->type == "private" ? location::Event::PrivateCallNonEmergency
@@ -883,7 +1005,7 @@ void Client::mcvideo_end_call(const std::string &reason, bool dialog_ended) {
   auto &call = *mcvideo_call_;
   // [dialog_ended]: the SIP stack reported the dialog's end; otherwise the dialog stays the MCVideo service's until it
   // does (mcvideo_closing_).
-  if (!dialog_ended && !call.dialog.empty()) mcvideo_closing_.insert(call.dialog);
+  if (!dialog_ended && !call.dialog.empty() && !call.over_pre) mcvideo_closing_.insert(call.dialog);
   // TS 24.281 clause 9.2.1.2.4.1: a group session can be re-joined while it goes on.
   if ((call.type == "prearranged" || call.type == "chat") && !call.session_uri.empty()) {
     mcvideo_rejoin_uri_ = call.session_uri;
@@ -924,9 +1046,11 @@ void Client::mcvideo_end_call(const std::string &reason, bool dialog_ended) {
   if (call.timers) call.timers->release();
   // TS 24.281 clause 6.2.8.1.25: the ad hoc group's priority states end with the call.
   if (call.type == "adhoc") mcvideo_adhoc_released(call.group);
-  event("mcvideo_call_ended", {{"reason", reason}});
+  mcvideo_call_event("mcvideo_call_ended", {{"reason", reason}});
   if (call.pck_id) mcvideo_protection_.end_private(call.pck_id);
   if (!call.conference_subscription.empty()) mcvideo_retired_subscriptions_.insert(call.conference_subscription);
+  // A call over the pre-established session (or the call replacing it, still unanswered) gives its media back.
+  mcvideo_pre_return_media(call);
   mcvideo_call_.reset();
   // Back to the selected group's GMK (TS 33.180 clause 5.7) for the next call.
   if (protected_media()) mcvideo_use_group_key(mcvideo_group());
@@ -1148,7 +1272,7 @@ void Client::mcvideo_control_message(const transmission::Packet &packet) {
     if (const auto *field = transmission::find(packet, Field::AudioSsrc)) call.audio_ssrc = read_audio_ssrc(*field);
     else if (!call.audio_ssrc) call.audio_ssrc = call.answer_audio_ssrc;
     mcvideo_start_sending(ssrc);
-    event("mcvideo_transmission_granted", {{"video_ssrc", call.video_ssrc}});
+    mcvideo_call_event("mcvideo_transmission_granted", {{"video_ssrc", call.video_ssrc}});
     break;
   }
   case transmission::Type::ArbitrationTaken:

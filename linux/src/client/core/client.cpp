@@ -414,7 +414,7 @@ Client::Client(Json cfg, bool disable_tls)
       sip_(client_sip_config(cfg_, disable_tls),
            {[this](const SipMessage &message) { return incoming(message); },
             [this](std::string_view id, SipCallState state, int code) {
-              if (pre_session_state(id, state) || mcdata_pre_state(id, state)) return;
+              if (pre_session_state(id, state) || mcdata_pre_state(id, state) || mcvideo_pre_state(id, state)) return;
               if (mcvideo_closing(id, state) || mcvideo_call_state(id, state)) return;
               call_state(id, state, code);
             },
@@ -426,6 +426,12 @@ Client::Client(Json cfg, bool disable_tls)
                 return;
               }
               if (mcvideo_closing_.contains(std::string(dialog))) return;
+              try {
+                if (mcvideo_pre_media(dialog, media)) return;
+              } catch (const std::exception &error) {
+                failure(std::string("MCVideo pre-established session media: ") + error.what());
+                return;
+              }
               // The media of the MCVideo call's dialog: a refusal ends that call (mcvideo_end_call and its own
               // dialog), never the MCPTT call of dialog_.
               try {
@@ -549,6 +555,13 @@ void Client::read_mcvideo_profile() {
       located.push_back({{"alias", alias.alias}, {"manual_deactivation_locked", alias.manual_deactivation_locked}});
     }
   mcvideo_profile_["location_functional_aliases"] = located;
+  // TS 24.281 clauses 8.2.1.7.2 and 8.2.1.2: the affiliation rules of the <MCVideoGroupInfo> elements
+  // (mcvideo/location_rules.cpp).
+  take_mcvideo_profile_rules(response.body);
+  // TS 24.281 clause 9.2.4.2.1 1): the users whose selected group this user may change, the <entry> elements of the
+  // <RemoteGroupSelectionURIList> of the MCVideo user profile (TS 24.484 clause 9.3.2).
+  mcvideo_profile_["remote_selection_targets"] =
+      client_rules::parse_profile_uri_entries(response.body, "RemoteGroupSelectionURIList");
   status_["mcvideo_profile"] = mcvideo_profile_;
   event("document_retrieved", {{"resource", path}, {"bytes", response.body.size()}});
   event("mcvideo_profile_read", {{"groups", profile.groups.size()}, {"actions", profile.actions.size()}});

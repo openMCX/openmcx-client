@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+targetNamespace="urn:3gpp:ns:preconfiguredRegroup:1.0"
+xmlns:mcvideorgrp="urn:3gpp:ns:preconfiguredRegroup:1.0"
+attributeFormDefault="unqualified" elementFormDefault="qualified">
+
+  <!-- The schema includes common type definition from 3GPP TS 24.379 clause F.7.2-->
+  <xs:include schemaLocation="mcxcommonregroup.xsd"/>
+
+  <!-- root XML element -->
+  <xs:element name="mcvideoregroup" type="mcvideorgrp:mcvideoregroup-Type" id="info"/>
+
+  <xs:complexType name="mcvideoregroup-Type">
+    <xs:sequence>
+      <xs:element name="mcvideoregroup-Params" type="mcvideorgrp:mcvideoregroup-ParamsType"
+minOccurs="0"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+  <xs:complexType name="mcvideoregroup-ParamsType">
+    <xs:sequence>
+      <xs:element name="preconfig-group-id" type="mcvideorgrp:preconfig-group-Type"/>
+      <xs:element name="mcvideo-regroup-uri" type="mcvideorgrp:mcvideo-regroup-uri-Type"/>
+      <xs:element name="groups-for-regroup" type="mcvideorgrp:groups-for-regroup-Type"
+minOccurs="0"/>
+      <xs:element name="users-for-regroup" type="mcvideorgrp:users-for-regroup-Type" minOccurs="0"/>
+
+      <xs:element name="regroup-action" type="xs:string"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+  <xs:complexType name="mcvideo-regroup-uri-Type">
+    <xs:sequence>
+      <xs:element type="xs:anyURI" name="mcvideo-regroup-uri"/>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="anyExt" type="mcvideorgrp:anyExtType" minOccurs="0"/>
+    </xs:sequence>
+    <xs:anyAttribute namespace="##any" processContents="lax"/>
+  </xs:complexType>
+
+</xs:schema>

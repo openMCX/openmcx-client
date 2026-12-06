@@ -6,6 +6,11 @@
 # changed clause hash (tests/test_xsd.py, skipped without the DB; tools/xsd-vendor.py check / extract).
 # An IETF file is the schema of section `section` of the RFC at `url`, a W3C file the file at `url`, an OMA file the
 # OMA's published file (its notices kept); source_sha256 pins the downloaded document.
+# same_as: the schema is that of the named file apart from its namespace prefix (TS 37.579-5 annex D.1 NOTE 4): it is
+# pinned, compared (tests/test_xsd.py) and not loaded a second time. includes: the file its <xs:include> names, when
+# that is another spec's (TS 24.281 F.6.2 includes the TS 24.379 F.7.2 common part). Two main files may share a
+# namespace (preconfiguredRegroup: TS 37.579-5 annex D.1 NOTE 6); the loader includes both.
+#
 # The files are verbatim. The corrections a schema needs to compile are in corrections.toml (applied when the
 # schema is loaded) and listed in SPEC_DEFECTS.md.
 #
@@ -125,6 +130,26 @@ clause = "17.5.2"
 block = 1
 clause_sha256 = "3d7606d2112e4f61117d5a4068fbcdf3f76522fbc83fdc6ca1b9ef70bc02abe6"
 file_sha256 = "200988d126dd972e672e5de36f77f928735e43a9e1a9a5256eecabdf1941dff5"
+
+[[schema]]
+file = "24.282/D.1.2.xsd"
+namespace = "urn:3gpp:ns:mcdataInfo:1.0"
+spec = "24.282"
+version = "19.7.0"
+clause = "D.1.2"
+block = 1
+clause_sha256 = "7573d9a6b9f9d734eecf696d5298d9b475822b618627c89391ed388ec9e4f050"
+file_sha256 = "84612b3224c1833f4eef3a787b99c381c01786773d01a3b242e4367d20297306"
+
+[[schema]]
+file = "24.282/D.4.2.xsd"
+namespace = "urn:3gpp:ns:mcdataLocationInfo:1.0"
+spec = "24.282"
+version = "19.7.0"
+clause = "D.4.2"
+block = 1
+clause_sha256 = "be7b3e5c6d2459c08319208d0d139d6e3d87588a495e75c856c36a4c531e29a6"
+file_sha256 = "ad48eb140b2424db48c28af1c31c5c5315753dff3be72bd978463c1b76aabf98"
 
 [[schema]]
 file = "24.481/7.2.4.2.xsd"
@@ -251,3 +276,45 @@ url = "http://www.openmobilealliance.org/tech/profiles/xdm_rsrclst_uriusage-V1_0
 copied_from = "openmcx-server services/internal/common/schemas/xdm_rsrclst_uriusage-V1_0.xsd"
 source_sha256 = "c1c4227d96afc615bb50985c6f9dd9d06eddd682bce599e27a386a08a9d6d2d2"
 file_sha256 = "c1c4227d96afc615bb50985c6f9dd9d06eddd682bce599e27a386a08a9d6d2d2"
+
+[[schema]]
+file = "24.281/F.1.2.xsd"
+namespace = "urn:3gpp:ns:mcvideoInfo:1.0"
+spec = "24.281"
+version = "19.6.0"
+clause = "F.1.2"
+block = 1
+clause_sha256 = "803d12f320076705f7a1b55a255174bd3ac44700b70fe6da61b9fe4668d572b5"
+file_sha256 = "c573699321c356ad95e2fdb8a46c194ac52a9fa02524b84796d8f5b51e38ee42"
+
+[[schema]]
+file = "24.281/F.3.2.xsd"
+namespace = "urn:3gpp:ns:mcvideoLocationInfo:1.0"
+spec = "24.281"
+version = "19.6.0"
+clause = "F.3.2"
+block = 1
+clause_sha256 = "84725c85d7e25d680096b075c7076696df024399ae106215e84408bde24c3db7"
+file_sha256 = "b0c395656112f30226282d01862476bb42505e37063aea4ee6a70778d4e37423"
+
+[[schema]]
+file = "24.281/F.4.2.xsd"
+same_as = "24.379/F.4.2.xsd"
+namespace = "urn:3gpp:ns:affiliationCommand:1.0"
+spec = "24.281"
+version = "19.6.0"
+clause = "F.4.2"
+block = 1
+clause_sha256 = "7f683f325d66fdaaa0d9815cbdce4a4b2cb596d5b27a2876dffefcd387c79f74"
+file_sha256 = "e455fb41a37605a4957a496249f79d842e3684b895ee93b26eb20c359627af2c"
+
+[[schema]]
+file = "24.281/F.6.2.xsd"
+includes = "24.379/mcxcommonregroup.xsd"
+namespace = "urn:3gpp:ns:preconfiguredRegroup:1.0"
+spec = "24.281"
+version = "19.6.0"
+clause = "F.6.2"
+block = 1
+clause_sha256 = "7a2c9d805fab87d7019fcee567a5455ef57d2e4c01db797ab19e9bbee72d58d8"
+file_sha256 = "e5d1603a1792ba54c9116a99d0eaed1d98eed66c4631fbfe2fffa4dd879b0da3"

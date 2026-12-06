@@ -2,14 +2,19 @@
 // OpenMCX Licence Information : AGPL-3.0-or-later
 //
 
-// Every XML MIME body the Linux MCPTT client builds, validated against its XML schema: TS 24.379 annex F (F.1
+// Every XML MIME body the Linux MCPTT and MCVideo client builds, validated against its XML schema: TS 24.379 annex F (F.1
 // mcptt-info, F.3 location-info, F.4 affiliation command, F.6 signed, F.7 regroup), clauses 9.3.1.2 and 9A.3.1.2
 // (PIDF extensions), 7.4.1.2.2 (poc-settings extension) and 17.5.2 (resource-lists extension), and the IETF and W3C
 // schemas they build on (RFC 3863 PIDF, RFC 4661 simple-filter, RFC 4826 resource-lists, RFC 4354 poc-settings,
 // xmlenc, xmldsig).
 //
+// MCVideo (mcvideo_bodies): TS 24.281 annex F (F.1 mcvideo-info, F.3 location-info, F.4 affiliation command, F.6
+// regroup), the mcvideo-info and location bodies also encrypted with the MCVideo signalling profile (TS 24.281 clause
+// 6.6.2.1). TS 24.281 F.1.2 needs correction XSD-7 to compile (a GKTP namespace no spec defines), F.4.2 is TS 24.379
+// F.4.2 (same_as), and F.6.2 shares the regroup namespace with TS 24.379 F.7.2 (SPEC_DEFECTS.md N-7, N-8).
+//
 // The schemas (tests/schemas) are those of the conformance suite openmcx-conformance-tests (mcvc/schemas at commit
-// 53b4ded), verbatim, with their sources, pins and licences (MANIFEST.toml), the minimum corrections two TS 24.379
+// 51e9117), verbatim, with their sources, pins and licences (MANIFEST.toml), the minimum corrections three
 // schemas need to compile (corrections.toml, applied here as the suite applies them) and the spec defects found
 // (SPEC_DEFECTS.md). As in the suite, one schema set imports every namespace, so an element an <xs:any
 // processContents="lax"> wildcard lets in (the <anyExt> of annex F) is validated whenever its namespace is known;
@@ -26,7 +31,7 @@
 //
 // Usage: test_xml_schemas <schemas directory>
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), IETF RFC 3863, RFC 4354, RFC 4661, RFC 4826.
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), IETF RFC 3863, RFC 4354, RFC 4661, RFC 4826.
 
 #include "bodies.hpp"
 
@@ -173,14 +178,19 @@ xmlSchemaPtr load_schemas(const fs::path &source) {
   const auto manifest = toml_tables(read_file(source / "MANIFEST.toml"), "schema");
   const auto corrections = toml_tables(read_file(source / "corrections.toml"), "correction");
   check(manifest.size() >= 20, "MANIFEST.toml lists the schemas");
-  check(corrections.size() == 2, "corrections.toml has XSD-1 and XSD-2");
+  check(corrections.size() == 3, "corrections.toml has XSD-1, XSD-2 and XSD-7");
   staged = fs::temp_directory_path() / ("openmcx-xsd-" + std::to_string(::getpid()));
   fs::create_directories(staged);
   std::vector<std::pair<int, std::string>> imports;
+  // The main files of each namespace: several when schemas share one (TS 24.281 F.6.2 and TS 24.379 F.7.2,
+  // preconfiguredRegroup), imported through an aggregate that includes them all (mcvc/xsd.py namespace_files).
+  std::vector<std::pair<std::string, std::vector<std::string>>> namespaces;
   for (const auto &entry : manifest) {
     const auto &file = entry.at("file");
     auto text = read_file(source / file);
     check(sha256_hex(text) == entry.at("file_sha256"), file + ": content matches its MANIFEST.toml pin");
+    // same_as: the schema of another file with another prefix (TS 24.281 F.4.2 = TS 24.379 F.4.2): not loaded twice.
+    if (entry.contains("same_as")) continue;
     for (const auto &correction : corrections) {
       if (correction.at("file") != file) continue;
       const auto &old_text = correction.at("old");
@@ -189,18 +199,43 @@ xmlSchemaPtr load_schemas(const fs::path &source) {
             correction.at("id") + ": its text occurs once in " + file);
       if (at != std::string::npos) text.replace(at, old_text.size(), correction.at("new"));
     }
+    // includes: the <xs:include> of another spec's file (TS 24.281 F.6.2 includes the TS 24.379 F.7.2 common part).
+    if (entry.contains("includes")) {
+      const auto &target = entry.at("includes");
+      const auto name = "schemaLocation=\"" + target.substr(target.rfind('/') + 1) + "\"";
+      std::string up;
+      for (auto depth = std::count(file.begin(), file.end(), '/'); depth > 0; --depth) up += "../";
+      const auto at = text.find(name);
+      check(at != std::string::npos && text.find(name, at + 1) == std::string::npos,
+            file + ": one <xs:include> of " + target);
+      if (at != std::string::npos) text.replace(at, name.size(), "schemaLocation=\"" + up + target + "\"");
+    }
     fs::create_directories((staged / file).parent_path());
     std::ofstream(staged / file, std::ios::binary) << text;
     if (entry.contains("included_by")) continue;
     const auto &ns = entry.at("namespace");
+    const auto known = std::find_if(namespaces.begin(), namespaces.end(), [&](const auto &n) { return n.first == ns; });
+    if (known == namespaces.end())
+      namespaces.push_back({ns, {file}});
+    else
+      known->second.push_back(file);
+  }
+  for (std::size_t i = 0; i < namespaces.size(); ++i) {
+    const auto &[ns, files] = namespaces[i];
+    auto location = files.front();
+    if (files.size() > 1) {
+      location = "ns-" + std::to_string(i) + ".xsd";
+      std::string aggregate = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xs:schema "
+                              "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"" +
+                              ns + "\">\n";
+      for (const auto &file : files) aggregate += "  <xs:include schemaLocation=\"" + file + "\"/>\n";
+      std::ofstream(staged / location) << aggregate << "</xs:schema>\n";
+    }
     const int order = ns == "http://www.w3.org/XML/1998/namespace" ? 0
                       : ns == "http://www.w3.org/2000/09/xmldsig#"  ? 1
                       : ns == "http://www.w3.org/2001/04/xmlenc#"   ? 2
                                                                     : 9;
-    if (std::none_of(imports.begin(), imports.end(), [&](const auto &import) {
-          return import.second.find("\"" + ns + "\"") != std::string::npos;
-        }))
-      imports.emplace_back(order, "<xs:import namespace=\"" + ns + "\" schemaLocation=\"" + file + "\"/>");
+    imports.emplace_back(order, "<xs:import namespace=\"" + ns + "\" schemaLocation=\"" + location + "\"/>");
   }
   std::stable_sort(imports.begin(), imports.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
   std::string driver = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xs:schema "
@@ -234,7 +269,11 @@ const std::map<std::string, std::string> roots{
     {"application/resource-lists+xml", "{urn:ietf:params:xml:ns:resource-lists}resource-lists"},
     {"application/simple-filter+xml", "{urn:ietf:params:xml:ns:simple-filter}filter-set"},
     {"application/poc-settings+xml", "{urn:oma:params:xml:ns:poc:poc-settings}poc-settings"},
-    {"application/pidf+xml", "{urn:ietf:params:xml:ns:pidf}presence"}};
+    {"application/pidf+xml", "{urn:ietf:params:xml:ns:pidf}presence"},
+    {"application/vnd.3gpp.mcvideo-info+xml", "{urn:3gpp:ns:mcvideoInfo:1.0}mcvideoinfo"},
+    {"application/vnd.3gpp.mcvideo-location-info+xml", "{urn:3gpp:ns:mcvideoLocationInfo:1.0}location-info"},
+    {"application/vnd.3gpp.mcvideo-affiliation-command+xml", "{urn:3gpp:ns:affiliationCommand:1.0}command-list"},
+    {"application/vnd.3gpp.mcvideo-regroup+xml", "{urn:3gpp:ns:preconfiguredRegroup:1.0}mcvideoregroup"}};
 
 //------------------------------------------------------------------------------
 // The schema errors the core itself makes the client produce (spec defects, not client faults); the id of the defect,
@@ -250,12 +289,17 @@ std::string spec_defect(const std::string &type, const std::string &error) {
       error.starts_with("Element '{urn:ietf:params:xml:ns:pidf}tuple', attribute 'id': 'urn:uuid:") &&
       error.find("is not a valid value of the atomic type 'xs:ID'") != std::string::npos)
     return "XSD-3";
-  const std::string ns = "Element '{urn:3gpp:ns:mcpttLocationInfo:1.0}";
-  if (type == mcx::mcptt_location_mime &&
-      (error.starts_with(ns + "TriggeringCriteria'") || error.starts_with(ns + "EmergencyTriggeringCriteria'")) &&
-      error.find("Missing child element(s).") != std::string::npos &&
-      error.ends_with("{urn:3gpp:ns:mcpttLocationInfo:1.0}GeographicalAreaChange )."))
-    return "XSD-4";
+  // XSD-4 holds for TS 24.281 F.3.2 and F.3.3 as well (SPEC_DEFECTS.md N-9).
+  for (const auto &[mime, uri] : {std::pair<std::string, std::string>{mcx::mcptt_location_mime,
+                                                                       "urn:3gpp:ns:mcpttLocationInfo:1.0"},
+                                  {mcx::mcvideo_service.location_mime, "urn:3gpp:ns:mcvideoLocationInfo:1.0"}}) {
+    const std::string ns = "Element '{" + uri + "}";
+    if (type == mime &&
+        (error.starts_with(ns + "TriggeringCriteria'") || error.starts_with(ns + "EmergencyTriggeringCriteria'")) &&
+        error.find("Missing child element(s).") != std::string::npos &&
+        error.ends_with("{" + uri + "}GeographicalAreaChange )."))
+      return "XSD-4";
+  }
   return "";
 }
 
@@ -312,6 +356,18 @@ void validate(const Body &body) {
     check(defects == body.defects, body.what + " (" + form + "): exactly its expected spec defects");
   };
   run("clear", body.xml);
+  // TS 24.281 clause 6.6.2.1 and 4.8: the MCVideo client encrypts its mcvideo-info and location bodies with the
+  // MCVideo signalling profile (src/client/core/xml_protection.cpp mcvideo_xml_profile, rebuilt here as it is built).
+  if (body.type == mcx::mcvideo_service.info_mime || body.type == mcx::mcvideo_service.location_mime) {
+    static const mcx::xmlsec::Profile profile = [] {
+      auto out = mcx::xmlsec::signalling_profile("mcvideo");
+      out.elements.insert({"functional-alias-URI", "partner-mcvideo-id", "primary-mcvideo-id"});
+      return out;
+    }();
+    const auto encrypted = mcx::xmlsec::encrypt(body.xml, csk, profile);
+    if (encrypted != body.xml) run("encrypted", encrypted);
+    return;
+  }
   if (mcx::bodies::mcptt_xml_part(body.type)) {
     const auto encrypted = mcx::xmlsec::encrypt(body.xml, csk, mcx::bodies::mcptt_xml_profile());
     if (encrypted == body.xml) return; // nothing in it is encrypted
@@ -754,6 +810,227 @@ std::vector<Body> other_bodies() {
 }
 
 //------------------------------------------------------------------------------
+// Helper: an MCVideo information body as the MCVideo client builds it (service_info_xml with the MCVideo profile).
+Body vinfo(const std::string &what, const mcx::McpttInfo &value) {
+  return {"mcvideo-info: " + what, mcx::mcvideo_service.info_mime, mcx::service_info_xml(value, mcx::mcvideo_service)};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 annexes F.1, F.3, F.4 and F.6: every XML body the MCVideo client (src/client/mcvideo) sends, with the
+// values its procedures set. The shared bodies (PIDF, resource-lists, simple-filter, poc-settings) are those above.
+std::vector<Body> mcvideo_bodies() {
+  using mcx::McpttInfo;
+  namespace location = mcx::location;
+  std::vector<Body> out;
+  McpttInfo base;
+  base.client_id = client_id;
+
+  // Service authorisation, affiliation and the group key subscription (mcvideo/service.cpp; TS 24.281 clauses 7.2.1,
+  // 8.2.1.2, TS 33.180 clause 5.7), with the gateway usage of a client behind an MCVideo gateway UE (7.2.1 4)).
+  McpttInfo authorisation = base;
+  authorisation.access_token = token;
+  out.push_back(vinfo("service authorisation PUBLISH (7.2.1)", authorisation));
+  McpttInfo gateway = authorisation;
+  gateway.gateway_usage = true;
+  out.push_back(vinfo("service authorisation PUBLISH via a gateway UE (<gw-mcvideo-usage>)", gateway));
+  McpttInfo affiliation = authorisation;
+  affiliation.request_uri = alice;
+  out.push_back(vinfo("affiliation PUBLISH (8.2.1.2)", affiliation));
+  McpttInfo key = authorisation;
+  key.request_uri = group;
+  out.push_back(vinfo("group key SUBSCRIBE", key));
+
+  // Group calls (mcvideo/session.cpp; TS 24.281 clauses 9.2.1.2.1.1, 9.2.2.2.1.1): prearranged, chat, broadcast,
+  // emergency with alert, imminent peril, a functional alias.
+  McpttInfo call = base;
+  call.session_type = "prearranged";
+  call.request_uri = group;
+  call.functional_alias = alias;
+  out.push_back(vinfo("prearranged group call INVITE with functional alias", call));
+  McpttInfo chat = call;
+  chat.session_type = "chat";
+  out.push_back(vinfo("chat group call INVITE", chat));
+  McpttInfo broadcast = call;
+  broadcast.broadcast = true;
+  out.push_back(vinfo("broadcast group call INVITE", broadcast));
+  McpttInfo emergency = call;
+  emergency.emergency = true;
+  emergency.alert = true;
+  out.push_back(vinfo("emergency group call INVITE with alert", emergency));
+  McpttInfo imminent = chat;
+  imminent.imminent_peril = true;
+  out.push_back(vinfo("imminent peril chat group call INVITE", imminent));
+
+  // Emergency and imminent peril changes in a call (mcvideo/call.cpp; TS 24.281 clauses 6.2.8.1.14, 6.2.8.3.8),
+  // emergency alerts (11.2.1.1, 11.2.1.2) and the imminent peril cancel MESSAGE.
+  McpttInfo upgrade = base;
+  upgrade.session_type = "prearranged";
+  upgrade.request_uri = group;
+  upgrade.emergency = true;
+  upgrade.alert = false;
+  out.push_back(vinfo("emergency upgrade re-INVITE", upgrade));
+  McpttInfo cancel = upgrade;
+  cancel.emergency = false;
+  cancel.originated_by = bob;
+  out.push_back(vinfo("emergency cancel re-INVITE of another user's alert (6.2.8.1.14 3))", cancel));
+  McpttInfo private_emergency = base;
+  private_emergency.session_type = "private";
+  private_emergency.emergency = true;
+  private_emergency.alert = true;
+  out.push_back(vinfo("private emergency upgrade re-INVITE", private_emergency));
+  McpttInfo alert = base;
+  alert.request_uri = group;
+  alert.alert = true;
+  out.push_back(vinfo("emergency alert MESSAGE (11.2.1.1)", alert));
+  McpttInfo imminent_cancel = base;
+  imminent_cancel.request_uri = group;
+  imminent_cancel.imminent_peril = false;
+  imminent_cancel.functional_alias = alias;
+  out.push_back(vinfo("imminent peril cancel MESSAGE", imminent_cancel));
+
+  // Private calls, to a user or a functional alias, and video pull (mcvideo/call.cpp; TS 24.281 clauses 10.2.2,
+  // 9A, video pull 9.2.3).
+  McpttInfo private_call = base;
+  private_call.session_type = "private";
+  private_call.functional_alias = alias;
+  out.push_back(vinfo("private call INVITE", private_call));
+  McpttInfo to_alias = private_call;
+  to_alias.call_to_functional_alias = true;
+  to_alias.called_functional_alias = "sip:medic@mcx.test";
+  out.push_back(vinfo("private call INVITE to a functional alias", to_alias));
+  McpttInfo private_alert = private_call;
+  private_alert.emergency = true;
+  private_alert.alert = true;
+  out.push_back(vinfo("private emergency call INVITE with alert", private_alert));
+  McpttInfo pull = base;
+  pull.session_type = "private";
+  pull.video_pull_url = "sip:camera-1@mcx.test";
+  out.push_back(vinfo("video pull INVITE (<video-pull-url>)", pull));
+
+  // Ad hoc group calls and alerts (mcvideo/service.cpp, mcvideo/session.cpp, mcvideo/location.cpp; TS 24.281 clauses
+  // 22.2.2.1.1, 22.2.3, 11.2.2): by list, by criteria, with end-to-end security, emergency, imminent peril, the rejoin,
+  // the criteria modification.
+  McpttInfo adhoc = base;
+  adhoc.session_type = "adhoc";
+  adhoc.functional_alias = alias;
+  adhoc.end_to_end_security = true;
+  out.push_back(vinfo("ad hoc group call INVITE with end-to-end security", adhoc));
+  McpttInfo adhoc_emergency = adhoc;
+  adhoc_emergency.adhoc_emergency = true;
+  out.push_back(vinfo("ad hoc group emergency call INVITE", adhoc_emergency));
+  McpttInfo adhoc_criteria = base;
+  adhoc_criteria.session_type = "adhoc";
+  adhoc_criteria.imminent_peril = true;
+  adhoc_criteria.participant_criteria = "district-7";
+  out.push_back(vinfo("ad hoc group imminent peril call INVITE by criteria", adhoc_criteria));
+  McpttInfo rejoin = base;
+  rejoin.session_type = "adhoc";
+  rejoin.request_uri = group;
+  out.push_back(vinfo("ad hoc group call rejoin INVITE", rejoin));
+  McpttInfo adhoc_alert = base;
+  adhoc_alert.request_uri = group;
+  adhoc_alert.adhoc_alert = true;
+  adhoc_alert.participant_criteria = "district-7";
+  out.push_back(vinfo("ad hoc group emergency alert MESSAGE", adhoc_alert));
+  McpttInfo adhoc_alert_change = adhoc_alert;
+  adhoc_alert_change.functional_alias = alias;
+  adhoc_alert_change.service["req-type"] = "ad-hoc-emergency-alert-participant-criteria-modification";
+  out.push_back(vinfo("ad hoc emergency alert participant criteria modification MESSAGE", adhoc_alert_change));
+  McpttInfo adhoc_alert_cancel = base;
+  adhoc_alert_cancel.request_uri = group;
+  adhoc_alert_cancel.adhoc_alert = false;
+  out.push_back(vinfo("ad hoc group emergency alert cancel MESSAGE", adhoc_alert_cancel));
+
+  // Ambient viewing (mcvideo/session.cpp; TS 24.281 clause 15.2.1.1 steps 7, 8).
+  McpttInfo ambient = base;
+  ambient.session_type = "ambient-viewing";
+  ambient.ambient_listening_type = "remote-init";
+  out.push_back(vinfo("remotely initiated ambient viewing INVITE (<ambient-viewing-type>)", ambient));
+
+  // Functional aliases, group selection, location and multicast (mcvideo/functional_alias.cpp, group_selection.cpp,
+  // location.cpp, multicast.cpp).
+  McpttInfo determination = base;
+  determination.request_uri = alice;
+  determination.service["req-type"] = "functional-alias-status-determination";
+  out.push_back(vinfo("functional alias status determination SUBSCRIBE", determination));
+  McpttInfo user_status = base;
+  user_status.request_uri = alias;
+  user_status.service["req-type"] = "fa-user-status-determination";
+  out.push_back(vinfo("functional alias user status determination SUBSCRIBE", user_status));
+  McpttInfo binding = base;
+  binding.functional_alias = alias;
+  binding.service = {{"request-type", "fa-group-binding-req"}, {"binding-ind", "true"}, {"binding-fa-uri", alias}};
+  out.push_back(vinfo("functional alias to group binding MESSAGE", binding));
+  McpttInfo unbinding = binding;
+  unbinding.service = {{"request-type", "fa-group-binding-req"}, {"binding-ind", "false"}, {"unbinding-fa-uri", alias}};
+  out.push_back(vinfo("functional alias to group unbinding MESSAGE", unbinding));
+  McpttInfo to_user;
+  to_user.request_uri = alice;
+  out.push_back(vinfo("location report / MBMS listening status MESSAGE", to_user));
+  McpttInfo regroup_info = base;
+  out.push_back(vinfo("regroup request MESSAGE (21.2.1.1)", regroup_info));
+
+  // TS 24.281 annex F.3 (mcvideo/location.cpp, location::Service::Mcvideo): a report, a request, a configuration.
+  const auto vloc = mcx::mcvideo_service.location_mime;
+  location::Report report;
+  report.id = "req-1";
+  report.emergency = true;
+  report.triggers = {"periodic-1"};
+  report.location.serving_ecgi = "001010" + std::string(27, '0') + "1";
+  report.location.serving_ncgi = "001010" + std::string(35, '0') + "1";
+  report.location.coordinate = location::Point::at(48.85, 2.35);
+  report.location.timestamp = "2026-12-03T10:00:00Z";
+  report.location.functional_alias = alias;
+  out.push_back({"mcvideo location-info: report", vloc, location::to_xml(report, location::Service::Mcvideo)});
+  location::Request request;
+  request.id = "a1b2c3";
+  request.refresh = true;
+  request.filter = location::Filter{"area-1", true};
+  out.push_back({"mcvideo location-info: request", vloc, location::to_xml(request, location::Service::Mcvideo)});
+  location::Configuration configuration;
+  configuration.non_emergency = location::Requested{};
+  configuration.non_emergency->coordinate = true;
+  configuration.non_emergency->serving_ecgi = true;
+  configuration.non_emergency->minimum_interval = 5;
+  location::Trigger periodic;
+  periodic.kind = location::Trigger::Kind::Periodic;
+  periodic.id = "periodic-1";
+  periodic.amount = 30;
+  configuration.triggers = {periodic};
+  out.push_back({"mcvideo location-info: configuration without an area trigger", vloc,
+                 location::to_xml(configuration, location::Service::Mcvideo), {"XSD-4"}});
+  location::Trigger enter;
+  enter.kind = location::Trigger::Kind::EnterArea;
+  enter.id = "area-1";
+  enter.area.polygon = {location::Point::at(48.80, 2.30), location::Point::at(48.90, 2.30),
+                        location::Point::at(48.90, 2.40)};
+  location::Trigger exit = enter;
+  exit.kind = location::Trigger::Kind::ExitArea;
+  exit.id = "area-2";
+  configuration.triggers.push_back(enter);
+  configuration.emergency = configuration.non_emergency;
+  configuration.emergency_triggers = {exit};
+  out.push_back({"mcvideo location-info: configuration with area triggers", vloc,
+                 location::to_xml(configuration, location::Service::Mcvideo)});
+
+  // TS 24.281 annex F.4 (core/settings_affiliation.cpp with the MCVideo profile) and annex F.6 (mcvideo/session.cpp
+  // mcvideo_regroup_command; clauses 21.2.1.1, 21.3.1.1).
+  out.push_back({"mcvideo affiliation-command: affiliate", "application/vnd.3gpp.mcvideo-affiliation-command+xml",
+                 mcx::bodies::affiliation_command_xml({group, group2}, {})});
+  const auto vregroup = mcx::regroup_mime_of(mcx::mcvideo_service);
+  out.push_back({"mcvideo regroup: group regroup", vregroup,
+                 mcx::regroup_xml({"create", "sip:tg-1@mcx.test", "sip:pre-1@mcx.test", {group, group2}, {}},
+                                  mcx::mcvideo_service)});
+  out.push_back({"mcvideo regroup: user regroup", vregroup,
+                 mcx::regroup_xml({"create", "sip:tg-2@mcx.test", "sip:pre-2@mcx.test", {}, {bob, carol}},
+                                  mcx::mcvideo_service)});
+  out.push_back({"mcvideo regroup: removal", vregroup,
+                 mcx::regroup_xml({"remove", "sip:tg-1@mcx.test", "sip:pre-1@mcx.test", {}, {}},
+                                  mcx::mcvideo_service)});
+  return out;
+}
+
+//------------------------------------------------------------------------------
 // The validator catches the faults this client once had (the shared library's own forms), so a pass means valid.
 void check_controls() {
   // TS 24.379 annex F.1.2 and F.1.3 2) a), c): <req-type> and <resp-type> are of contentType. The library writes
@@ -812,6 +1089,7 @@ int main(int argc, char **argv) {
   check_controls();
   auto bodies = mcptt_info_bodies();
   for (auto &body : other_bodies()) bodies.push_back(std::move(body));
+  for (auto &body : mcvideo_bodies()) bodies.push_back(std::move(body));
   std::vector<mcx::xmlsec::SignedBody> signable;
   for (const auto &body : bodies) {
     validate(body);

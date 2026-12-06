@@ -15,7 +15,11 @@
 // function reads them so, clause 17.3.2.2.1 condition 2): the entries of its resource list hold only the two
 // Accept-Contact header fields in the headers portion of their SIP URI (steps 7 b) and 9 b)).
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19), RFC 3261, RFC 3326, RFC 3515, RFC 4488, RFC 4538, RFC 2392, RFC 5366,
+// The same REFERs serve the MCVideo client (TS 24.281 clauses 22.2.2.2.1, 22.2.3.2.1 and 22.2.5.2.1, which follow TS
+// 24.379 clauses 17.2.2.2.1, 17.2.3.2.1 and 17.2.5.2.1 with the MCVideo ICSI, media feature tag and mcvideo-info):
+// each takes the service profile, MCPTT unless given.
+//
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), RFC 3261, RFC 3326, RFC 3515, RFC 4488, RFC 4538, RFC 2392, RFC 5366,
 // RFC 3840, RFC 3841.
 
 #pragma once
@@ -62,8 +66,8 @@ struct Refer {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 17.2.2.2.1 step 17 (RFC 3840): the Contact with the g.3gpp.mcptt media feature tag and the
 // g.3gpp.icsi-ref media feature tag of the MCPTT ICSI, for the client's contact address `target`.
-inline std::string mcptt_contact(std::string_view target) {
-  return "<" + std::string(target) + ">;+g.3gpp.mcptt;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcptt\"";
+inline std::string mcptt_contact(std::string_view target, const ServiceProfile &service = mcptt_service) {
+  return "<" + std::string(target) + ">;+" + service.feature_tag + ";+g.3gpp.icsi-ref=\"" + service.icsi_encoded + "\"";
 }
 
 //------------------------------------------------------------------------------
@@ -72,11 +76,12 @@ inline std::string mcptt_contact(std::string_view target) {
 // names: the clause asks for it in every case), step 6 P-Preferred-Service, step 16 Target-Dialog and step 17 the
 // Contact.
 inline std::vector<SipHeader> refer_headers(std::string_view refer_to, const DialogIdentifiers &session,
-                                            std::string_view contact_target) {
-  auto headers = pre_established_refer_headers(refer_to, session);
+                                            std::string_view contact_target,
+                                            const ServiceProfile &service = mcptt_service) {
+  auto headers = pre_established_refer_headers(refer_to, session, service);
   if (std::none_of(headers.begin(), headers.end(), [](const SipHeader &header) { return header.name == "Require"; }))
     headers.push_back({"Require", "multiple-refer"});
-  headers.push_back({"Contact", mcptt_contact(contact_target)});
+  headers.push_back({"Contact", mcptt_contact(contact_target, service)});
   return headers;
 }
 
@@ -94,14 +99,14 @@ inline std::vector<SipHeader> refer_headers(std::string_view refer_to, const Dia
 //   - step 12: the MCPTT-Info body; step 13: the location-info body (others); step 14: the SDP offer when given;
 //     step 15 (clause 6.5 step 4): the SDP offer first.
 inline Refer setup_refer(const Request &request, const DialogIdentifiers &session, std::string_view content_id,
-                         std::string_view contact_target) {
+                         std::string_view contact_target, const ServiceProfile &service = mcptt_service) {
   if (request.info_xml.empty()) throw std::invalid_argument("an ad hoc group call REFER needs its MCPTT-Info");
   Refer refer;
-  refer.headers = refer_headers(cid_refer_to(content_id), session, contact_target);
+  refer.headers = refer_headers(cid_refer_to(content_id), session, contact_target, service);
   if (!request.sdp.empty()) refer.parts.push_back({"application/sdp", request.sdp});
-  BodyPart info{mcptt_mime, request.info_xml};
+  BodyPart info{service.info_mime, request.info_xml};
   if (request.target == Target::criteria) {
-    for (auto &header : refer_accept_contacts()) refer.headers.push_back(std::move(header));
+    for (auto &header : refer_accept_contacts(service)) refer.headers.push_back(std::move(header));
     info.content_id = std::string(content_id);
     refer.parts.push_back(std::move(info));
   } else {
@@ -109,7 +114,7 @@ inline Refer setup_refer(const Request &request, const DialogIdentifiers &sessio
     if (request.target == Target::alert_group && request.users.size() != 1)
       throw std::invalid_argument("the REFER of a call following an ad hoc emergency alert names its one group");
     std::vector<ReferEntry> entries;
-    for (const auto &user : request.users) entries.push_back({user, refer_accept_contacts(), {}});
+    for (const auto &user : request.users) entries.push_back({user, refer_accept_contacts(service), {}});
     refer.parts.push_back(refer_resource_list_part(entries, content_id, "mcx-entry"));
     refer.parts.push_back(std::move(info));
   }
@@ -122,7 +127,8 @@ inline Refer setup_refer(const Request &request, const DialogIdentifiers &sessio
 // 2) with, in the headers portion of the SIP URI, a Content-Type header field "application/vnd.3gpp.mcptt-info+xml"
 // and the hname "body" holding the MCPTT-Info (`info_xml`, with <session-type> "adhoc"), and, as the entries of the
 // setup REFER have (clause 17.2.2.2.1 step 7 b)), the two Accept-Contact header fields.
-inline std::string rejoin_refer_to(std::string_view session_identity, std::string_view info_xml) {
+inline std::string rejoin_refer_to(std::string_view session_identity, std::string_view info_xml,
+                                   const ServiceProfile &service = mcptt_service) {
   if (session_identity.empty() || session_identity.find_first_of("?<>\r\n \t") != std::string_view::npos)
     throw std::invalid_argument("invalid MCPTT session identity to rejoin");
   if (info_xml.empty()) throw std::invalid_argument("the rejoin REFER needs its MCPTT-Info");
@@ -135,8 +141,8 @@ inline std::string rejoin_refer_to(std::string_view session_identity, std::strin
     uri += escape_uri_header(value);
     separator = '&';
   };
-  for (const auto &header : refer_accept_contacts()) append(header.name, header.value);
-  append("Content-Type", mcptt_mime);
+  for (const auto &header : refer_accept_contacts(service)) append(header.name, header.value);
+  append("Content-Type", service.info_mime);
   append("body", info_xml);
   return "<" + uri + ">";
 }
@@ -146,12 +152,13 @@ inline std::string rejoin_refer_to(std::string_view session_identity, std::strin
 // session identity to release with the "method" SIP URI parameter "BYE", and, in the headers portion of the SIP URI
 // (RFC 3261 section 19.1.1), the Content-Type "application/vnd.3gpp.mcptt-info+xml" and the hname "body" holding the
 // MCPTT-Info (`info_xml`). Clause 11.1.1.2.2.1 p10 1)a)iv)D)I): the <release-reason> "in the SIP BYE request".
-inline std::string bye_refer_to_with_body(std::string_view session_identity, std::string_view info_xml) {
+inline std::string bye_refer_to_with_body(std::string_view session_identity, std::string_view info_xml,
+                                          const ServiceProfile &service = mcptt_service) {
   if (session_identity.empty() || session_identity.find_first_of("?<>\r\n \t") != std::string_view::npos)
     throw std::invalid_argument("invalid MCPTT session identity to release");
   if (info_xml.empty()) throw std::invalid_argument("the release REFER's BYE body needs its MCPTT-Info");
   return "<" + std::string(session_identity) + ";method=BYE?" + escape_uri_header("Content-Type") + "=" +
-         escape_uri_header(mcptt_mime) + "&" + escape_uri_header("body") + "=" + escape_uri_header(info_xml) + ">";
+         escape_uri_header(service.info_mime) + "&" + escape_uri_header("body") + "=" + escape_uri_header(info_xml) + ">";
 }
 
 //------------------------------------------------------------------------------
@@ -162,11 +169,13 @@ inline std::string bye_refer_to_with_body(std::string_view session_identity, std
 // <adhoc-emergency-ind> "true" and 5) the `resource_priority` of clause 6.2.8.1.15).
 inline Refer rejoin_refer(std::string_view session_identity, std::string_view uri_info_xml,
                           std::string_view body_info_xml, const DialogIdentifiers &session,
-                          std::string_view contact_target, std::string_view resource_priority = {}) {
+                          std::string_view contact_target, std::string_view resource_priority = {},
+                          const ServiceProfile &service = mcptt_service) {
   Refer refer;
-  refer.headers = refer_headers(rejoin_refer_to(session_identity, uri_info_xml), session, contact_target);
+  refer.headers =
+      refer_headers(rejoin_refer_to(session_identity, uri_info_xml, service), session, contact_target, service);
   if (!resource_priority.empty()) refer.headers.push_back({"Resource-Priority", std::string(resource_priority)});
-  refer.parts.push_back({mcptt_mime, std::string(body_info_xml)});
+  refer.parts.push_back({service.info_mime, std::string(body_info_xml)});
   return refer;
 }
 
@@ -191,8 +200,9 @@ inline std::vector<SipHeader> prearranged_rejoin_headers(std::string_view sessio
 // "BYE", step 8 Target-Dialog, and 17.2.3.2.1 1) the Reason header field (RFC 3326) with protocol SIP, cause 200 and
 // reason-text "User requested release" (as against the leave of clause 6.2.4.2, which has none).
 inline std::vector<SipHeader> release_refer_headers(std::string_view session_identity,
-                                                    const DialogIdentifiers &session) {
-  auto headers = pre_established_refer_headers(bye_refer_to(session_identity), session);
+                                                    const DialogIdentifiers &session,
+                                                    const ServiceProfile &service = mcptt_service) {
+  auto headers = pre_established_refer_headers(bye_refer_to(session_identity), session, service);
   headers.push_back({"Reason", "SIP;cause=200;text=\"User requested release\""});
   return headers;
 }

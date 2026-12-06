@@ -11,6 +11,20 @@
 
 namespace mcx {
 
+namespace {
+
+//------------------------------------------------------------------------------
+// Helper: the application/vnd.3gpp.mcvideo-info+xml body of a response, if it has one.
+std::optional<McpttInfo> mcvideo_response_info(const SipResponse &response) {
+  if (response.parts.empty() && response.body.empty()) return std::nullopt;
+  for (const auto &part :
+       response.parts.empty() ? std::vector<BodyPart>{{response.content_type, response.body}} : response.parts)
+    if (part.content_type.starts_with(mcvideo_service.info_mime)) return parse_service_info(part.body, mcvideo_service);
+  return std::nullopt;
+}
+
+} // namespace
+
 //------------------------------------------------------------------------------
 // TS 24.281 clause 6.2.8.1.15 (used by clauses 6.2.8.1.2, 6.2.8.1.12 and 6.2.8.3.3): the Resource-Priority header
 // field of an emergency or imminent peril call, from the MCVideo service configuration document (RFC 4412 with
@@ -91,9 +105,17 @@ void Client::require_mcvideo_target(const char *entry, const std::string &target
 }
 
 //------------------------------------------------------------------------------
+// Helper: the indications of a received INVITE or re-INVITE of the MCVideo call: the priority states they set
+// (mcvideo_invited_priority; the ad hoc group states of clause 22.2.2.1.2) and the call's priority.
+void Client::mcvideo_note_priority(const McpttInfo &info) {
+  if (mcvideo_call_ && mcvideo_call_->type != "adhoc") mcvideo_invited_priority(info);
+  mcvideo_note_call_priority(info);
+}
+
+//------------------------------------------------------------------------------
 // Helper: record the call's priority (emergency, imminent peril or normal) from the <emergency-ind> and
 // <imminentperil-ind> of a received mcvideo-info body.
-void Client::mcvideo_note_priority(const McpttInfo &info) {
+void Client::mcvideo_note_call_priority(const McpttInfo &info) {
   if (!mcvideo_call_) return;
   auto &call = *mcvideo_call_;
   // TS 24.281 clause 22.2.2.1.2 steps 4 and 5: an ad hoc group call's indications are <adhoc-emergency-ind> and
@@ -102,11 +124,6 @@ void Client::mcvideo_note_priority(const McpttInfo &info) {
     if (info.broadcast == true) call.broadcast = true;
     mcvideo_adhoc_priority(info);
     return;
-  }
-  // TS 24.281 clause 9.2.1.2.1.2 steps 4 c) and 5 b): the group's imminent peril state follows the indications.
-  if (call.type != "private") {
-    if (info.imminent_peril == true) mcvideo_set_imminent_state(call.group, 2);
-    if (info.emergency == true || info.imminent_peril == false) mcvideo_set_imminent_state(call.group, 1);
   }
   if (info.broadcast == true) call.broadcast = true;
   if (info.emergency == true)
@@ -118,6 +135,64 @@ void Client::mcvideo_note_priority(const McpttInfo &info) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.281 clauses 9.2.1.2.1.2 and 9.2.2.2.1.6 (an invitation to a prearranged or chat group call), 9.2.1.2.1.6 and
+// 9.2.2.2.1.2 (a re-INVITE in it), 10.2.2.2.2 (an invitation to a private call) and 10.2.2.2.3 (a re-INVITE in it):
+// the states the received indications set. The INVITE clauses have the "true" cases only, which the re-INVITE clauses
+// repeat; the "false" cases come in a re-INVITE.
+void Client::mcvideo_invited_priority(const McpttInfo &info) {
+  auto &call = *mcvideo_call_;
+  if (call.type == "private") {
+    if (info.emergency == true) {
+      // Clause 10.2.2.2.2 3) b), clause 10.2.2.2.3 1) b): "MVEPP 2: in-progress" for this private call.
+      mcvideo_set_private_priority_state(2);
+    } else if (info.emergency == false) {
+      // Clause 10.2.2.2.3 2) a) iii) B): <originated-by> this user's MCVideo ID: "MVPEA 1: no-alert".
+      if (!info.originated_by.empty() && info.originated_by == mcvideo_user()) mcvideo_set_private_alert_state(1);
+      mcvideo_set_private_priority_state(1); // 2) b) "MVEPP 1: no-emergency"
+      // 2) c) "MVEPC 3: emergency-call-granted" (annex G.11 "emergency-pc-granted") -> "MVEPC 1: emergency-pc-capable".
+      if (mcvideo_mvepc_ == 3) mcvideo_set_private_call_state(1);
+    }
+    return;
+  }
+  const auto &group = call.group;
+  using S = McvideoGroupState;
+  if (info.emergency == true) {
+    // Clause 9.2.1.2.1.2 4) b) to d) (9.2.2.2.1.6 3) b) to d)), clause 9.2.1.2.1.6 1) c) to e) (9.2.2.2.1.2 1) c) to
+    // e)): "MVEG 2: in-progress", "MVIG 1: no-imminent-peril", "MVIGC 1: imminent-peril-gc-capable".
+    mcvideo_set_group_state(S::mveg, group, 2);
+    mcvideo_set_group_state(S::mvig, group, 1);
+    mcvideo_set_group_state(S::mvigc, group, 1);
+  } else if (info.imminent_peril == true) {
+    // Clause 9.2.1.2.1.2 5) b) ("otherwise"), clause 9.2.1.2.1.6 2) b) ("MIG 2", read "MVIG 2"): "MVIG 2: in-progress".
+    mcvideo_set_group_state(S::mvig, group, 2);
+  }
+  if (info.emergency == false) {
+    // Clause 9.2.1.2.1.6 3) b) (9.2.2.2.1.2 3) b)): <alert-ind> "false": the emergency alert cancellation is shown
+    // (i)), with the user who originated the alert (ii) A): the <originated-by>; without it, the user cancelling, who
+    // cancels his own): that alert no longer among those shown to the user (mcvideo_alerts).
+    if (info.alert == false) {
+      const auto origin = info.originated_by.empty() ? info.calling_user : info.originated_by;
+      if (!origin.empty()) mcvideo_alerts_.erase(origin);
+    }
+    // Clause 9.2.1.2.1.6 3) b) ii) B) (9.2.2.2.1.2 3) b) ii) B)): the emergency alert cancelled with <originated-by>
+    // this user's MCVideo ID: "MVEA 1: no-alert"; annex G.1: an alert cancelled by an authorised user clears the
+    // MCVideo emergency state.
+    if (info.alert == false && !info.originated_by.empty() && info.originated_by == mcvideo_user()) {
+      mcvideo_set_group_alert_state(1);
+      mcvideo_set_emergency_state(false, "emergency alert cancelled by an authorised user");
+    }
+    mcvideo_set_group_state(S::mveg, group, 1); // 3) c) "MVEG 1: no-emergency"
+    // 3) d): "MVEGC 3: emergency-call-granted" -> "MVEGC 1: emergency-gc-capable".
+    if (mcvideo_group_state(S::mvegc, group) == 3) mcvideo_set_group_state(S::mvegc, group, 1);
+  }
+  if (info.imminent_peril == false) {
+    // Clause 9.2.1.2.1.6 4) b), c) (9.2.2.2.1.2 4) b), c)): "MVIG 1: no-imminent-peril", "MVIGC 1".
+    mcvideo_set_group_state(S::mvig, group, 1);
+    mcvideo_set_group_state(S::mvigc, group, 1);
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 24.281 clause 22.2.2.1.2 (and clause 22.2.2.2.2: a re-INVITE in the call is handled as the INVITE): the
 // emergency and imminent peril indications of an invitation to an ad hoc group call, received in the
 // application/vnd.3gpp.mcvideo-info+xml body: <adhoc-emergency-ind> and <imminentperil-ind> (the definitions 1) and 2)
@@ -125,14 +200,7 @@ void Client::mcvideo_note_priority(const McpttInfo &info) {
 void Client::mcvideo_adhoc_priority(const McpttInfo &info) {
   auto &call = *mcvideo_call_;
   if (call.group.empty()) return;
-  auto &states = mcvideo_adhoc_groups_[call.group];
-  if (!states.contains("emergency")) {
-    // Annex G.14, G.15, G.17, G.18: the initial states, before any call activity.
-    states = {{"emergency", "MVEAG 1: no-emergency"},
-              {"emergency_call", "MVEAGC 1: emergency-gc-capable"},
-              {"imminent", "MVIAG 1: no-imminent-peril"},
-              {"imminent_call", "MVIAGC 1: imminent-peril-gc-capable"}};
-  }
+  auto &states = mcvideo_adhoc_states(call.group);
   const bool was_emergency = states["emergency"] == "MVEAG 2: in-progress";
   const bool was_imminent = states["imminent"] == "MVIAG 2: in-progress";
   if (info.adhoc_emergency == true) {
@@ -170,14 +238,41 @@ void Client::mcvideo_adhoc_priority(const McpttInfo &info) {
 }
 
 //------------------------------------------------------------------------------
+// Helper: the ad hoc group states of [group] (annex G.14, G.15, G.17, G.18), in their initial states ("before any call
+// activity") when new. The group of an ad hoc group call this client requests is known from the 2xx (clause 22.2.2.1.1,
+// 2xx step 4): until then its states are kept under the empty group identity.
+Json &Client::mcvideo_adhoc_states(const std::string &group) {
+  auto &states = mcvideo_adhoc_groups_[group];
+  if (!states.contains("emergency"))
+    states = {{"emergency", "MVEAG 1: no-emergency"},
+              {"emergency_call", "MVEAGC 1: emergency-gc-capable"},
+              {"imminent", "MVIAG 1: no-imminent-peril"},
+              {"imminent_call", "MVIAGC 1: imminent-peril-gc-capable"}};
+  return states;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.281 clause 6.2.8.1.25 (with annex G.14 and G.17: "Emergency adhoc group call release request received from the
 // MCVideo server", "Imminent peril adhoc group call release request received from the MCVideo server"): on the release
 // of a priority ad hoc group call the group's emergency and imminent peril states and this client's call states return
 // to "MVEAG 1: no-emergency", "MVEAGC 1: emergency-gc-capable", "MVIAG 1: no-imminent-peril" and
 // "MVIAGC 1: imminent-peril-gc-capable" (steps 1 to 4).
 void Client::mcvideo_adhoc_released(const std::string &group) {
+  // Steps 1) to 4) for this client's own request: "MVEAGC 2" / "MVEAGC 3" -> "MVEAGC 1: emergency-gc-capable",
+  // "MVIAGC 2" / "MVIAGC 3" -> "MVIAGC 1: imminent-peril-gc-capable" (the origination state in the status document).
+  if (const auto origin = status_.find("mcvideo_adhoc_priority_state");
+      origin != status_.end() && origin->is_string()) {
+    const auto state = origin->get<std::string>();
+    if (state.starts_with("MVEAGC ")) *origin = "MVEAGC 1: emergency-gc-capable";
+    if (state.starts_with("MVIAGC ")) *origin = "MVIAGC 1: imminent-peril-gc-capable";
+  }
   const auto found = mcvideo_adhoc_groups_.find(group);
   if (found == mcvideo_adhoc_groups_.end()) return;
+  // A request whose ad hoc group was never named (refused, or released before its 2xx) leaves no group behind.
+  if (group.empty()) {
+    mcvideo_adhoc_groups_.erase(found);
+    return;
+  }
   const bool priority = (*found)["emergency"] != "MVEAG 1: no-emergency" || (*found)["imminent"] != "MVIAG 1: no-imminent-peril";
   *found = {{"emergency", "MVEAG 1: no-emergency"},
             {"emergency_call", "MVEAGC 1: emergency-gc-capable"},
@@ -328,15 +423,67 @@ void Client::mcvideo_change_priority(bool emergency, bool enabled, const std::st
   if (call.type == "private") parts.push_back({resource_lists_mime, private_call_resource_list(call.peer)});
   // TS 24.281 clause 6.2.8.3.2 step 3 b): the location report of the emergency alert trigger (clause 6.2.9.1).
   if (alert_requested)
-    parts.push_back(
-        {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+    parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
+
+  // The states the request sets when it is generated (annex G.1, G.3, G.4, G.7, G.8, G.10, G.11).
+  using S = McvideoGroupState;
+  const auto group = call.group;
+  const bool private_call = call.type == "private";
+  if (private_call && enabled) {
+    // Clause 10.2.2.2.5 1) with clause 6.2.8.3.2, from "MVEPC 1: emergency-pc-capable": 1) the MCVideo emergency state
+    // set if not already set, 2) "MVEPC 2: emergency-pc-requested", 5) "MVEPP 3: confirm-pending" (annex G.10 numbers
+    // it "MVEPP 4: confirm-pending") unless "MVEPP 2: in-progress".
+    if (mcvideo_mvepc_ == 1) {
+      mcvideo_set_emergency_state(true, "emergency private call");
+      mcvideo_set_private_call_state(2);
+      if (mcvideo_mvepp_ != 2) mcvideo_set_private_priority_state(4);
+    }
+  } else if (private_call) {
+    // Clause 10.2.2.2.4 2) with clause 6.2.8.3.6 (this user's emergency private call, "MVEPC 3: emergency-pc-granted"):
+    // the first case ("MVPEA 1: no-alert") 2) and the third (the alert cancelled too) 5) clear the MCVideo emergency
+    // state; the second (the call only, an alert outstanding) leaves it set (NOTE 3). Every case, and clause 6.2.8.3.8
+    // 2) (another user's emergency private call, 10.2.2.2.4 3)): "MVEPP 3: cancel-pending".
+    if (mcvideo_mvepc_ == 3 && cancel_alert_of.empty() && (call.alert_state == 1 || own_alert))
+      mcvideo_set_emergency_state(false, "emergency private call cancelled");
+    mcvideo_set_private_priority_state(3);
+  } else if (emergency && enabled) {
+    // Clause 9.2.1.2.1.3 3) a) (9.2.2.2.1.4) with clause 6.2.8.1.1: from "MVEGC 1: emergency-gc-capable", the MCVideo
+    // emergency state set (second case) and "MVEGC 2: emergency-call-requested" (both cases, 1)); 4) "MVEG 3:
+    // confirm-pending" (annex G.3 numbers it "MVEG 4: confirm-pending") unless "MVEG 2: in-progress".
+    if (mcvideo_group_state(S::mvegc, group) == 1) {
+      mcvideo_set_emergency_state(true, "emergency group call");
+      mcvideo_set_group_state(S::mvegc, group, 2);
+    }
+    if (mcvideo_group_state(S::mveg, group) != 2) mcvideo_set_group_state(S::mveg, group, 4);
+  } else if (emergency) {
+    // Clause 9.2.1.2.1.4 2) with clause 6.2.8.1.3 (this user's emergency group call, "MVEGC 3:
+    // emergency-call-granted"): with "MVEA 1: no-alert", 2) the MCVideo emergency state is cleared; with an alert
+    // outstanding (the call only, NOTE 3) it stays set. 6.2.8.1.3 3) / second case 2) and clause 6.2.8.1.14 2)
+    // (9.2.1.2.1.4 3)): "MVEG 3: cancel-pending". The alert state before the request, for the 4xx step 3 of clause
+    // 9.2.1.2.1.4.
+    mcvideo_group_alert_before_ = mcvideo_group_alert_state_;
+    if (cancel_alert_of.empty() && mcvideo_group_state(S::mvegc, group) == 3 && mcvideo_group_alert_state_ == 1)
+      mcvideo_set_emergency_state(false, "emergency group call cancelled");
+    mcvideo_set_group_state(S::mveg, group, 3);
+  } else if (enabled) {
+    // Clause 9.2.1.2.1.3 4) a) with clause 6.2.8.1.9 1): with "MVIGC 1: imminent-peril-gc-capable" and the group not in
+    // the in-progress emergency state (not "MVEG 2: in-progress"), a) "MVIGC 2: imminent-peril-call-requested", b)
+    // "MVIG 3: confirm-pending" (annex G.7 numbers it "MVIG 4: confirm-pending") unless "MVIG 2: in-progress".
+    if (mcvideo_group_state(S::mvigc, group) == 1 && mcvideo_group_state(S::mveg, group) != 2) {
+      mcvideo_set_group_state(S::mvigc, group, 2);
+      if (mcvideo_group_state(S::mvig, group) != 2) mcvideo_set_group_state(S::mvig, group, 4);
+    }
+  } else {
+    // Clause 9.2.1.2.1.5 2) with clause 6.2.8.1.11 2): "MVIG 3: cancel-pending".
+    mcvideo_set_group_state(S::mvig, group, 3);
+  }
 
   // The re-INVITE asks for MCVideo like the initial INVITE (Accept-Contact, P-Preferred-Service).
   auto headers = mcvideo_call_headers();
   for (const auto &header : mcvideo_priority_headers(info)) headers.push_back(header);
   sip_.reinvite(
       call.dialog, call.local, parts,
-      [this, emergency, enabled, cancel_alert_of, alert_requested](const SipResponse &response) {
+      [this, emergency, enabled, cancel_alert_of, alert_requested, group, private_call](const SipResponse &response) {
         if (response.status_code < 200) return;
         if (mcvideo_call_ && mcvideo_call_->type == "private" && emergency)
           mcvideo_private_alert_answer(response, enabled, alert_requested, !cancel_alert_of.empty());
@@ -347,15 +494,50 @@ void Client::mcvideo_change_priority(bool emergency, bool enabled, const std::st
         if (!cancel_alert_of.empty()) mcvideo_alert_result_["cancelled_alert_of"] = cancel_alert_of;
         if (response.status_code < 300 && mcvideo_call_)
           mcvideo_call_->priority = enabled ? (emergency ? "emergency" : "imminent") : "normal";
-        // TS 24.281 annex G.1: an upgrade to an emergency call sets the MCVideo emergency state; the emergency call
-        // cancelled by its initiator clears it when no emergency alert of the user is outstanding.
-        if (response.status_code < 300 && emergency && enabled) mcvideo_set_emergency_state(true, "emergency call");
-        if (response.status_code < 300 && emergency && !enabled && cancel_alert_of.empty() &&
-            mcvideo_group_alert_state_ == 1 && !mcvideo_alerting_)
-          mcvideo_set_emergency_state(false, "emergency call cancelled");
         if (response.status_code < 300 && !cancel_alert_of.empty()) mcvideo_alerts_.erase(cancel_alert_of);
         status_["mcvideo_priority_state"] = response.status_code < 300 ? (enabled ? "in-progress" : "none")
                                                                       : (enabled ? "none" : "in-progress");
+        using S = McvideoGroupState;
+        const auto answer = mcvideo_response_info(response);
+        if (enabled && private_call) {
+          mcvideo_private_priority_answer(response); // clause 10.2.2.2.5: clauses 6.2.8.3.4, 6.2.8.3.5
+        } else if (enabled) {
+          mcvideo_group_priority_answer(group, response); // clause 9.2.1.2.1.3: clauses 6.2.8.1.4, 6.2.8.1.5
+        } else if (private_call && response.status_code < 300) {
+          // Clause 10.2.2.2.4, 2xx: 2) "MVEPP 1: no-emergency", 3) "MVEPC 1: emergency-pc-capable" (4) the alert:
+          // mcvideo_private_alert_answer).
+          mcvideo_set_private_priority_state(1);
+          mcvideo_set_private_call_state(1);
+        } else if (private_call) {
+          // Clause 10.2.2.2.4, 4xx to 6xx: 1) <emergency-ind> "true", or 3) no mcvideo-info body: "MVEPP 2:
+          // in-progress" (2) and the alert of 3): mcvideo_private_alert_answer).
+          if (!answer || answer->emergency == true) mcvideo_set_private_priority_state(2);
+        } else if (emergency && response.status_code < 300) {
+          // Clause 9.2.1.2.1.4 (9.2.2.2.1.3), 2xx: 2) "MVEG 1: no-emergency", 3) "MVEGC 1: emergency-gc-capable", 4)
+          // from "MVEA 4: Emergency-alert-cancel-pending", without <originated-by> sent and without the
+          // mcvideo-warn-code "149": "MVEA 1: no-alert".
+          mcvideo_set_group_state(S::mveg, group, 1);
+          mcvideo_set_group_state(S::mvegc, group, 1);
+          if (mcvideo_group_alert_state_ == 4 && cancel_alert_of.empty() && !info_pending(response))
+            mcvideo_set_group_alert_state(1);
+        } else if (emergency) {
+          // Clause 9.2.1.2.1.4 (9.2.2.2.1.3), 4xx to 6xx: 1) "MVEG 2: in-progress"; without <originated-by> sent, 2) an
+          // <alert-ind> "true" in the response: "MVEA 3: emergency-alert-initiated", 3) no <alert-ind>: the MVEA state
+          // reverts to its value before the request.
+          mcvideo_set_group_state(S::mveg, group, 2);
+          if (cancel_alert_of.empty() && answer && answer->alert == true)
+            mcvideo_set_group_alert_state(3);
+          else if (cancel_alert_of.empty() && (!answer || !answer->alert))
+            mcvideo_set_group_alert_state(mcvideo_group_alert_before_);
+        } else if (response.status_code < 300) {
+          // Clause 9.2.1.2.1.5 (9.2.2.2.1.5), 2xx: 2) "MVIG 1: no-imminent-peril", 3) "MVIGC 1".
+          mcvideo_set_group_state(S::mvig, group, 1);
+          mcvideo_set_group_state(S::mvigc, group, 1);
+        } else if (!answer || answer->imminent_peril != false) {
+          // Clause 9.2.1.2.1.5 (9.2.2.2.1.5), 4xx to 6xx: 1) a) <imminentperil-ind> "true" or b) none: "MVIG 2:
+          // in-progress".
+          mcvideo_set_group_state(S::mvig, group, 2);
+        }
       },
       headers);
   if (alert_requested) mcvideo_set_private_alert_state(2);
@@ -363,7 +545,7 @@ void Client::mcvideo_change_priority(bool emergency, bool enabled, const std::st
     call.alert_state_before = call.alert_state;
     mcvideo_set_private_alert_state(4);
   }
-  // MVEG 3 / MVEPP 3 (cancel-pending) or the pending upgrade, until the final response.
+  // The legacy view of the pending request (the annex G states above are the specification's).
   status_["mcvideo_priority_state"] = enabled ? "requested" : "cancel-pending";
   event("mcvideo_priority_change_requested",
         {{"emergency", emergency}, {"enabled", enabled}, {"cancel_alert_of", cancel_alert_of}});
@@ -417,10 +599,7 @@ void Client::mcvideo_private_alert_answer(const SipResponse &response, bool upgr
     if (call.alert_state == 4 && !third_party && !info_pending(response)) mcvideo_set_private_alert_state(1);
     return;
   }
-  std::optional<McpttInfo> info;
-  for (const auto &part :
-       response.parts.empty() ? parse_body_parts(response.content_type, response.body) : response.parts)
-    if (part.content_type.starts_with(mcvideo_service.info_mime)) info = parse_service_info(part.body, mcvideo_service);
+  const auto info = mcvideo_response_info(response); // a response without a body has none
   if (info && info->alert == true && !third_party)
     mcvideo_set_private_alert_state(3); // step 2
   else if (!info && call.alert_state == 4)
@@ -446,13 +625,15 @@ void Client::mcvideo_private_alert_info(const McpttInfo &info) {
 }
 
 //------------------------------------------------------------------------------
-// Helper: the MCVideo emergency alert state (TS 24.281 annex G.5) of the alert sent with an emergency group call, in
-// the status document.
+// Helper: the MCVideo emergency alert state (TS 24.281 annex G.5) of this user's emergency alert, sent with an
+// emergency group call or alone (clause 11.2.1), in the status document; the alert is this user's own alert
+// (mcvideo_alerting_) while initiated or its cancellation pending.
 void Client::mcvideo_set_group_alert_state(int state) {
   static const char *names[] = {"", "MVEA 1: no-alert", "MVEA 2: emergency-alert-confirm-pending",
-                                "MVEA 3: emergency-alert-initiated"};
-  if (state < 1 || state > 3) return;
+                                "MVEA 3: emergency-alert-initiated", "MVEA 4: Emergency-alert-cancel-pending"};
+  if (state < 1 || state > 4) return;
   mcvideo_group_alert_state_ = state;
+  mcvideo_alerting_ = state >= 3;
   status_["mcvideo_alert_state"] = names[state];
 }
 
@@ -466,51 +647,280 @@ void Client::mcvideo_set_emergency_state(bool set, const char *cause) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.281 clause 11.2.1.1: an MCVideo emergency alert on the configured group, with this UE's location, or its
-// cancellation (TS 24.281 clause 11.2.1.2).
-void Client::mcvideo_alert(bool enabled) {
+// TS 24.281 clause 11.2.1.1: an MCVideo emergency alert on the selected group, with this UE's location, or its
+// cancellation (TS 24.281 clause 11.2.1.2) on the selected group or on [target]. A cancellation may name the user whose
+// alert it cancels ([originated_by], another user's: 11.2.1.2 p2 4) c)) and may also ask for the cancellation of the
+// group's in-progress emergency state ([cancel_emergency]: 11.2.1.2 p2 5)).
+void Client::mcvideo_alert(bool enabled, const std::string &originated_by, const std::string &target,
+                           bool cancel_emergency) {
   if (!mcvideo_authorized_) throw std::runtime_error("MCVideo alert requires authorisation");
+  if (enabled && (!originated_by.empty() || !target.empty() || cancel_emergency))
+    throw std::runtime_error("the user=, group= and emergency arguments go with an emergency alert cancellation");
+  if (originated_by == mcvideo_user()) throw std::runtime_error("user= names another user's emergency alert");
+  const auto group = target.empty() ? mcvideo_group() : target;
   // TS 24.281 clause 11.2.1.1 p1, before the authorisation of p2: a group whose document has
   // <preconfigured-group-use-only> "true": 1) the user is told that alerts are not allowed on it, 2) the remainder is
   // skipped (nothing sent). The cancellation (clause 11.2.1.2) has no such condition.
-  if (enabled) require_alerts_allowed_on(mcvideo_group(), "mcvideo");
-  // TS 24.281 clause 6.2.8.1.6: the user's authorisation for the alert or its cancellation.
+  if (enabled) require_alerts_allowed_on(group, "mcvideo");
+  // TS 24.281 clause 6.2.8.1.6: the user's authorisation for the alert or its cancellation (p3: the
+  // <allow-cancel-emergency-alert>, whoever originated the alert).
   require_mcvideo_profile(enabled ? "allow-activate-emergency-alert" : "allow-cancel-emergency-alert",
                           enabled ? "emergency alert" : "emergency alert cancellation");
-  // Clause 6.2.8.1.6 2): the alert's target, the configured group.
-  if (enabled) require_mcvideo_target("group_emergency_alert", mcvideo_group(), "emergency alert");
+  // Clause 6.2.8.1.6 2): the alert's target, the selected group.
+  if (enabled) require_mcvideo_target("group_emergency_alert", group, "emergency alert");
   McpttInfo info;
-  info.request_uri = mcvideo_group();
+  info.request_uri = group; // clauses 11.2.1.1 p4 4) a), 11.2.1.2 p2 4) a)
   info.client_id = client_id();
   info.alert = enabled; // alert-ind alone: the alert is not an emergency call (TS 24.281 clause 11.2.1.1)
+  // TS 24.281 clause 11.2.1.2 p2 4) c): another user's alert cancelled: <originated-by> that user's MCVideo ID.
+  info.originated_by = originated_by;
+  // TS 24.281 clause 11.2.1.2 p2 5): the in-progress emergency state of the group cancelled as well, when that is an
+  // authorised request as determined by clause 6.2.8.1.7 (<allow-cancel-group-emergency> "true"): <emergency-ind>
+  // "false". An unauthorised one leaves the element out (the alert cancellation is still sent); the user is told.
+  if (cancel_emergency) {
+    if (mcvideo_profile_allows("allow-cancel-group-emergency"))
+      info.emergency = false;
+    else
+      event("mcvideo_not_authorised", {{"action", "allow-cancel-group-emergency"},
+                                       {"request", "in-progress emergency group state cancellation"}});
+  }
+  // TS 24.281 clauses 11.2.1.1 p4 4) d) and 11.2.1.2 p2 4) d): the functional alias in use, if any.
+  info.functional_alias = mcvideo_presented_alias();
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
   if (enabled)
-    parts.push_back(
-        {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+    parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
   const auto boundary = "mcvideo-" + random_id();
   const auto headers = mcvideo_call_headers();
   const auto [type, body] = message_body(parts, boundary);
-  sip_.request("MESSAGE", mcvideo_service_uri(), type, body, headers, [this, enabled](const SipResponse &response) {
-    if (response.status_code < 200) return;
-    mcvideo_alert_result_ = {{"action", "alert"},
-                             {"enabled", enabled},
-                             {"status", response.status_code},
-                             {"warning", std::string(get_header(response.headers, "Warning"))}};
-    if (response.status_code < 300) mcvideo_alerting_ = enabled;
-    // TS 24.281 annex G.1: the emergency alert initiated sets the MCVideo emergency state, its cancellation by the
-    // initiator clears it.
-    if (response.status_code < 300) mcvideo_set_emergency_state(enabled, enabled ? "emergency alert" : "emergency alert cancelled");
-  });
-  event("mcvideo_alert_requested", {{"enabled", enabled}});
+  // The <originated-by> of the request sent last, which the receipt (clause 11.2.1.2 p3) and a refusal (p4) are read
+  // against: their steps apply to a request without one.
+  mcvideo_alert_sent_originated_by_ = originated_by;
+  if (enabled) {
+    // TS 24.281 clause 11.2.1.1: 7) the MCVideo emergency state set if not already set, 8) "MVEA 2:
+    // emergency-alert-confirm-pending".
+    mcvideo_set_emergency_state(true, "emergency alert");
+    mcvideo_set_group_alert_state(2);
+  } else if (originated_by.empty()) {
+    // TS 24.281 clause 11.2.1.2 7): the cancellation without <originated-by> (this user's own alert): "MVEA 4:
+    // Emergency-alert-cancel-pending". Another user's alert leaves this user's MVEA state as it is.
+    mcvideo_set_group_alert_state(4);
+  }
+  const bool third_party = !originated_by.empty();
+  sip_.request("MESSAGE", mcvideo_service_uri(), type, body, headers,
+               [this, enabled, third_party, originated_by](const SipResponse &response) {
+                 if (response.status_code < 200) return;
+                 mcvideo_alert_result_ = {{"action", "alert"},
+                                          {"enabled", enabled},
+                                          {"status", response.status_code},
+                                          {"warning", std::string(get_header(response.headers, "Warning"))}};
+                 if (third_party) mcvideo_alert_result_["cancelled_alert_of"] = originated_by;
+                 if (enabled) {
+                   // TS 24.281 clause 11.2.1.1: a 2xx sets "MVEA 3: emergency-alert-initiated", a 4xx, 5xx or 6xx
+                   // "MVEA 1: no-alert" (NOTE 2: the MCVideo emergency state is left set).
+                   mcvideo_set_group_alert_state(response.status_code < 300 ? 3 : 1);
+                   return;
+                 }
+                 // TS 24.281 clause 11.2.1.2: a 2xx changes no state (the <alert-ind-rcvd> receipt does,
+                 // mcvideo_alert_notification); a 4xx, 5xx or 6xx with 1) <alert-ind> "true", or 2) without
+                 // <alert-ind>, in "MVEA 4", the request sent without <originated-by>, sets "MVEA 3:
+                 // emergency-alert-initiated".
+                 if (response.status_code < 300 || third_party) return;
+                 const auto answer = mcvideo_response_info(response);
+                 if (mcvideo_group_alert_state_ == 4 && (!answer || answer->alert != false))
+                   mcvideo_set_group_alert_state(3);
+               });
+  Json requested{{"enabled", enabled}, {"group", group}};
+  if (third_party) requested["originated_by"] = originated_by;
+  if (info.emergency == false) requested["emergency"] = false;
+  event("mcvideo_alert_requested", requested);
 }
 
 //------------------------------------------------------------------------------
 // Helper: the MCVideo imminent peril group state of a group (TS 24.281 annex G.7), in the status document.
 void Client::mcvideo_set_imminent_state(const std::string &group, int state) {
-  if (group.empty()) return;
-  static const char *names[] = {"", "MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending"};
+  if (group.empty() || state < 1 || state > 4) return;
+  static const char *names[] = {"", "MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending",
+                                "MVIG 4: confirm-pending"};
   mcvideo_imminent_groups_[group] = names[state];
   status_["mcvideo_imminent_groups"] = mcvideo_imminent_groups_;
+}
+
+//------------------------------------------------------------------------------
+// Helper: a per-group state of TS 24.281 annex G.3 (MVEG), G.4 (MVEGC), G.7 (MVIG) or G.8 (MVIGC): its number, 1 (the
+// initial state, "prior to any call activity") for a group without an entry.
+int Client::mcvideo_group_state(McvideoGroupState which, const std::string &group) const {
+  const Json &states = which == McvideoGroupState::mveg    ? mcvideo_emergency_groups_
+                       : which == McvideoGroupState::mvegc ? mcvideo_emergency_group_calls_
+                       : which == McvideoGroupState::mvig  ? mcvideo_imminent_groups_
+                                                           : mcvideo_imminent_group_calls_;
+  const auto found = states.find(group);
+  if (found == states.end() || !found->is_string()) return 1;
+  const auto name = found->get<std::string>();
+  const auto space = name.find(' ');
+  return space == std::string::npos ? 1 : std::atoi(name.c_str() + space + 1);
+}
+
+//------------------------------------------------------------------------------
+// Helper: set a per-group state of TS 24.281 annex G.3, G.4, G.7 or G.8 by its number, with the annex's name, in the
+// status document.
+void Client::mcvideo_set_group_state(McvideoGroupState which, const std::string &group, int state) {
+  if (group.empty()) return;
+  if (which == McvideoGroupState::mvig) return mcvideo_set_imminent_state(group, state);
+  static const char *mveg[] = {"", "MVEG 1: no-emergency", "MVEG 2: in-progress", "MVEG 3: cancel-pending",
+                               "MVEG 4: confirm-pending"};
+  static const char *mvegc[] = {"", "MVEGC 1: emergency-gc-capable", "MVEGC 2: emergency-call-requested",
+                                "MVEGC 3: emergency-call-granted"};
+  static const char *mvigc[] = {"", "MVIGC 1: imminent-peril-gc-capable", "MVIGC 2: imminent-peril-call-requested",
+                                "MVIGC 3: imminent-peril-call-granted"};
+  if (state < 1 || state > (which == McvideoGroupState::mveg ? 4 : 3)) return;
+  const char *name = which == McvideoGroupState::mveg    ? mveg[state]
+                     : which == McvideoGroupState::mvegc ? mvegc[state]
+                                                         : mvigc[state];
+  auto &states = which == McvideoGroupState::mveg    ? mcvideo_emergency_groups_
+                 : which == McvideoGroupState::mvegc ? mcvideo_emergency_group_calls_
+                                                     : mcvideo_imminent_group_calls_;
+  const char *key = which == McvideoGroupState::mveg    ? "mcvideo_emergency_groups"
+                    : which == McvideoGroupState::mvegc ? "mcvideo_emergency_group_calls"
+                                                        : "mcvideo_imminent_group_calls";
+  const auto before = states.value(group, std::string{});
+  states[group] = name;
+  status_[key] = states;
+  if (before != name) event("mcvideo_group_state", {{"group", group}, {"state", name}, {"from", before}});
+}
+
+//------------------------------------------------------------------------------
+// Helper: the MCVideo emergency private priority state (TS 24.281 annex G.10) of the private call.
+void Client::mcvideo_set_private_priority_state(int state) {
+  static const char *names[] = {"", "MVEPP 1: no-emergency", "MVEPP 2: in-progress", "MVEPP 3: cancel-pending",
+                                "MVEPP 4: confirm-pending"};
+  if (state < 1 || state > 4) return;
+  mcvideo_mvepp_ = state;
+  status_["mcvideo_private_priority_state"] = names[state];
+}
+
+//------------------------------------------------------------------------------
+// Helper: the MCVideo emergency private call state (TS 24.281 annex G.11) of the private call.
+void Client::mcvideo_set_private_call_state(int state) {
+  static const char *names[] = {"", "MVEPC 1: emergency-pc-capable", "MVEPC 2: emergency-pc-requested",
+                                "MVEPC 3: emergency-pc-granted"};
+  if (state < 1 || state > 3) return;
+  mcvideo_mvepc_ = state;
+  status_["mcvideo_private_call_state"] = names[state];
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.2.8.1.4 (a 2xx) and clause 6.2.8.1.5 (a 4xx, 5xx or 6xx) to a request for a priority group call
+// on [group], from clauses 9.2.1.2.1.1 and 9.2.2.2.1.1 (the INVITE, "if the MCVideo emergency group call state is set
+// to "MVEGC 2" or "MVEGC 3" or the MCVideo imminent peril group call state is set to "MVIGC 2" or "MVIGC 3"") and
+// clauses 9.2.1.2.1.3 and 9.2.2.2.1.4 (the upgrade re-INVITE). The emergency alert sent with the call (6.2.8.1.4 1) b),
+// 6.2.8.1.5 1) c)) is settled by mcvideo_invite_answered, which knows whether the request carried it.
+void Client::mcvideo_group_priority_answer(const std::string &group, const SipResponse &response) {
+  using S = McvideoGroupState;
+  const int mvegc = mcvideo_group_state(S::mvegc, group), mvigc = mcvideo_group_state(S::mvigc, group);
+  if (response.status_code < 300) {
+    if (mvegc == 2 || mvegc == 3) {
+      if (mcvideo_group_state(S::mveg, group) != 2) mcvideo_set_group_state(S::mveg, group, 2); // 1) a)
+      mcvideo_set_group_state(S::mvegc, group, 3);                                               // 1) c)
+      mcvideo_set_group_state(S::mvigc, group, 1);                                               // 1) d)
+      mcvideo_set_group_state(S::mvig, group, 1);
+    } else if ((mvigc == 2 || mvigc == 3) && !info_pending(response)) {
+      mcvideo_set_group_state(S::mvigc, group, 3); // 2) a)
+      mcvideo_set_group_state(S::mvig, group, 2);  // 2) b)
+    }
+    return;
+  }
+  if (mvegc == 2 || mvegc == 3) {
+    mcvideo_set_group_state(S::mvegc, group, 1); // 1) a)
+    // 1) b): "MVEG 3: confirm-pending" (annex G.3: "MVEG 4: confirm-pending") -> "MVEG 1: no-emergency".
+    if (mcvideo_group_state(S::mveg, group) == 4) mcvideo_set_group_state(S::mveg, group, 1);
+  }
+  if (mvigc == 2 || mvigc == 3) {
+    mcvideo_set_group_state(S::mvig, group, 1);  // 2) a)
+    mcvideo_set_group_state(S::mvigc, group, 1); // 2) b)
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.2.8.3.4 (a 2xx) and clause 6.2.8.3.5 (a 4xx, 5xx or 6xx) to a request for an MCVideo emergency
+// private call, from clause 10.2.2.2.1 (the INVITE) and clause 10.2.2.2.5 (the upgrade re-INVITE), with "MVEPC 2:
+// emergency-pc-requested" or "MVEPC 3: emergency-pc-granted". The private emergency alert (6.2.8.3.4 3), 6.2.8.3.5 3))
+// is settled where the response is handled (mcvideo_invite_answered, mcvideo_private_alert_answer).
+void Client::mcvideo_private_priority_answer(const SipResponse &response) {
+  if (mcvideo_mvepc_ != 2 && mcvideo_mvepc_ != 3) return;
+  if (response.status_code < 300) {
+    if (mcvideo_mvepp_ != 2) mcvideo_set_private_priority_state(2); // 6.2.8.3.4 1)
+    mcvideo_set_private_call_state(3);                              // 6.2.8.3.4 2)
+    return;
+  }
+  mcvideo_set_private_call_state(1); // 6.2.8.3.5 1)
+  // 6.2.8.3.5 2): "MVEPP 3: confirm-pending" (annex G.10: "MVEPP 4: confirm-pending") -> "MVEPP 1: no-emergency".
+  if (mcvideo_mvepp_ == 4) mcvideo_set_private_priority_state(1);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.2.8.1.13 (from clauses 9.2.1.2.1.1, 9.2.1.2.1.3, 9.2.1.2.1.4 and their chat equivalents): a SIP
+// INFO request with the g.3gpp.mcvideo-info package in the dialog of a priority group call, with one or more of
+// <alert-ind>, <imminentperil-ind> and <emergency-ind>; 1) the 200 (OK) is sent by the caller.
+void Client::mcvideo_group_priority_info(const McpttInfo &info) {
+  using S = McvideoGroupState;
+  const auto group = mcvideo_call_->group;
+  const int alert_state = mcvideo_group_alert_state_;
+  // 2) "MVEGC 3: emergency-call-granted" and a) "MVEA 2: emergency-alert-confirm-pending": i) <alert-ind> "false" ->
+  // "MVEA 1: no-alert", ii) "true" -> "MVEA 3: emergency-alert-initiated".
+  if (mcvideo_group_state(S::mvegc, group) == 3 && alert_state == 2 && info.alert)
+    mcvideo_set_group_alert_state(*info.alert ? 3 : 1);
+  // 3) "MVIGC 2" or "MVIGC 3", a) <imminentperil-ind> "false" with <emergency-ind> "true": i) "MVIG 1:
+  // no-imminent-peril", ii) "MVIGC 1: imminent-peril-capable", iii) "MVEG 2: in-progress".
+  const int mvigc = mcvideo_group_state(S::mvigc, group);
+  if ((mvigc == 2 || mvigc == 3) && info.imminent_peril == false && info.emergency == true) {
+    mcvideo_set_group_state(S::mvig, group, 1);
+    mcvideo_set_group_state(S::mvigc, group, 1);
+    mcvideo_set_group_state(S::mveg, group, 2);
+  }
+  // 4) the request sent without <originated-by> (this user's own cancellation: the only one that sets MVEA 4) and
+  // "MVEA 4: Emergency-alert-cancel-pending": a) <alert-ind> "true" -> "MVEA 3", b) "false" -> "MVEA 1".
+  if (alert_state == 4 && info.alert) mcvideo_set_group_alert_state(*info.alert ? 3 : 1);
+  event("mcvideo_group_priority_info",
+        {{"group", group},
+         {"emergency", info.emergency ? Json(*info.emergency) : Json()},
+         {"imminent_peril", info.imminent_peril ? Json(*info.imminent_peril) : Json()},
+         {"alert", info.alert ? Json(*info.alert) : Json()},
+         {"alert_state", status_.value("mcvideo_alert_state", std::string("MVEA 1: no-alert"))}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.2.8.1.17 (a group call) and clause 6.2.8.1.18 (a private call): the user releases a priority call
+// in progress or being established.
+void Client::mcvideo_priority_released() {
+  if (!mcvideo_call_) return;
+  using S = McvideoGroupState;
+  const auto &call = *mcvideo_call_;
+  if (call.type == "private") {
+    // 6.2.8.1.18 1) "MVEPC 2: emergency-call-requested" (annex G.11 "emergency-pc-requested"): a) "MVEPC 1:
+    // emergency-pc-capable", b) "MVEPP 3: confirm-pending" (annex G.10 "MVEPP 4") -> "MVEPP 1: no-emergency", c)
+    // "MVPEA 2: emergency-alert-confirm-pending" -> "MVPEA 1: no-alert".
+    if (mcvideo_mvepc_ == 2) {
+      mcvideo_set_private_call_state(1);
+      if (mcvideo_mvepp_ == 4) mcvideo_set_private_priority_state(1);
+      if (call.alert_state == 2) mcvideo_set_private_alert_state(1);
+    }
+    return;
+  }
+  if (call.type == "adhoc") return; // clause 6.2.8.1.25: mcvideo_adhoc_released
+  const auto group = call.group;
+  // 6.2.8.1.17 1) "MVEGC 2: emergency-call-requested": a) "MVEGC 1: emergency-gc-capable", b) "MVEG 3: confirm-pending"
+  // (annex G.3 "MVEG 4") -> "MVEG 1: no-emergency", c) "MVEA 2: emergency-alert-confirm-pending" -> "MVEA 1: no-alert".
+  if (mcvideo_group_state(S::mvegc, group) == 2) {
+    mcvideo_set_group_state(S::mvegc, group, 1);
+    if (mcvideo_group_state(S::mveg, group) == 4) mcvideo_set_group_state(S::mveg, group, 1);
+    if (mcvideo_group_alert_state_ == 2) mcvideo_set_group_alert_state(1);
+  }
+  // 6.2.8.1.17 2) "MVIGC 2: imminent-peril-call-requested": a) "MVIG 3: confirm-pending" (annex G.7 "MVIG 4") ->
+  // "MVIG 1: no-imminent-peril", b) "MVIGC 1: imminent-peril-capable".
+  if (mcvideo_group_state(S::mvigc, group) == 2) {
+    if (mcvideo_group_state(S::mvig, group) == 4) mcvideo_set_group_state(S::mvig, group, 1);
+    mcvideo_set_group_state(S::mvigc, group, 1);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -607,18 +1017,31 @@ SipResponse Client::mcvideo_message(const SipMessage &message) {
         return response;
       }
       // TS 24.281 clause 12.1A.1.3: the receipt of this user's alert, or of its cancellation, which ends it.
+      // TS 24.281 clause 12.1A.1.2 (this client's cancellation never carries <originated-by>): 2) <adhoc-alert-ind>
+      // "true" in "AH-MEA 4: adhoc-emergency-alert-cancel-pending" (the cancellation refused), like the receipt of the
+      // alert itself in "AH-MEA 2", "AH-MEA 3: adhoc-emergency-alert-initiated"; 1) "false" in "AH-MEA 4": a) "AH-MEA
+      // 1: no-adhoc-alert", b) the MCVideo emergency state cleared if not already cleared.
       if (*info.adhoc_alert) {
-        if (mcvideo_ah_mea_ == 2) mcvideo_ah_mea_ = 3;
+        if (mcvideo_ah_mea_ == 2 || mcvideo_ah_mea_ == 4) mcvideo_ah_mea_ = 3;
         mcvideo_adhoc_alert_group_ = info.calling_group;
       } else if (mcvideo_ah_mea_ == 4) {
         mcvideo_ah_mea_ = 1;
         mcvideo_adhoc_alert_group_.clear();
+        mcvideo_set_emergency_state(false, "ad hoc group emergency alert cancelled");
       }
     } else if (*info.adhoc_alert) {
       mcvideo_adhoc_alerts_[info.calling_group] = {{"initiator", info.calling_user},
                                                    {"criteria", info.participant_criteria}};
     } else {
       mcvideo_adhoc_alerts_.erase(info.calling_group);
+      // TS 24.281 clause 12.1A.1.3 2) b): a cancellation whose <originated-by> is this user's MCVideo ID: "AH-MEA 1:
+      // no-adhoc-alert"; annex G.1: the ad hoc emergency alert cancelled by an authorised user clears the MCVideo
+      // emergency state.
+      if (!info.originated_by.empty() && info.originated_by == mcvideo_user()) {
+        mcvideo_ah_mea_ = 1;
+        mcvideo_adhoc_alert_group_.clear();
+        mcvideo_set_emergency_state(false, "ad hoc group emergency alert cancelled by an authorised user");
+      }
     }
     event("mcvideo_adhoc_alert_notification", {{"group", info.calling_group}, {"active", *info.adhoc_alert}});
     return response;
@@ -632,29 +1055,89 @@ SipResponse Client::mcvideo_message(const SipMessage &message) {
     selection_outcome(mcvideo_service, info);
     return response;
   }
+  // TS 24.281 clause 11.2.1.2: the receipt of this client's emergency alert or its cancellation (<alert-ind-rcvd>
+  // "true" with this client's <mcvideo-client-id>); clause 11.2.1.3: an emergency notification about a group.
+  if (info.alert_received == true && info.client_id != client_id()) {
+    response.status_code = 403;
+    return response;
+  }
+  mcvideo_alert_notification(info);
+  if (info.alert == true && info.alert_received != true) {
+    const auto origin = info.originated_by.empty() ? info.calling_user : info.originated_by;
+    const auto parts = message.parts.empty() ? parse_body_parts(message.content_type, message.body) : message.parts;
+    if (const auto location = parse_emergency_location_parts(parts))
+      mcvideo_alerts_[origin]["location"] = {{"latitude", location->latitude}, {"longitude", location->longitude}};
+  }
+  mcvideo_note_call_priority(info);
+  return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 11.2.1.2 (the receipt, <alert-ind-rcvd> "true" with this client's ID, of this user's emergency alert
+// or its cancellation) and clause 11.2.1.3 with clause 9.2.5.2.2 (an emergency notification: another user's alert or
+// its cancellation, and the group's in-progress emergency and imminent peril states, for a group with or without a
+// call of this client). The group is the <mcvideo-calling-group-id>.
+void Client::mcvideo_alert_notification(const McpttInfo &info) {
+  using S = McvideoGroupState;
+  const auto group = info.calling_group.empty() ? info.request_uri : info.calling_group;
+  if (info.alert_received == true) {
+    // Clause 11.2.1.2: 1) <alert-ind> "false": a) "MVEA 1: no-alert", b) the MCVideo emergency state cleared if not
+    // already cleared; 2) "true" in "MVEA 4: Emergency-alert-cancel-pending": "MVEA 3: emergency-alert-initiated"; 3)
+    // <emergency-ind> "false": a) "MVEGC 1: emergency-gc-capable", b) "MVEG 1: no-emergency".
+    // Steps 1) and 2) apply to a request sent without <originated-by>; the receipt of the cancellation of another
+    // user's alert (sent with it) takes that alert from the ones shown to the user (clause 11.2.1.3 2) a)).
+    const auto &cancelled_of = mcvideo_alert_sent_originated_by_;
+    if (!cancelled_of.empty()) {
+      if (info.alert == false) mcvideo_alerts_.erase(cancelled_of);
+    } else if (info.alert == false) {
+      mcvideo_set_group_alert_state(1);
+      mcvideo_set_emergency_state(false, "emergency alert cancelled");
+    } else if (info.alert == true && mcvideo_group_alert_state_ == 4) {
+      mcvideo_set_group_alert_state(3);
+    }
+    if (info.emergency == false) {
+      mcvideo_set_group_state(S::mvegc, group, 1);
+      mcvideo_set_group_state(S::mveg, group, 1);
+    }
+    event("mcvideo_alert_receipt", {{"group", group}, {"alert", info.alert ? Json(*info.alert) : Json()}});
+    return;
+  }
   if (info.alert.has_value()) {
+    // Clause 11.2.1.3 1) and 2) a): the alert or its cancellation, shown with its originator (2) a) ii): the
+    // <originated-by> if present).
     const auto origin = info.originated_by.empty() ? info.calling_user : info.originated_by;
     if (*info.alert) {
-      Json entry{{"group", info.calling_group.empty() ? info.request_uri : info.calling_group}};
-      const auto parts = message.parts.empty() ? parse_body_parts(message.content_type, message.body) : message.parts;
-      if (const auto location = parse_emergency_location_parts(parts))
-        entry["location"] = {{"latitude", location->latitude}, {"longitude", location->longitude}};
-      mcvideo_alerts_[origin] = entry;
+      mcvideo_alerts_[origin] = {{"group", group}}; // the location: mcvideo_message
     } else {
       mcvideo_alerts_.erase(origin);
+      // 2) b): <originated-by> this user's MCVideo ID: "MVEA 1: no-alert"; annex G.1: the alert cancelled by an
+      // authorised user clears the MCVideo emergency state.
+      if (!info.originated_by.empty() && info.originated_by == mcvideo_user()) {
+        mcvideo_set_group_alert_state(1);
+        mcvideo_set_emergency_state(false, "emergency alert cancelled by an authorised user");
+      }
     }
     event("mcvideo_alert_received", {{"from", origin}, {"active", *info.alert}});
   }
-  // TS 24.281 clause 9.2.5.2.2: a notification of the cancellation of a group's in-progress imminent peril state
-  // (<imminentperil-ind> "false"): the user is shown the group and the user who cancelled it (step 1 a)), the group's
-  // state is "MVIG 1: no-imminent-peril" (step 1 b)); the 200 (OK) answers it (steps 2, 3).
-  if (info.imminent_peril == false && !info.alert.has_value()) {
-    const auto group = info.calling_group.empty() ? info.request_uri : info.calling_group;
-    mcvideo_set_imminent_state(group, 1);
+  if (info.emergency == true) {
+    // 3) b): "MVEG 2: in-progress" if not already set to that value.
+    if (mcvideo_group_state(S::mveg, group) != 2) mcvideo_set_group_state(S::mveg, group, 2);
+  } else if (info.emergency == false) {
+    // 2) c) and 4): "MVEG 1: no-emergency" and "MVEGC 1: emergency-gc-capable".
+    mcvideo_set_group_state(S::mveg, group, 1);
+    mcvideo_set_group_state(S::mvegc, group, 1);
+  }
+  if (info.imminent_peril == true) {
+    // 5) b): "MVIG 2: in-progress" if not already set to that value.
+    if (mcvideo_group_state(S::mvig, group) != 2) mcvideo_set_group_state(S::mvig, group, 2);
+  } else if (info.imminent_peril == false) {
+    // 6) b) and c) (clause 9.2.5.2.2 1) b) for the notification of a cancellation without a call): "MVIG 1:
+    // no-imminent-peril" and "MVIGC 1: imminent-peril-gc-capable"; the user is shown the group and the user who
+    // cancelled it (9.2.5.2.2 1) a)).
+    mcvideo_set_group_state(S::mvig, group, 1);
+    mcvideo_set_group_state(S::mvigc, group, 1);
     event("mcvideo_imminent_state_cancelled", {{"group", group}, {"by", info.calling_user}});
   }
-  mcvideo_note_priority(info);
-  return response;
 }
 
 //------------------------------------------------------------------------------
@@ -670,11 +1153,20 @@ void Client::mcvideo_invite_answered(unsigned generation, const SipResponse &res
       response.status_code != 401) {
     if (response.status_code < 300 && mcvideo_group_alert_state_ == 2 && !info_pending(response)) {
       mcvideo_set_group_alert_state(3);
-      mcvideo_alerting_ = true;
     } else if (response.status_code >= 300 && mcvideo_group_alert_state_ == 2) {
       mcvideo_set_group_alert_state(1);
     }
     mcvideo_group_alert_generation_ = 0;
+  }
+  // TS 24.281 clauses 9.2.1.2.1.1, 9.2.2.2.1.1 (group call: clauses 6.2.8.1.4, 6.2.8.1.5) and 10.2.2.2.1 (private call:
+  // clauses 6.2.8.3.4, 6.2.8.3.5): the final response to the INVITE, whose call may have ended already.
+  if (mcvideo_priority_generation_ == generation && generation != 0 && response.status_code != 407 &&
+      response.status_code != 401) {
+    if (mcvideo_priority_group_.empty())
+      mcvideo_private_priority_answer(response);
+    else
+      mcvideo_group_priority_answer(mcvideo_priority_group_, response);
+    mcvideo_priority_generation_ = 0;
   }
   // TS 33.180 clause 5.6 ("The receiving MCX client and any MCX Server through which the SIP INVITE is routed, may
   // respond with a KMS Redirect Response (KRR)") and annex D.4.1 (a SIP 488 with the KRR body).
@@ -728,6 +1220,12 @@ void Client::mcvideo_invite_answered(unsigned generation, const SipResponse &res
           const auto reason = mcvideo_call_->security_group.empty()
                                   ? std::string("no preconfigured group for the end-to-end security of the ad hoc call")
                                   : "no GMK of the ad hoc call's preconfigured group " + mcvideo_call_->security_group;
+          if (mcvideo_call_->over_pre) {
+            // Within the pre-established session: left by the REFER "BYE" (TS 24.281 clause 22.2.4.2.1).
+            mcvideo_pre_release_call("adhoc security unavailable", false);
+            failure("MCVideo ad hoc call: " + reason);
+            return;
+          }
           mcvideo_end_call("adhoc security unavailable");
           mcvideo_last_call_["security_failure"] = reason;
           sip_.bye(dialog);
@@ -736,9 +1234,31 @@ void Client::mcvideo_invite_answered(unsigned generation, const SipResponse &res
         }
       }
       // TS 24.281 clause 6.2.8.1.20: the priority ad hoc call is granted ("MVEAGC 3: emergency-call-granted", the ad
-      // hoc group "MVEAG 2: in-progress"; or the imminent peril equivalents).
+      // hoc group "MVEAG 2: in-progress"; or the imminent peril equivalents). Within the pre-established session the
+      // participating function's re-INVITE grants it (clause 22.2.2.2.1 re-INVITE step 1), clause 6.2.8.1.24,
+      // mcvideo_pre_request), not the REFER's 2xx (clause 22.2.2.2.1 2xx steps).
+      if (mcvideo_call_->over_pre) return;
       if (const auto priority = std::exchange(mcvideo_call_->priority_requested, {}); !priority.empty()) {
         mcvideo_call_->priority = priority;
+        // The ad hoc group states requested before the 2xx named the group (mcvideo_adhoc_states).
+        const auto &group = mcvideo_call_->group;
+        if (!group.empty() && mcvideo_adhoc_groups_.contains("")) {
+          mcvideo_adhoc_groups_[group] = mcvideo_adhoc_groups_[""];
+          mcvideo_adhoc_groups_.erase("");
+        }
+        auto &states = mcvideo_adhoc_states(group);
+        if (states["emergency_call"] == "MVEAGC 2: emergency-call-requested") {
+          // Clause 6.2.8.1.20 1): a) "MVEAG 2: in-progress" if not already set, b) "MVEAGC 3: emergency-call-granted",
+          // c) "MVIAGC 1: imminent-peril-gc-capable" and "MVIAG 1: no-imminent-peril".
+          states["emergency"] = "MVEAG 2: in-progress";
+          states["emergency_call"] = "MVEAGC 3: emergency-call-granted";
+          states["imminent_call"] = "MVIAGC 1: imminent-peril-gc-capable";
+          states["imminent"] = "MVIAG 1: no-imminent-peril";
+        } else if (states["imminent_call"] == "MVIAGC 2: imminent-peril-call-requested") {
+          // Clause 6.2.8.1.20 2): a) "MVIAGC 3: imminent-peril-call-granted", b) "MVIAG 2: in-progress".
+          states["imminent_call"] = "MVIAGC 3: imminent-peril-call-granted";
+          states["imminent"] = "MVIAG 2: in-progress";
+        }
         status_["mcvideo_adhoc_priority_state"] = priority == "emergency" ? "MVEAGC 3: emergency-call-granted"
                                                                           : "MVIAGC 3: imminent-peril-call-granted";
       }
@@ -748,6 +1268,20 @@ void Client::mcvideo_invite_answered(unsigned generation, const SipResponse &res
     if (mcvideo_call_->type == "private" && mcvideo_call_->alert_state == 2) mcvideo_set_private_alert_state(1);
     // TS 24.281 clause 6.2.8.1.21: a refused priority ad hoc call goes back to "MVEAGC 1: emergency-gc-capable"
     // ("MVIAGC 1: imminent-peril-gc-capable"), the ad hoc group to no emergency (no imminent peril).
+    if (!mcvideo_call_->priority_requested.empty()) {
+      auto &states = mcvideo_adhoc_states(mcvideo_call_->group);
+      if (states["emergency_call"] == "MVEAGC 2: emergency-call-requested") {
+        // Clause 6.2.8.1.21 1): a) "MVEAGC 1: emergency-gc-capable", b) "MVEAG 4: confirm-pending" -> "MVEAG 1".
+        states["emergency_call"] = "MVEAGC 1: emergency-gc-capable";
+        if (states["emergency"] == "MVEAG 4: confirm-pending") states["emergency"] = "MVEAG 1: no-emergency";
+      }
+      if (states["imminent_call"] == "MVIAGC 2: imminent-peril-call-requested") {
+        // Clause 6.2.8.1.21 2): a) "MVIAG 1: confirm-pending" (annex G.17: "MVIAG 4: confirm-pending") -> "MVIAG 1:
+        // no-imminent-peril", b) "MVIAGC 1: imminent-peril-gc-capable".
+        if (states["imminent"] == "MVIAG 4: confirm-pending") states["imminent"] = "MVIAG 1: no-imminent-peril";
+        states["imminent_call"] = "MVIAGC 1: imminent-peril-gc-capable";
+      }
+    }
     if (!mcvideo_call_->priority_requested.empty())
       status_["mcvideo_adhoc_priority_state"] = mcvideo_call_->priority_requested == "emergency"
                                                     ? "MVEAGC 1: emergency-gc-capable"
@@ -843,10 +1377,10 @@ bool Client::mcvideo_kms_redirect(unsigned generation, const SipResponse &respon
 
 //------------------------------------------------------------------------------
 // Helper: a new MCVideo call with its own ports (mcvideo.media): the MCPTT call keeps media.rtp_port and floor_port.
-Client::McvideoCall Client::new_mcvideo_call() {
+Client::McvideoCall Client::new_mcvideo_call(const Json *chosen) {
   McvideoCall call;
   call.generation = ++mcvideo_generation_;
-  const auto &ports = cfg_.at("mcvideo").at("media");
+  const auto &ports = chosen ? *chosen : cfg_.at("mcvideo").at("media");
   auto &local = call.local;
   local.control = MediaControl::transmission;
   local.address = local.floor_address = resolve_ipv4(cfg_.at("media").at("advertise"));
@@ -952,6 +1486,10 @@ void Client::mcvideo_private_call(const std::string &target, std::string mode, b
   call.peer = target;
   call.state = "calling";
   status_["mcvideo_private_alert_state"] = "MVPEA 1: no-alert";
+  // TS 24.281 annex G.10, G.11: a new private call starts in "MVEPP 1: no-emergency" and "MVEPC 1:
+  // emergency-pc-capable".
+  mcvideo_set_private_priority_state(1);
+  mcvideo_set_private_call_state(1);
   call.mode = mode;
   call.called_alias = to_alias ? target : called_alias;
   call.to_alias = to_alias;
@@ -986,7 +1524,12 @@ void Client::mcvideo_private_call(const std::string &target, std::string mode, b
   bool with_alert = false;
   if (emergency) {
     info.emergency = true;
-    mcvideo_set_emergency_state(true, "emergency private call"); // annex G.1: "MCVideo emergency private call initiated"
+    // TS 24.281 clause 6.2.8.3.2 from "MVEPC 1: emergency-pc-capable": 1) the MCVideo emergency state set if not
+    // already set (annex G.1: "MCVideo emergency private call initiated"), 2) "MVEPC 2: emergency-pc-requested", 5)
+    // "MVEPP 3: confirm-pending" (annex G.10 numbers it "MVEPP 4: confirm-pending").
+    mcvideo_set_emergency_state(true, "emergency private call");
+    mcvideo_set_private_call_state(2);
+    mcvideo_set_private_priority_state(4);
     with_alert = alert && mcvideo_private_alert_authorised(target);
     info.alert = with_alert;
     call.priority = "emergency";
@@ -1000,8 +1543,7 @@ void Client::mcvideo_private_call(const std::string &target, std::string mode, b
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)},
                               {resource_lists_mime, private_call_resource_list(target)}};
   if (with_alert) {
-    parts.push_back(
-        {mcvideo_service.location_mime, service_location_xml(configured_emergency_location(), mcvideo_service)});
+    parts.push_back({mcvideo_service.location_mime, mcvideo_emergency_alert_location_xml()});
     mcvideo_set_private_alert_state(2);
   }
   call.dialog = sip_.invite(
@@ -1010,6 +1552,9 @@ void Client::mcvideo_private_call(const std::string &target, std::string mode, b
         mcvideo_invite_answered(generation, response);
       },
       headers);
+  // TS 24.281 clause 10.2.2.2.1: its final response performs clause 6.2.8.3.4 or 6.2.8.3.5 (an emergency call).
+  mcvideo_priority_generation_ = call.generation;
+  mcvideo_priority_group_.clear();
   if (pck) mcvideo_bind_pck(*pck, true);
   event("mcvideo_private_call_requested",
         {{"target", target}, {"mode", mode}, {"session_type", session_type}, {"to_alias", to_alias}});
