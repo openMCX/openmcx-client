@@ -827,6 +827,20 @@ inline std::optional<std::uint8_t> request_priority(unsigned requested, std::opt
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 table 15.2.24-2 and table 15.2.24-3: an Extended application ID given as text is sent with content type
+// URI when it is one (RFC 3986 section 3.1: a scheme, ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), then ":"), else
+// with content type TEXT.
+inline bool extended_application_is_uri(std::string_view id) {
+  const auto colon = id.find(':');
+  if (colon == std::string_view::npos || colon == 0 || !std::isalpha(static_cast<unsigned char>(id[0]))) return false;
+  for (std::size_t index = 1; index < colon; ++index) {
+    const auto c = static_cast<unsigned char>(id[index]);
+    if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') return false;
+  }
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 15.2.13: binary Payload data given as hexadecimal text ("0a1b..."), and the reverse.
 inline std::string hex_bytes(std::string_view text) {
   if (text.size() % 2) throw std::invalid_argument("hex data has an odd number of digits");
@@ -908,9 +922,10 @@ inline std::string extension_controller_psi(bool extension_request, std::string_
 }
 
 //------------------------------------------------------------------------------
-// The MCData priority states of TS 24.282 annex G.4 as numbers (the n of "MDEG n: ...").
+// The MCData priority states of TS 24.282 annex G.4 as numbers (the n of "MDEG n: ..."); mdpea the MCData private
+// emergency alert state of annex G.4.12.
 struct McdataPriorityStates {
-  int mdeg = 1, mdegc = 1, mdea = 1, mdig = 1, mdigc = 1, mdepc = 1, mdepp = 1;
+  int mdeg = 1, mdegc = 1, mdea = 1, mdig = 1, mdigc = 1, mdepc = 1, mdepp = 1, mdpea = 1;
 };
 
 //------------------------------------------------------------------------------
@@ -947,11 +962,15 @@ inline McdataPriorityStates pre_group_priority_granted(McdataPriorityStates s, s
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.5.2.1.1, re-INVITE 3)a): the grant of an emergency one-to-one communication over the
-// pre-established session: MDEPC 2 or 3: i) MDEPP 2, ii) MDEPC 3 (iii), MDPEA: no one-to-one emergency alert here).
-inline McdataPriorityStates pre_private_priority_granted(McdataPriorityStates s) {
+// pre-established session, with the <alert-ind> of the re-INVITE (empty: absent): MDEPC 2 or 3: i) MDEPP 2, ii) MDEPC
+// 3, iii) MDPEA 2 (the REFER carried an emergency alert, clause 6.2.8.3.2 3)): A) <alert-ind> "true" or absent: MDPEA
+// 3, B) "false": MDPEA 1.
+inline McdataPriorityStates pre_private_priority_granted(McdataPriorityStates s,
+                                                         std::optional<bool> alert = std::nullopt) {
   if (s.mdepc == 2 || s.mdepc == 3) {
     s.mdepp = 2;
     s.mdepc = 3;
+    if (s.mdpea == 2) s.mdpea = alert == false ? 1 : 3;
   }
   return s;
 }
@@ -971,7 +990,10 @@ inline McdataPriorityStates priority_released(McdataPriorityStates s) {
     if (s.mdea == 2) s.mdea = 1;
   }
   if (s.mdigc == 2 && s.mdig == 4) s.mdig = 1;
-  if (s.mdepc == 2 && s.mdepp == 3) s.mdepp = 1;
+  if (s.mdepc == 2) {
+    if (s.mdepp == 3) s.mdepp = 1;
+    if (s.mdpea == 2) s.mdpea = 1;
+  }
   s.mdegc = s.mdigc = s.mdepc = s.mdepp = 1;
   if (s.mdeg == 4) s.mdeg = 1;
   if (s.mdig == 4) s.mdig = 1;

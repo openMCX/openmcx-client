@@ -232,6 +232,29 @@ void keylog_csk(const std::optional<keying::KeyMessage> &csk, const std::string 
 } // namespace
 
 //------------------------------------------------------------------------------
+// Lab use only, like MCX_CSK_KEYLOGFILE and SSLKEYLOGFILE: with the environment variable MCX_PCK_KEYLOGFILE set, each
+// PCK the client binds (an MCVideo private call's, generated as the initiator or opened from the caller's I_MESSAGE;
+// an MCData one-to-one PCK, made for a peer or accepted from one, TS 24.282 clause 6.6.3.2) is appended to that file as
+// "PCK <MC service ID> <PCK-ID> <hex PCK> <hex RAND>", the line format of a test system's media key log, so that it can
+// authenticate and decrypt the SRTP media (TS 33.180 clause 7.4.1) or the MCData Protected Payloads (clause 8.5.4)
+// between two real clients. Nothing is written without the variable.
+void keylog_pck(const keying::KeyMessage &key, const std::string &user) {
+  const char *file = std::getenv("MCX_PCK_KEYLOGFILE");
+  if (!file || !*file) return;
+  static const char *digits = "0123456789abcdef";
+  auto hex = [](const auto &bytes) {
+    std::string out;
+    for (const auto byte : bytes) {
+      out += digits[static_cast<std::uint8_t>(byte) >> 4];
+      out += digits[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return out;
+  };
+  std::ofstream log(file, std::ios::app);
+  log << "PCK " << user << ' ' << key.csb_id << ' ' << hex(key.key) << ' ' << hex(key.random) << '\n';
+}
+
+//------------------------------------------------------------------------------
 // Helper: the status file (every 200 ms): the floor state, priorities, call, services, registration and
 // authorisation, then the MCData and MCVideo parts; the received audio is saved with it.
 void Client::save_status(std::uint64_t now) {
@@ -585,11 +608,19 @@ void Client::read_mcdata_profile() {
   mcdata_profile_kms_ = profile.one_to_one_kms;
   mcdata_alert_entry_info_ = profile.group_alert_entry_info;
   mcdata_alert_entry_uri_ = profile.group_alert_uri;
+  mcdata_emergency_entry_info_ = profile.emergency_group_entry_info; // TS 24.282 clause 6.2.8.1.8
+  mcdata_emergency_entry_uri_ = profile.emergency_group_uri;
+  mcdata_imminent_entry_info_ = profile.imminent_group_entry_info;
+  mcdata_imminent_entry_uri_ = profile.imminent_group_uri;
+  mcdata_private_alert_entry_info_ = profile.one_to_one_alert_entry_info; // TS 24.282 clause 6.2.8.3.1.3 2)
+  mcdata_private_alert_entry_uri_ = profile.one_to_one_alert_uri;
+  mcdata_profile_content_server_ = profile.content_server_uri; // TS 24.282 clauses 10.2.2.1 p2, 10.2.4.1 p2 2)a)
   mcdata_profile_loaded_ = true;
   take_mcdata_profile_rules(response.body); // TS 24.282 clauses 22.2.1.4 and 8.2.6.2 (mcdata/location_rules.cpp)
   status_["mcdata_profile"] = {{"user_id", profile.user_id},
                                {"profile_index", profile.profile_index},
                                {"actions", profile.actions},
+                               {"content_server", profile.content_server_uri},
                                {"etag", response.headers.at("etag")}};
   event("document_retrieved", {{"resource", path}, {"bytes", response.body.size()}});
   event("mcdata_profile_read", {{"actions", profile.actions.size()}});

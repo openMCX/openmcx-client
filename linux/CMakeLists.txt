@@ -209,6 +209,21 @@ target_compile_options(test_mcvideo_presession PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_mcvideo_presession PRIVATE mcx_client_under_test mcx_sip_without_engine
     mcx_client_under_test Threads::Threads)
 add_test(NAME mcvideo_presession COMMAND test_mcvideo_presession)
+# TS 24.282 (MCData): the client's handling that a capture alone does not pin down, e.g. the KMS Redirect Response to
+# a one-to-one media plane request after the engine has ended its dialog (clauses 9.2.3.2.4, 9.2.4.2.4 with TS 33.180
+# clause 5.2.8.2.5).
+add_executable(test_mcdata_24282 tests/test_mcdata_24282.cpp)
+target_compile_options(test_mcdata_24282 PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcdata_24282 PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcdata_24282 COMMAND test_mcdata_24282)
+# TS 24.282 / TS 24.582 (MCData): the client's state machines (annex G), conversation threads, timers and stored data,
+# and the faults of TS 24.282 step 6 package 1.
+add_executable(test_mcdata_states tests/test_mcdata_states.cpp)
+target_compile_options(test_mcdata_states PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcdata_states PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcdata_states COMMAND test_mcdata_states)
 # TS 24.581 clause 9: the MCVideo transmission control messages the client sends, encoded octet by octet, the ones it
 # receives decoded field by field, and the receiver rules of clause 9.1.4 (the codec of openmcx-server
 # src/media/transmission.cpp).
@@ -216,6 +231,15 @@ add_executable(test_mcvideo_tc_codec tests/test_mcvideo_tc_codec.cpp)
 target_compile_options(test_mcvideo_tc_codec PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_mcvideo_tc_codec PRIVATE mcx_core)
 add_test(NAME mcvideo_tc_codec COMMAND test_mcvideo_tc_codec)
+# TS 24.282 clause 15: the MCData signalling and payload messages the client sends, encoded octet by octet against the
+# tables of clause 15.1 and the IE codings of clause 15.2, the ones it receives decoded field by field, and the receiver
+# rules (unknown IEs skipped, TS 24.379 annex I.2.2.7 and I.2.2.8; reserved values, clause 15.2.1; the codec of
+# openmcx-server src/protocol/mcdata.cpp).
+add_executable(test_mcdata_codec tests/test_mcdata_codec.cpp)
+target_include_directories(test_mcdata_codec PRIVATE src/client/core)
+target_compile_options(test_mcdata_codec PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcdata_codec PRIVATE mcx_core)
+add_test(NAME mcdata_codec COMMAND test_mcdata_codec)
 # TS 24.581 clauses 6.2.4 and 6.2.5: the MCVideo transmission participant as the client runs it (the basic transmission
 # control machine, the reception control machines, T100 to T104 and C100 to C104 on a test clock, the messages with
 # no procedure in the state discarded), the control channel SSRC's uniqueness (clauses 4.3.3.1, 14.2.7, 14.3.9) and

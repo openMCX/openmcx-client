@@ -134,17 +134,34 @@ SipResponse Client::mcdata_media_reinvite(const mcdata::Info &info) {
                                              {"imminent", mdig_ == 2}});
     return response;
   }
-  const bool emergency = info.emergency == true;
+  // TS 24.282 clause 6.2.8.4.2 p2 1)-2): the states change only on a re-INVITE whose <emergency-ind> is set ("true":
+  // 1), "false": 2)); one without it (another change of the session) leaves them as they are.
+  if (!info.emergency.has_value()) {
+    event("mcdata_session_reinvite_received", {{"from", info.calling_user}});
+    return response;
+  }
+  const bool emergency = *info.emergency;
   mcdata_session_emergency_ = emergency;
   // TS 24.282 clause 6.2.8.4.2 1)-2): the peer's upgrade (MDEPP 2; its alert's originator kept for a cancel,
   // 6.2.8.3.8) or cancel (MDEPP 1; MDEPC 3 -> 1).
   mdepp_ = emergency ? 2 : 1;
   if (emergency && info.alert == true) mcdata_private_alert_originator_ = info.calling_user;
   if (!emergency) mcdata_private_alert_originator_.clear();
+  // 2)a)iii)B): the cancel names this user as the originator of the emergency alert (a third-party cancel of its
+  // alert, 6.2.8.3.8 3)b) at the peer): MDPEA 1
+  if (!emergency && info.originated_by == mcdata_user()) mdpea_ = 1;
   mdepc_ = emergency ? (mdepc_ == 3 ? 3 : 1) : 1;
   if (emergency) mcdata_emergency_ = true;
   if (mcdata_media_result_.is_object()) mcdata_media_result_["emergency"] = emergency;
-  event("mcdata_session_emergency_received", {{"from", info.calling_user}, {"emergency", emergency}});
+  // 2)a)iii)A): the originator of the cancelled emergency alert, shown to the user
+  if (mcdata_media_result_.is_object() && !emergency && !info.originated_by.empty())
+    mcdata_media_result_["alert_originated_by"] = info.originated_by;
+  // 1)a), 2)a): the indication to the user, with i) the sender, ii) the alert and 2)a)iii)A) the originator of the
+  // cancelled alert
+  Json shown{{"from", info.calling_user}, {"emergency", emergency}};
+  if (info.alert) shown["alert"] = *info.alert;
+  if (!info.originated_by.empty()) shown["originated_by"] = info.originated_by;
+  event("mcdata_session_emergency_received", shown);
   return response;
 }
 
@@ -322,6 +339,10 @@ bool Client::mcdata_media_pending_ended(std::string_view id, int code) {
 void Client::mcdata_media_session_state(const SipMessage &invite, const mcdata::Info &info, bool adhoc_session) {
   mcdata_media_session_ =
       info.request_type == "one-to-one-sds-session" || info.request_type == "group-sds-session" || adhoc_session;
+  // TS 24.282 clause 6.2.2.1 2), 3): the conversation of a session this client did not start is the one of the SDS
+  // received in it (an existing unfinished conversation, kept), else a new one when this client sends first; never
+  // the conversation of an earlier session (the invitation carries no SDS).
+  mcdata_media_conversation_ = {};
   if (info.request_type == "group-sds-session" || adhoc_session) mcdata_session_group_ = info.calling_group;
   mcdata_session_adhoc_ = adhoc_session;
   if (!info.calling_group.empty() && (info.emergency || info.imminent_peril)) {
@@ -339,6 +360,7 @@ void Client::mcdata_media_session_state(const SipMessage &invite, const mcdata::
     mcdata_session_emergency_ = true;
     mcdata_emergency_ = true;
     mdepc_ = 3;
+    mdepp_ = 2; // TS 24.282 clause 9.2.4.2.4 p2 4C)b) (10.2.5.2.4 p2 5C)b) for a file)
     event("mcdata_session_emergency_received", {{"from", info.calling_user}});
   }
 }
@@ -396,7 +418,11 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
         peer, local,
         {[this](const msrp::Message &received) { mcdata_media_incoming(received); },
          [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-         {}}); // the terminating side releases nothing when its SENDs are answered
+         {},   // the terminating side releases nothing when its SENDs are answered
+         {},
+         [this](unsigned status, std::string_view comment) {
+           mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), false};
+         }});
   });
 }
 
@@ -409,7 +435,7 @@ void Client::mcdata_media_close(const std::vector<SipHeader> &bye_headers) {
     // also while it is still being established (the REFER accepted, no re-INVITE "establish-success" yet); the
     // session stays.
     mcdata_media_dialog_.clear();
-    schedule([this] { mcdata_pre_leave(); });
+    schedule([this, bye_headers] { mcdata_pre_leave(bye_headers); }); // the Reason of a release (24.2.3.2.1 8A))
   } else if (!mcdata_media_dialog_.empty()) {
     const auto dialog = mcdata_media_dialog_;
     mcdata_media_dialog_.clear();
@@ -436,7 +462,8 @@ void Client::mcdata_media_close(const std::vector<SipHeader> &bye_headers) {
 // The priority states on the release of the communication, by the user or the server, granted or still being
 // established: TS 24.282 clauses 6.2.8.1.17 and 6.2.8.1.18 (client_rules::priority_released).
 void Client::mcdata_priority_released() {
-  auto s = client_rules::priority_released({mdeg_, mdegc_, mdea_, mdig_, mdigc_, mdepc_, mdepp_});
+  auto s = client_rules::priority_released({mdeg_, mdegc_, mdea_, mdig_, mdigc_, mdepc_, mdepp_, mdpea_});
+  mdpea_ = s.mdpea; // TS 24.282 clause 6.2.8.1.18 1)c)
   mdeg_ = s.mdeg;
   mdegc_ = s.mdegc;
   mdea_ = s.mdea;
@@ -485,6 +512,10 @@ void Client::mcdata_media_incoming(const msrp::Message &message) {
       return;
     }
     const auto sds = mcdata::decode_sds_signalling(signalling->second);
+    // TS 24.282 clause 6.2.2.1 3): an SDS this client sends in the session continues the session's conversation, the
+    // one of the first SDS received in it when this client has none yet (a session it did not start)
+    if (mcdata_media_session_ && mcdata_media_conversation_ == mcdata::Uuid{} && sds.conversation != mcdata::Uuid{})
+      mcdata_media_conversation_ = sds.conversation;
     Json received = {{"message_id", mcdata::uuid_text(sds.message)},
                      {"conversation_id", mcdata::uuid_text(sds.conversation)},
                      {"from", mcdata_media_result_.is_object() ? mcdata_media_result_.value("from", "") : ""},
@@ -636,6 +667,11 @@ void Client::mcdata_media_tick() {
           {{"message_id", mcdata_media_message_id_}, {"bytes", mcdata_media_file_.size()}});
     mcdata_media_file_.clear();
   }
+  if (mcdata_media_refused_) {
+    const auto refusal = *std::exchange(mcdata_media_refused_, std::nullopt);
+    mcdata_media_send_failed(refusal);
+    return;
+  }
   if (mcdata_media_acknowledged_) {
     mcdata_media_acknowledged_ = false;
     // TS 24.582 clause 6.1.1.2.1: a standalone transfer ends once its SEND is answered; an SDS
@@ -651,6 +687,39 @@ void Client::mcdata_media_tick() {
         mcdata_media_close({{"Reason", "SIP;cause=200;text=\"transmission succeeded\""}});
     }
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.582 clauses 6.1.1.2.1 p5, 6.1.2.5.1 p3 and 7.1.2.1 p4 (a non-200 MSRP response to a SEND: the error handled as
+// RFC 4975 says, the user told that the message, notification or file could not be sent, the SIP session terminated)
+// with TS 24.282 clauses 9.2.3.2.3 p7 (a standalone SDS), 9.2.4.2.3 p9 (an SDS session) and 10.2.5.2.3 p8 (a file):
+// the media plane's "not sent successfully" indication releases the communication this client originated with a BYE
+// whose Reason is SIP, cause 480, text "transmission failed" (RFC 3326). A refused SEND of a communication this client
+// answered (an SDS or notification it sent in a session it was invited to) is reported to the user; the session stays.
+void Client::mcdata_media_send_failed(const McdataMsrpRefusal &refusal) {
+  mcdata_media_acknowledged_ = false;
+  const bool file = mcdata_media_result_.is_object() && mcdata_media_result_.value("file", false);
+  const bool session = mcdata_media_session_;
+  if (mcdata_media_result_.is_object()) {
+    mcdata_media_result_["state"] = "send-failed";
+    mcdata_media_result_["msrp_status"] = refusal.status;
+    mcdata_media_result_["msrp_comment"] = refusal.comment;
+  }
+  bounded_push(mcdata_media_send_failures_, {{"message_id", mcdata_media_message_id_},
+                                             {"status", refusal.status},
+                                             {"comment", refusal.comment},
+                                             {"file", file},
+                                             {"session", session},
+                                             {"originating", refusal.originating}});
+  event("mcdata_media_send_failed", {{"message_id", mcdata_media_message_id_},
+                                     {"status", refusal.status},
+                                     {"file", file},
+                                     {"session", session}});
+  // TS 24.582 clause 6.1.1.2.1 p5 2. / 6.1.2.5.1 p3 2. / 7.1.2.1 p4: the user is told
+  failure(std::string(file ? "the file" : "the SDS message") + " could not be sent: MSRP " +
+          std::to_string(refusal.status) + (refusal.comment.empty() ? "" : " " + refusal.comment));
+  // TS 24.282 clauses 9.2.3.2.3 p7 1)-3), 9.2.4.2.3 p9 1)-3), 10.2.5.2.3 p8 1)-3) (TS 24.582 6.1.1.2.1 p5 3.)
+  if (refusal.originating) mcdata_media_close({{"Reason", "SIP;cause=480;text=\"transmission failed\""}});
 }
 
 } // namespace mcx

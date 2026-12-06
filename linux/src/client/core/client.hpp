@@ -136,6 +136,9 @@ inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
 }
 
 //------------------------------------------------------------------------------
+// Lab use only: append a PCK to the file MCX_PCK_KEYLOGFILE names (core/client.cpp).
+void keylog_pck(const keying::KeyMessage &key, const std::string &user);
+
 // The MC client: one MCPTT client with, as configured, its MCData and MCVideo clients (see the file header).
 class Client {
   Json cfg_, status_;
@@ -793,6 +796,7 @@ class Client {
 
   void require_profile(std::initializer_list<const char *> actions) const;
   void require_mcdata_profile(std::initializer_list<const char *> actions) const;
+  void require_mcdata_group_priority(bool emergency, const std::string &group) const;
 
   // Ad hoc group emergency alerts (TS 24.379 clause 12.1A.1): the group of this user's own
   // alert, and the alerts received from others by group.
@@ -1445,6 +1449,7 @@ private:
                             std::function<void(const SipResponse &)> done);
 
   void mcdata_send_location_report(location::Report report);
+  location::Report mcdata_location_answer(const std::string &request_id, std::uint64_t now);
 
   std::optional<SipResponse> mcdata_location_incoming(const SipMessage &message);
 
@@ -2483,15 +2488,32 @@ private:
   // media plane request to send again with it, and the responses taken so far.
   std::map<std::string, std::string> mcdata_profile_kms_;
   std::string mcdata_alert_entry_info_, mcdata_alert_entry_uri_; // <GroupEmergencyAlert> (TS 24.282 6.2.8.1.6)
+  // <MCDataGroupInitiation> entries of <MCData-group-call> (TS 24.282 6.2.8.1.8 1)a), 1)b)): emergency, imminent peril
+  std::string mcdata_emergency_entry_info_, mcdata_emergency_entry_uri_;
+  std::string mcdata_imminent_entry_info_, mcdata_imminent_entry_uri_;
+  // <One-To-One-EmergencyAlert> entry (TS 24.282 6.2.8.3.1.3 2)) and the MCData private emergency alert state
+  // (annex G.4: MDPEA 1 no-alert, 2 confirm-pending, 3 initiated, 4 cancel-pending)
+  std::string mcdata_private_alert_entry_info_, mcdata_private_alert_entry_uri_;
+  int mdpea_ = 1;
+  bool mcdata_private_alert_authorised(const std::string &target) const;
+  bool mcdata_private_alert_cancel_authorised() const;
   std::pair<std::string, std::string> mcdata_redirect_kms_;
   std::function<void()> mcdata_media_retry_;
   unsigned mcdata_krr_count_ = 0;
+  // The target of the one-to-one media plane request in flight whose I_MESSAGE a KMS Redirect Response answers: kept
+  // apart from mcdata_media_peer_, which the end of the dialog clears before the 488 reaches its handler.
+  std::string mcdata_krr_peer_;
   std::pair<std::string, std::string> mcdata_target_kms(const std::string &target) const;
   // TS 24.282 clause 11.1 2), 5), 10), 9.2.2.2.1 3)a), 9.2.3.2.3, 9.2.4.2.3 8)a1): a group SDS the group document
   // does not allow is refused before anything is sent.
   void mcdata_group_sds_allowed(const std::string &group, std::size_t size, bool media_plane, bool session);
   void mcdata_group_fd_allowed(const std::string &group, std::uint64_t size);
   void mcdata_alert_authorised(const std::string &group);
+  // TS 24.282 clause 6.2.8.1.6 (with 6.2.8.1.3 p5 2), 3)): may this user cancel its own emergency alert? False, with the
+  // user told (status mcdata_alert_cancel_not_authorised and an event), when the profile does not allow it.
+  bool mcdata_alert_cancel_authorised();
+  // TS 24.282 clause 24.2.2.1.1 p1: the MCData service configuration allows ad hoc group data communications.
+  void mcdata_require_adhoc_service();
   void mcdata_regroup_command(std::istringstream &words);
   std::string mcdata_media_current_sdp() const;
   void mcdata_conference_subscribe(bool fetch);
@@ -2661,6 +2683,13 @@ private:
 
   void mcdata_send_enhanced_status(const std::string &group, const std::string &id, bool force = false,
                                    mcdata::DispositionRequest disposition = mcdata::DispositionRequest::None);
+  // TS 24.282 clause 9.2.3.2.3 with TS 24.582 clauses 6.1.1.2.2 and 6.1.1.2.3: a standalone SDS over the media plane
+  // with what an SDS request carries (any payload content type, Application ID, Extended application ID, metadata,
+  // conversation and InReplyTo); group: request.type "group-sds".
+  void mcdata_send_media_sds(const SdsRequest &request);
+  // TS 24.282 clause 9.2.1.1 p2/2): a one-to-one or group standalone SDS over the signalling control plane (2)a)), or
+  // over the media plane when its payload is larger than <max-payload-size-sds-cplane-bytes> (2)b)).
+  void mcdata_send_sds_on_plane(const SdsRequest &request);
 
   std::vector<std::string> mcdata_adhoc_target(const std::string &spec, mcdata::Info &info) const;
 
@@ -2679,11 +2708,21 @@ private:
   std::unique_ptr<msrp::Endpoint> mcdata_media_;
   std::string mcdata_media_dialog_, mcdata_media_role_;
   Json mcdata_media_result_ = nullptr, mcdata_media_received_ = Json::array(),
-       mcdata_media_notifications_ = Json::array();
+       mcdata_media_notifications_ = Json::array(), mcdata_media_send_failures_ = Json::array();
   // What this client will send once the MSRP connection is bound.
   std::vector<std::pair<std::string, std::string>> mcdata_media_pending_;
   std::string mcdata_media_message_id_;
   bool mcdata_media_acknowledged_ = false, mcdata_media_session_ = false;
+  // RFC 4975 section 7.1.1 with TS 24.582 clauses 6.1.1.2.1 5., 6.1.2.5.1 3., 7.1.2.1 4.: a non-200 MSRP response to a
+  // SEND of this client (its status and comment; whether this client originated the communication), handled by
+  // mcdata_media_tick
+  struct McdataMsrpRefusal {
+    unsigned status = 0;
+    std::string comment;
+    bool originating = false;
+  };
+  std::optional<McdataMsrpRefusal> mcdata_media_refused_;
+  void mcdata_media_send_failed(const McdataMsrpRefusal &refusal);
   // The media plane communications closed so far: a received message of the open SDS session carries the current
   // value, so that its disposition notification goes in that session (TS 24.582 clause 6.1.2.5).
   std::uint64_t mcdata_media_serial_ = 0;
@@ -2796,11 +2835,30 @@ private:
 
   void mcdata_group_priority(bool emergency, bool enable, bool with_alert = false);
 
-  void mcdata_session_send(const std::string &text, mcdata::DispositionRequest disposition);
+  // TS 24.582 clause 6.1.2.4 with 6.1.1.2.2 1.e. (the Reply ID IE of an SDS in reply to another one) and TS 24.282
+  // clause 6.2.2.1 7)a) (an SDS for an application: its Application ID IE)
+  void mcdata_session_send(const std::string &text, mcdata::DispositionRequest disposition,
+                           std::optional<mcdata::Uuid> in_reply_to = std::nullopt,
+                           std::optional<std::uint8_t> application = std::nullopt);
+  // Lab use only: forget the PCK contexts (TS 33.180 clause 8.5.2) shared with one user, or all of them, so that the
+  // next one-to-one payload to that user starts a new security context with an I_MESSAGE (TS 24.282 clause 9.2.2.2.1
+  // 2)c)); a bench peer whose counterpart was restarted and lost its PCKs
+  void mcdata_forget_pcks(const std::string &peer);
 
+  // The identities of an FD over the media plane (TS 24.282 clause 6.2.2.3 3), 5), 7)): the conversation and message
+  // it continues or replies to, the application it is for.
+  struct FdMediaIds {
+    std::optional<mcdata::Uuid> conversation, in_reply_to;
+    std::optional<std::uint8_t> application;
+    std::optional<std::string> extended_application;
+  };
   void mcdata_send_file_media(const std::string &target, bool group, const std::string &path, bool mandatory,
                               bool completion, const std::optional<std::string> &application_metadata = {},
-                              const std::string &priority = "normal");
+                              const std::string &priority = "normal", const FdMediaIds &ids = {});
+  // reply=<received message ID>: the conversation of a received SDS or file, and the message replied to
+  void mcdata_reply_ids(const std::string &id, std::optional<mcdata::Uuid> &conversation,
+                        std::optional<mcdata::Uuid> &in_reply_to) const;
+  static std::string mcdata_extended_application_option(const std::string &value);
 
   void mcdata_send_media_sds(const std::string &target, const std::string &text, bool group = false,
                              std::optional<unsigned> priority = std::nullopt,
@@ -2847,7 +2905,7 @@ private:
 
   SipResponse ipcon_incoming(const SipMessage &request, const mcdata::Info &info, const BodyPart &sdp);
 
-  void ipcon_close();
+  void ipcon_close(const std::vector<SipHeader> &bye_headers = {});
 
   void ipcon_transmit(const std::vector<std::uint8_t> &packet);
 
@@ -2911,8 +2969,13 @@ private:
       int mdegc, mdeg, mdea, mdigc, mdig, mdepc, mdepp;
       bool emergency;
       std::string group;
+      int mdpea = 1; // TS 24.282 annex G.4.12 (clause 9.2.5.2.1.1 2)i): restored with the others)
     };
     std::optional<States> before;
+    // TS 24.282 clause 24.2.2.2.1: the communication is an ad hoc group data communication (its REFER's 2xx
+    // establishes it, its release or leave is answered by the 2xx of the REFER "BYE", clauses 24.2.3.2.1 and
+    // 24.2.4.2.1; no re-INVITE of clause 9.2.5.1.2 follows either); adhoc_fd: an FD (clause 24.2.2.2.1 steps 7, 13).
+    bool adhoc = false, adhoc_fd = false;
   };
 
   std::unique_ptr<McdataPreSession> mcdata_pre_;
@@ -2930,7 +2993,10 @@ private:
   void mcdata_pre_priority_granted(const SipMessage &reinvite, const mcdata::Info &info);
   void mcdata_pre_priority_refused(const SipResponse &response);
   void mcdata_pre_restore_states();
-  void mcdata_pre_leave();
+  void mcdata_pre_adhoc_refer(const mcdata::Info &info, const std::vector<std::string> &participants,
+                              const MsrpMedia &offer, const std::string &rejoin_uri,
+                              const std::string &fd_signalling = {});
+  void mcdata_pre_leave(const std::vector<SipHeader> &extra_headers = {});
   void mcdata_pre_connect();
   void mcdata_pre_drop_media();
   std::optional<SipResponse> mcdata_pre_request(const SipMessage &message);
@@ -2964,10 +3030,13 @@ private:
     std::string target, path, called_alias, url_override, store_object;
     bool group = false, mandatory = false, completion = false, to_alias = false;
     std::optional<std::uint8_t> application;
-    std::optional<mcdata::Uuid> conversation;
+    std::optional<mcdata::Uuid> conversation, in_reply_to; // TS 24.282 clause 6.2.2.2 3), 5)
+    std::optional<std::string> extended_application;     // 6.2.2.2 7)b): the Extended application ID IE contents
     std::uint64_t available_for = 0; // seconds; 0 leaves the availability to the server
     std::optional<std::string> application_metadata; // TS 24.282 clause 6.2.2.2 12), 15.2.28
+    std::string description; // TS 24.282 clause 15.2.17: the file-description ("" for the file name)
   };
+  static std::uint64_t mcdata_file_mtime(const std::string &path);
 
   void mcdata_send_file(const FdRequest &request);
 
@@ -2986,6 +3055,16 @@ private:
   int mdea_ = 1;
   bool mcdata_emergency_ = false;
   std::string mcdata_alert_group_;
+  // TS 24.282 clause 16.2.1.1 p3: the MCData group of the most recent communication or affiliation request since the
+  // MCData service was last acquired; clause 16.2.1.2 p3: the groups of this user's outstanding emergency alerts.
+  std::string mcdata_last_group_;
+  // TS 24.282 clauses 9.2.1.2 3)-4), 10.2.1.2.2 1)-2): the conversation threads by Conversation ID.
+  Json mcdata_conversations_ = Json::object();
+  Json mcdata_thread(const mcdata::Uuid &conversation, const mcdata::Uuid &message,
+                     const std::optional<mcdata::Uuid> &in_reply_to);
+  // TS 24.484 clause 10.3.2.1 item 9 i: the <MCDataContentServerURI> of the MCData user profile ("" when absent).
+  std::string mcdata_profile_content_server_;
+  std::set<std::string> mcdata_own_alerts_;
   Json mcdata_alerts_received_ = Json::object(), mcdata_alert_last_result_ = nullptr,
        mcdata_alert_receipts_ = Json::array();
   // Cancellations of other users' alerts (with <originated-by>) awaiting their receipt, by group: the receipt
@@ -3015,6 +3094,9 @@ private:
   int mcdata_alias_subscription_result_ = 0;
   std::vector<std::pair<std::string, std::vector<std::string>>> mcdata_pending_alias_changes_;
   std::set<std::string> mcdata_takeover_possible_, mcdata_takeover_wanted_;
+  // TS 24.282 clause 22.2.1.3 p6: the status of the MCData user for each functional alias the last NOTIFY of the
+  // subscription named (activating, activated, deactivating, take-over-possible), by alias.
+  std::map<std::string, std::string> mcdata_alias_statuses_;
 
   // MCData location rules (mcdata/location_rules.cpp): TS 24.282 clause 22.2.1.4 (functional aliases) and clause
   // 8.2.6.2 (the MCData user profile's affiliation rules). Where the client was in each rule's areas at the last

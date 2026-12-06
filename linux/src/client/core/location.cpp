@@ -397,6 +397,16 @@ void Client::mcdata_send_location(std::vector<BodyPart> parts, std::vector<SipHe
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 17.3.3.1: the report answering a location information request. TS 24.282 clause 6.2.5.1 p2 4)c):
+// its <CurrentLocation> holds "at least a <CurrentCoordinate> element", whatever elements the configuration requests
+// (the shared reporter gives only the requested ones, as TS 24.379 13.3.3.1 has it for MCPTT).
+location::Report Client::mcdata_location_answer(const std::string &request_id, std::uint64_t now) {
+  auto report = mcdata_location_.answer(request_id, now);
+  if (!report.location.coordinate) report.location.coordinate = mcdata_location_.last_position();
+  return report;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 17.3.4.2: send an MCData location information report to the participating function.
 void Client::mcdata_send_location_report(location::Report report) {
   report.location.timestamp = utc_timestamp();
@@ -468,7 +478,7 @@ std::optional<SipResponse> Client::mcdata_location_incoming(const SipMessage &me
     event("mcdata_location_request_received", {{"request_id", request->id}});
     schedule([this, id = request->id] {
       mcdata_location_.set_emergency(mcdata_location_emergency());
-      mcdata_send_location_report(mcdata_location_.answer(id, monotonic_ms()));
+      mcdata_send_location_report(mcdata_location_answer(id, monotonic_ms()));
     });
   } else {
     auto entry = location::to_json(std::get<location::Report>(content));

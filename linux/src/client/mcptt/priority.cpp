@@ -117,6 +117,42 @@ void Client::require_mcdata_profile(std::initializer_list<const char *> actions)
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.1.8: a request for an emergency (imminent peril) group communication on `group` is authorised
+// only if 1) <allow-emergency-group-call> (<allow-imminent-peril-call>) is "true" and the <entry> of the
+// <MCDataGroupInitiation> of <MCData-group-call>'s <EmergencyCall> (<ImminentPerilCall>) is a) "DedicatedGroup" with
+// <uri-entry> the targeted group, or b) "UseCurrentlySelectedGroup"; "in all other cases" it is unauthorised.
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.3.1.3 p1: an emergency alert to the MCData user `target` is authorised if 1)
+// <allow-activate-emergency-alert> is "true" and 2) the <entry> of <One-To-One-EmergencyAlert> is a) "UsePreConfigured"
+// with <uri-entry> the target, or b) "LocallyDetermined"; "in all other cases" not. Not judged locally when the client
+// leaves the authorisation to the server.
+bool Client::mcdata_private_alert_authorised(const std::string &target) const {
+  if (!cfg_.at("mcptt").value("enforce_profile_ruleset", true) || !mcdata_profile_loaded_) return true;
+  if (!mcdata_profile_actions_.contains("allow-activate-emergency-alert")) return false;
+  return mcdata_private_alert_entry_info_ == "LocallyDetermined" ||
+         (mcdata_private_alert_entry_info_ == "UsePreConfigured" && mcdata_private_alert_entry_uri_ == target);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.3.1.3 p3: the cancellation of an emergency alert to an MCData user is authorised by
+// <allow-cancel-emergency-alert> "true"; "in all other cases" not.
+bool Client::mcdata_private_alert_cancel_authorised() const {
+  if (!cfg_.at("mcptt").value("enforce_profile_ruleset", true) || !mcdata_profile_loaded_) return true;
+  return mcdata_profile_actions_.contains("allow-cancel-emergency-alert");
+}
+
+void Client::require_mcdata_group_priority(bool emergency, const std::string &group) const {
+  require_mcdata_profile({emergency ? "allow-emergency-group-call" : "allow-imminent-peril-call"});
+  if (!cfg_.at("mcptt").value("enforce_profile_ruleset", true) || !mcdata_profile_loaded_) return;
+  const auto &info = emergency ? mcdata_emergency_entry_info_ : mcdata_imminent_entry_info_;
+  const auto &uri = emergency ? mcdata_emergency_entry_uri_ : mcdata_imminent_entry_uri_;
+  if (info == "UseCurrentlySelectedGroup" || (info == "DedicatedGroup" && uri == group)) return; // 1)b) / 1)a)
+  throw std::runtime_error(std::string("not authorised by the MCData user profile: the <MCDataGroupInitiation> of ") +
+                           (emergency ? "<EmergencyCall>" : "<ImminentPerilCall>") +
+                           (info.empty() ? " is absent" : " does not name " + group) + " (TS 24.282 clause 6.2.8.1.8)");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 annex G.11: the name of an MCPTT emergency private call state (MEPC).
 const char *Client::mepc_name(int state) {
   return state == 2   ? "MEPC 2: emergency-pc-requested"

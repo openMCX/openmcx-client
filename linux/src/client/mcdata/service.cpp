@@ -102,6 +102,7 @@ void Client::mcdata_authorize() {
     }
     mcdata_auth_etag_ = get_header(response.headers, "SIP-ETag");
     mcdata_authorization_retry_.attempts = 0;
+    if (!mcdata_authorized_) mcdata_last_group_.clear(); // TS 24.282 clause 16.2.1.1 p3: "since last acquiring"
     mcdata_authorized_ = true;
     if (uploading) {
       mcdata_csk_accepted_ = true;
@@ -209,6 +210,11 @@ SipResponse Client::mcdata_affiliation_notify(const SipMessage &request) {
   if (!mcdata_status_known_) {
     mcdata_status_known_ = true;
     if (mcdata_desired_affiliation_ && !mcdata_affiliated_) schedule([this] { mcdata_affiliate(true); });
+    // TS 24.282 clause 16.2.1.1 p3: the affiliation the client asks for at service acquisition (8.2.2) already holds,
+    // so it sends no request; its group stands as the group of the most recent affiliation request since the service
+    // was acquired (else no group could be determined until another request)
+    if (mcdata_desired_affiliation_ && mcdata_affiliated_ && mcdata_last_group_.empty())
+      mcdata_last_group_ = mcdata_group();
   }
   return response;
 }
@@ -269,8 +275,12 @@ void Client::mcdata_send_enhanced_status(const std::string &group, const std::st
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.2.2.1 step 3A and clause 24.2.2.1.1 steps 5e ii, 7 and 8: an ad hoc group is named
-// by a participant list ("ID,ID,..."), by criteria ("criteria=<criteria>") or by
-// the identity of an ad hoc group already created ("group=<ad hoc group>").
+// by a participant list ("ID,ID,..."), by criteria ("criteria=<criteria>"), by
+// the identity of an ad hoc group already created ("group=<ad hoc group>") or as the ad hoc group of an ad hoc group
+// emergency alert ("alert", or "alert=<ad hoc group>"): clause 24.2.2.1.1 5)e)ii) / 6)f)ii) NOTE 1 / NOTE 5 (the
+// identity learnt with the alert, clause 16.2A.1.1 receipt or 16.2A.1.3, in <mcdata-request-uri>) and clause
+// 24.2.2.2.1 step 10 (the request follows the alert: d) <adhoc-grp-emg-alert-grp-ind> "true"; neither the list nor the
+// criteria, NOTE 8). The alert's group: this user's own alert, else the latest ongoing alert received.
 // Returns the participants to list in an application/resource-lists+xml body.
 std::vector<std::string> Client::mcdata_adhoc_target(const std::string &spec, mcdata::Info &info) const {
   require_mcdata_profile({"allow-adhoc-group-data-comn"});
@@ -279,14 +289,40 @@ std::vector<std::string> Client::mcdata_adhoc_target(const std::string &spec, mc
     info.participant_criteria = spec.substr(9);
   else if (spec.starts_with("group="))
     info.request_uri = spec.substr(6);
-  else {
+  else if (spec == "alert" || spec.starts_with("alert=")) {
+    std::string group = spec.size() > 6 ? spec.substr(6) : std::string{};
+    if (group.empty() && mcdata_adhoc_alert_.is_object() && mcdata_ah_mea_ == 3)
+      group = mcdata_adhoc_alert_.value("group", std::string{});
+    if (group.empty())
+      for (auto entry = mcdata_adhoc_alerts_.rbegin(); entry != mcdata_adhoc_alerts_.rend() && group.empty(); ++entry)
+        if (entry->value("alert", false)) group = entry->value("group", std::string{});
+    if (group.empty()) throw std::runtime_error("no ad hoc group emergency alert known (TS 24.282 16.2A.1)");
+    info.request_uri = group;
+    info.adhoc_alert_group = true;
+  } else {
     std::istringstream list(spec);
     for (std::string id; std::getline(list, id, ',');)
       if (!id.empty()) participants.push_back(id);
   }
   if (participants.empty() && info.participant_criteria.empty() && info.request_uri.empty())
-    throw std::runtime_error("an ad hoc group needs MCData IDs, criteria=<criteria> or group=<ad hoc group>");
+    throw std::runtime_error("an ad hoc group needs MCData IDs, criteria=<criteria>, group=<ad hoc group> or alert");
   return participants;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.1.1 p1 (24.2.5.1.1 follows it): without <allow-adhoc-group-data-comn-support> "true" in the
+// <adhoc-group-data-comn> of the MCData service configuration (absent: not allowed), 1) the user is told that ad hoc
+// group data communications are not allowed and 2) the procedure is skipped. mcdata.adhoc_support "assume" (a lab
+// whose service configuration lacks the element) takes it as allowed (client_rules::adhoc_service_allows).
+void Client::mcdata_require_adhoc_service() {
+  const auto found = service_adhoc_.find("mcdata");
+  const auto supported = found == service_adhoc_.end() ? std::nullopt : std::optional<bool>(found->second.supported);
+  if (client_rules::adhoc_service_allows(supported,
+                                         cfg_.at("mcdata").value("adhoc_support", std::string("service-config"))))
+    return;
+  status_["mcdata_adhoc_not_allowed"] = true;
+  event("mcdata_adhoc_not_allowed", {{"reason", "allow-adhoc-group-data-comn-support"}});
+  throw std::runtime_error("ad hoc group data communications are not allowed (service configuration)");
 }
 
 //------------------------------------------------------------------------------
@@ -299,6 +335,8 @@ void Client::mcdata_adhoc_answered(const SipResponse &response) {
     if (answer.calling_group.empty()) continue;
     mcdata_media_result_["group"] = answer.calling_group;
     if (mcdata_media_session_) mcdata_session_group_ = answer.calling_group;
+    // the ad hoc group's identity, for a rejoin (TS 24.282 clauses 24.2.5.1.1, 24.2.2.1.1 5)e)ii))
+    if (mcdata_adhoc_last_.is_object()) mcdata_adhoc_last_["group"] = answer.calling_group;
     event("mcdata_adhoc_group_learned", {{"group", answer.calling_group}});
   }
 }
@@ -315,6 +353,7 @@ void Client::mcdata_send_sds(const SdsRequest &request) {
   std::vector<std::string> participants;
   if (request.type == "group-sds") {
     info.request_uri = request.target;
+    mcdata_last_group_ = request.target; // TS 24.282 clause 16.2.1.1 p3: the most recent group communication
     info.client_id = client_id();
     info.associated_group = mcdata_associated_group(request.target); // TS 24.282 clause 9.2.2.2.1 3)b)iii)
   } else if (request.type == "ad-hoc-group-sds") {
@@ -338,6 +377,7 @@ void Client::mcdata_send_sds(const SdsRequest &request) {
   signalling.conversation = request.conversation.value_or(mcdata::random_uuid());
   signalling.message = mcdata::random_uuid();
   signalling.in_reply_to = request.in_reply_to;
+  mcdata_thread(signalling.conversation, signalling.message, signalling.in_reply_to); // the sent message's thread
   signalling.application_id = request.application;
   signalling.extended_application_id = request.extended_application; // TS 24.282 clause 6.2.2.1 step 7b
   signalling.application_metadata = request.metadata;                 // TS 24.282 clause 6.2.2.1 step 12
@@ -755,7 +795,8 @@ void Client::mcdata_adhoc_rejoin() {
     throw std::runtime_error("no ad hoc group session to rejoin");
   mcdata_rejoin_uri_ = mcdata_adhoc_last_.value("uri", "");
   try {
-    mcdata_open_session(mcdata_adhoc_last_.value("target", ""), true, "normal", false);
+    // an ad hoc group session, not a pre-arranged group one (TS 24.282 clause 24.2.5.1.1 -> 24.2.2.1.1)
+    mcdata_open_session(mcdata_adhoc_last_.value("target", ""), false, "normal", false);
   } catch (...) {
     mcdata_rejoin_uri_.clear();
     throw;
@@ -830,7 +871,15 @@ void Client::mcdata_adhoc_alert_command(std::istringstream &words) {
   }
   if (action != "on" && action != "off" && action != "modify")
     throw std::runtime_error("usage: mcdata-adhoc-alert on criteria=<c> [text] | off [originated-by=<ID>] | modify criteria=<c>");
-  const auto group = mcdata_adhoc_alert_.is_object() ? mcdata_adhoc_alert_.value("group", "") : std::string{};
+  auto group = mcdata_adhoc_alert_.is_object() ? mcdata_adhoc_alert_.value("group", "") : std::string{};
+  // TS 24.282 clause 16.2A.1.2 4)a) and e): another user's alert is cancelled on its ad hoc group, the one its
+  // notification gave (16.2A.1.3 1)a)): the latest ongoing alert received from that originator.
+  if (action == "off" && !originator.empty())
+    for (auto entry = mcdata_adhoc_alerts_.rbegin(); entry != mcdata_adhoc_alerts_.rend(); ++entry)
+      if (entry->value("from", "") == originator) {
+        if (entry->value("alert", false)) group = entry->value("group", "");
+        break;
+      }
   mcdata::Info info;
   info.client_id = client_id();
   if (!mcdata_alias_in_use_.empty() && mcdata_aliases_active_.contains(mcdata_alias_in_use_))

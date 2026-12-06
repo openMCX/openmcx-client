@@ -20,6 +20,15 @@
 // 9.2.5.2.1.3 -> 6.2.8.4.3, 9.2.5.2.1.4 -> 6.2.8.4.4, mcdata_session_priority) and the participating function's
 // (clause 9.2.5.2.1.5 -> 6.2.8.4.2, mcdata_media_reinvite).
 //
+// Ad hoc group data communications within the session (TS 24.282 clauses 24.2.2.2.1 setup, 24.2.3.2.1 release,
+// 24.2.4.2.1 leave, 24.2.5.2.1 rejoin; the REFERs of core/adhoc_refer.hpp): an SDS (standalone or session) to a list
+// of users or by criteria, or to the ad hoc group of an ad hoc group emergency alert (step 10); an FD to a list of
+// users, by criteria or to that group (steps 7, 13: the FD tags, ICSI and FD SIGNALLING PAYLOAD; the file then goes
+// over the session's MSRP connection and the REFER "BYE" of clause 24.2.4.2.1 ends it, as a standalone SDS within the
+// session); the REFER's 2xx establishes it (the media plane, TS 24.582 clause 12.1), the 2xx of the REFER "BYE" ends
+// it. An ad hoc request naming only a known ad hoc group goes on demand (steps 8 d) / 9 d) give it only with a list or
+// criteria).
+//
 // Not implemented: ICE connectivity checks (the offer carries the host candidate of the MSRP listener, RFC 8839; a
 // participating function that answers without ICE attributes turns ICE off, RFC 8839 section 4.2.3), the SIP INFO of
 // clause 6.2.8.1.13 within the session, and a participating function that answers "a=setup:active" (the session is
@@ -28,6 +37,7 @@
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 4975, RFC 4145, RFC 8839, RFC 3261.
 
+#include "../core/adhoc_refer.hpp"
 #include "client.hpp"
 #include "mcx/refer.hpp"
 
@@ -58,6 +68,29 @@ bool has_sdp(const SipMessage &message) {
   for (const auto &part : message.parts)
     if (part.content_type.starts_with("application/sdp")) return true;
   return message.content_type.starts_with("application/sdp");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 18.3.4.1.2 1): whether the SDP offer of a request modifying the pre-established session has a media
+// stream whose media parameters and MSRP URI this client accepts: an "m=message" MSRP stream (TCP/MSRP or TCP/TLS/MSRP)
+// with a port, a valid MSRP URI in its path and a setup role (parse_msrp_sdp), and, when it lists accept-types, an
+// MCData one (clause 18.3.1.1 1)e)). True when the request carries no offer.
+bool pre_offer_acceptable(const SipMessage &message) {
+  std::string sdp;
+  for (const auto &part : message.parts)
+    if (part.content_type.starts_with("application/sdp")) sdp = part.body;
+  if (sdp.empty() && message.content_type.starts_with("application/sdp")) sdp = message.body;
+  if (sdp.empty()) return true;
+  try {
+    const auto media = parse_msrp_sdp(sdp);
+    msrp::parse_uri(media.path);
+    if (media.accept_types.empty()) return true;
+    for (const auto &type : media.accept_types)
+      if (type == mcdata::signalling_mime || type == mcdata::payload_mime || type == "*") return true;
+    return false;
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 } // namespace
@@ -248,23 +281,124 @@ void Client::mcdata_pre_refer(const std::string &target, const mcdata::Info &inf
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.2.1: the SIP REFER outside a dialog that starts an ad hoc group SDS (standalone or session)
+// within the pre-established session (clause 24.2.5.2.1: rejoins one, `rejoin_uri` its MCData session identity), or an
+// ad hoc group FD (`fd_signalling` its FD SIGNALLING PAYLOAD, clause 6.2.2.3; steps 7, 8 b) i) C), D), 9 b) iii), iv),
+// 13)): the Request-URI the session's identity (1)); the header fields and bodies of adhoc_refer::mcdata_setup_refer (a
+// list, step 8, the criteria, step 9, or the ad hoc group of an emergency alert, step 10: `info` has
+// <adhoc-grp-emg-alert-grp-ind> "true" and the group in <mcdata-request-uri>) or mcdata_rejoin_refer; 11) the
+// MCData-Info `info` (the request type "adhoc-group-sds-session" or "adhoc-group-fd-session", in <request-type>: the
+// clause's <session-type> is no element of the MCData-Info, D-129; <mcdata-client-id>; the functional alias and
+// application priority of c) i), ii)); 12) the SDP offer `offer` (the session's MSRP media, clause 9.2.3.2.1,
+// 9.2.4.2.1 or, with the file attributes, 10.2.5.2.1). The XML bodies are confidentiality protected (clause
+// 6.5.2.3.1) and the FD SIGNALLING PAYLOAD sealed under the CSK (clause 6.6.3.2 p5); the MCData-Info in the rejoin's
+// Refer-To is a header field value and stays as it is.
+// On a 2xx (clause 24.2.2.2.1, "On receiving a final SIP 2xx response"): 1) the media plane (TS 24.582 clause 12.1:
+// this client connects to the session's MSRP URI, mcdata_pre_connect); 3) the user is told the ad hoc group of its
+// <mcdata-calling-group-id> (mcdata_adhoc_answered); its Contact names the communication's MCData session identity
+// (with "isfocus": the clause names none, SPEC_DEFECTS_24282 D-128) for the release, leave and rejoin. On a 4xx, 5xx
+// or 6xx: 1) the user is told of the failure.
+void Client::mcdata_pre_adhoc_refer(const mcdata::Info &info, const std::vector<std::string> &participants,
+                                    const MsrpMedia &offer, const std::string &rejoin_uri,
+                                    const std::string &fd_signalling) {
+  auto &pre = *mcdata_pre_;
+  const auto ids = sip_.dialog_identifiers(pre.dialog);
+  if (!ids || pre.uri.empty()) throw std::runtime_error("the pre-established session has no dialog identifiers");
+  const auto info_xml = mcdata::info_xml(info);
+  adhoc_refer::Refer refer;
+  if (!rejoin_uri.empty()) {
+    refer = adhoc_refer::mcdata_rejoin_refer(rejoin_uri, info_xml, info_xml, msrp_sdp(offer, 1), *ids,
+                                             sip_.contact_target());
+  } else {
+    adhoc_refer::Request request;
+    const bool alert_group = info.adhoc_alert_group == true && !info.request_uri.empty();
+    request.target = alert_group            ? adhoc_refer::Target::alert_group
+                     : participants.empty() ? adhoc_refer::Target::criteria
+                                            : adhoc_refer::Target::list;
+    request.users = alert_group ? std::vector<std::string>{info.request_uri} : participants;
+    request.info_xml = info_xml;
+    request.sdp = msrp_sdp(offer, 1);
+    request.fd = !fd_signalling.empty();
+    request.fd_signalling = fd_signalling;
+    refer = adhoc_refer::mcdata_setup_refer(request, *ids, random_id().substr(0, 16) + "@mcx", sip_.contact_target());
+  }
+  // TS 24.282 clause 6.6.3.2 p5: the FD SIGNALLING PAYLOAD under the CSK when Data signalling protection is in use;
+  // the XML bodies encrypted (clause 6.5.2.3.1)
+  auto parts = mcdata_seal_signalling(std::move(refer.parts));
+  pre.communication = "requested";
+  pre.adhoc = true;
+  pre.adhoc_fd = !fd_signalling.empty();
+  pre.last_state.clear();
+  pre.priority.clear();
+  mcdata_media_pre_ = true;
+  sip_.refer(pre.uri, parts, refer.headers, [this](const SipResponse &raw) {
+    const auto response = mcdata_opened_response(raw);
+    if (response.status_code < 200 || !mcdata_pre_ || !mcdata_pre_->adhoc) return;
+    auto &session = *mcdata_pre_;
+    mcdata_media_result_["status"] = response.status_code;
+    mcdata_media_result_["warning"] = std::string(get_header(response.headers, "Warning"));
+    if (response.status_code >= 300) {
+      // TS 24.282 clause 24.2.2.2.1 (4xx, 5xx, 6xx) 1): the user is told of the failure.
+      mcdata_media_result_["state"] = "rejected";
+      mcdata_pre_drop_media();
+      if (mcdata_pre_) mcdata_pre_->adhoc = false;
+      failure("ad hoc group communication over the pre-established session: " + std::to_string(response.status_code));
+      return;
+    }
+    mcdata_adhoc_answered(response); // 2xx 3): the ad hoc group identity
+    const auto contact = std::string(get_header(raw.headers, "Contact"));
+    session.communication = "established";
+    session.communication_uri = contact.find("isfocus") != std::string::npos ? contact_uri_of(contact) : session.uri;
+    mcdata_session_uri_ = session.communication_uri;
+    if (mcdata_adhoc_last_.is_object()) {
+      mcdata_adhoc_last_["uri"] = session.communication_uri;
+      mcdata_adhoc_last_["pre_established"] = true;
+    }
+    ++session.established;
+    mcdata_media_dialog_ = session.dialog;
+    schedule([this] { mcdata_pre_connect(); }); // 2xx 1): TS 24.582 clause 12.1
+    event("mcdata_pre_adhoc_established", {{"session", session.communication_uri}, {"fd", session.adhoc_fd}});
+    mcdata_pre_status();
+  });
+  mcdata_media_result_["pre_established"] = true;
+  event("mcdata_pre_adhoc_refer_sent", {{"participants", participants},
+                                        {"criteria", info.participant_criteria},
+                                        {"rejoin", rejoin_uri},
+                                        {"alert_group", info.adhoc_alert_group == true ? info.request_uri : ""},
+                                        {"fd", !fd_signalling.empty()}});
+  mcdata_pre_status();
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.5.4.1.1: the user leaves the MCData communication within the pre-established session (or a
 // standalone transfer ends, TS 24.582 clause 6.1.1.2.1): 1) the media plane released (TS 24.582 clause 8: the MSRP
 // session and its connection, mcdata_media_close); 2)-9) a REFER outside a dialog to the session's identity (3)),
 // Refer-Sub "false" (4)), Supported "norefersub" (5)), the Refer-To the MCData session identity (6)) with "method"
 // "BYE" (7)), Target-Dialog the session (8)). The participating function's re-INVITE "terminated" completes it.
-void Client::mcdata_pre_leave() {
+// An ad hoc group data communication (clauses 24.2.3.2.1 release, 24.2.4.2.1 leave): the same REFER
+// (adhoc_refer::mcdata_bye_headers), with the release's 8A) Reason "User requested release" (`extra_headers` hold it:
+// "sds-session close all", as the on-demand release of clause 24.2.3.1.1 3A)); on its 2xx the media plane resources
+// are released (they are already: 1)) and the communication is over (no re-INVITE follows).
+void Client::mcdata_pre_leave(const std::vector<SipHeader> &extra_headers) {
   if (!mcdata_pre_) return;
   auto &pre = *mcdata_pre_;
   const auto ids = sip_.dialog_identifiers(pre.dialog);
   if (!ids) return;
   const auto session = pre.communication_uri.empty() ? pre.uri : pre.communication_uri;
-  const std::vector<SipHeader> headers{{"Refer-To", bye_refer_to(session)},
-                                       {"Refer-Sub", "false"},
-                                       {"Supported", "norefersub"},
-                                       {"Target-Dialog", target_dialog_value(*ids)},
-                                       {"P-Preferred-Service", mcdata::sds_icsi},
-                                       {"Contact", sds_contact(sip_.contact_target())}};
+  std::vector<SipHeader> headers;
+  if (pre.adhoc) {
+    bool release = false;
+    for (const auto &header : extra_headers)
+      if (header.name == "Reason" && header.value.find("User requested release") != std::string::npos) release = true;
+    headers = adhoc_refer::mcdata_bye_headers(session, *ids, sip_.contact_target(), release, pre.adhoc_fd);
+  } else {
+    headers = {{"Refer-To", bye_refer_to(session)},
+               {"Refer-Sub", "false"},
+               {"Supported", "norefersub"},
+               {"Target-Dialog", target_dialog_value(*ids)},
+               {"P-Preferred-Service", mcdata::sds_icsi},
+               {"Contact", sds_contact(sip_.contact_target())}};
+  }
   pre.communication = "releasing";
   sip_.refer(pre.uri, {}, headers, [this](const SipResponse &response) {
     if (response.status_code < 200 || !mcdata_pre_) return;
@@ -272,11 +406,19 @@ void Client::mcdata_pre_leave() {
       // The participating function refused the release: the communication is over on this side all the same.
       failure("release within the pre-established session: " + std::to_string(response.status_code));
       mcdata_pre_->communication.clear();
+      mcdata_pre_->adhoc = false;
+    } else if (mcdata_pre_->adhoc) {
+      // TS 24.282 clauses 24.2.3.2.1 / 24.2.4.2.1 (2xx): the media plane (TS 24.582 clause 12.1); the communication
+      // is over, the session stays.
+      mcdata_pre_->communication.clear();
+      mcdata_pre_->communication_uri.clear();
+      mcdata_pre_->adhoc = false;
+      ++mcdata_pre_->terminated;
     }
     event("mcdata_pre_leave_answered", {{"status", response.status_code}});
     mcdata_pre_status();
   });
-  event("mcdata_pre_leave_sent", {{"session", session}});
+  event("mcdata_pre_leave_sent", {{"session", session}, {"adhoc", pre.adhoc}});
   mcdata_pre_status();
 }
 
@@ -295,7 +437,11 @@ void Client::mcdata_pre_connect() {
       peer, local,
       {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
        [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-       [this] { mcdata_media_acknowledged_ = true; }});
+       [this] { mcdata_media_acknowledged_ = true; },
+       {},
+       [this](unsigned status, std::string_view comment) {
+         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
+       }});
 }
 
 //------------------------------------------------------------------------------
@@ -309,6 +455,7 @@ void Client::mcdata_pre_drop_media() {
   if (mcdata_pre_) {
     mcdata_pre_->communication.clear();
     mcdata_pre_->communication_uri.clear();
+    mcdata_pre_->adhoc = false;
   }
   mcdata_pre_status();
 }
@@ -337,6 +484,11 @@ std::optional<SipResponse> Client::mcdata_pre_request(const SipMessage &message)
   if (message.method == "UPDATE") {
     // TS 24.282 clause 18.3.4.1.2: 1) an acceptable "m=message" offer, else 488; 2)-3) the 200 (OK) with the answer.
     if (!has_sdp(message)) return response;
+    if (!pre_offer_acceptable(message)) {
+      response.status_code = 488; // TS 24.282 clause 18.3.4.1.2 p1/1)
+      event("mcdata_pre_session_modification_refused", {{"method", "UPDATE"}});
+      return response;
+    }
     response.local_sdp = mcdata_pre_sdp("active");
     event("mcdata_pre_session_modified", {{"method", "UPDATE"}});
     return response;
@@ -447,6 +599,13 @@ SipResponse Client::mcdata_pre_reinvite(const SipMessage &message) {
     answer.local_sdp = response.local_sdp;
     return answer;
   }
+  if (pre.communication.empty() && !pre_offer_acceptable(message)) {
+    response.status_code = 488; // TS 24.282 clause 18.3.4.1.2 p1/1)
+    response.local_sdp.reset();
+    event("mcdata_pre_session_modification_refused", {{"method", "INVITE"}});
+    return response;
+  }
+  // TS 24.282 clause 18.3.4.1.2 p1/2)a), 3): the 200 (OK) with the answer of clause 18.3.1.2
   event("mcdata_pre_session_modified", {{"method", "INVITE"}, {"offer", offer}});
   return response;
 }
@@ -460,9 +619,10 @@ void Client::mcdata_pre_priority_granted(const SipMessage &reinvite, const mcdat
   auto &pre = *mcdata_pre_;
   if (const auto rp = get_header(reinvite.headers, "Resource-Priority"); !rp.empty())
     mcdata_media_result_["resource_priority"] = std::string(rp);
-  client_rules::McdataPriorityStates s{mdeg_, mdegc_, mdea_, mdig_, mdigc_, mdepc_, mdepp_};
+  client_rules::McdataPriorityStates s{mdeg_, mdegc_, mdea_, mdig_, mdigc_, mdepc_, mdepp_, mdpea_};
   s = pre.priority_group ? client_rules::pre_group_priority_granted(s, info.emergency, info.imminent_peril, info.alert)
-                         : client_rules::pre_private_priority_granted(s);
+                         : client_rules::pre_private_priority_granted(s, info.alert);
+  mdpea_ = s.mdpea; // one-to-one: clause 9.2.5.2.1.1 3)a)iii)
   mdeg_ = s.mdeg;
   mdegc_ = s.mdegc;
   mdea_ = s.mdea;
@@ -493,7 +653,7 @@ void Client::mcdata_pre_priority_granted(const SipMessage &reinvite, const mcdat
 //------------------------------------------------------------------------------
 // A SIP 4xx, 5xx or 6xx response to the REFER of a priority communication: TS 24.282 clause 9.2.5.3.1.1 1) -> 6.2.8.1.5
 // (group, MDEGC 2 or 3, MDIGC 2 or 3), clause 9.2.5.2.1.1 1) -> 6.2.8.3.5 (one-to-one, MDEPC 2: 1) MDEPC 1, 2) MDEPP 3
-// -> 1; 3) no <alert-ind> "true" is sent with a one-to-one communication).
+// -> 1; 3) the REFER carried an emergency alert (MDPEA 2): MDPEA 1).
 void Client::mcdata_pre_priority_refused(const SipResponse &response) {
   if (!mcdata_pre_ || mcdata_pre_->priority.empty()) return;
   if (mcdata_pre_->priority_group) {
@@ -501,6 +661,7 @@ void Client::mcdata_pre_priority_refused(const SipResponse &response) {
   } else if (mdepc_ == 2 || mdepc_ == 3) {
     mdepc_ = 1;
     if (mdepp_ == 3) mdepp_ = 1;
+    if (mdpea_ == 2) mdpea_ = 1;
   }
   mcdata_pre_->priority.clear();
 }
@@ -517,6 +678,7 @@ void Client::mcdata_pre_restore_states() {
   mdig_ = b.mdig;
   mdepc_ = b.mdepc;
   mdepp_ = b.mdepp;
+  mdpea_ = b.mdpea;
   mcdata_emergency_ = b.emergency;
   mcdata_priority_group_ = b.group;
   mcdata_pre_->before.reset();
@@ -556,6 +718,7 @@ void Client::mcdata_pre_status() {
                                    {"dialog", pre.dialog},
                                    {"communication", pre.communication},
                                    {"communication_uri", pre.communication_uri},
+                                   {"adhoc", pre.adhoc},
                                    {"last_state", pre.last_state},
                                    {"established", pre.established},
                                    {"terminated", pre.terminated},

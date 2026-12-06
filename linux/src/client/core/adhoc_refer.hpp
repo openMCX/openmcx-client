@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "mcx/mcdata.hpp"
 #include "mcx/protocol.hpp"
 #include "mcx/refer.hpp"
 #include "mcx/sip.hpp"
@@ -53,6 +54,11 @@ struct Request {
   std::string info_xml;
   std::string sdp;
   std::vector<BodyPart> others;
+  // TS 24.282 clause 24.2.2.2.1 (MCData only): an FD within the session (steps 7, 8 b) i) C), D), 9 b) iii), iv), 13):
+  // `fd` true and `fd_signalling` the FD SIGNALLING PAYLOAD of clause 6.2.2.3 (the application/vnd.3gpp.mcdata-
+  // signalling body).
+  bool fd = false;
+  std::string fd_signalling;
 };
 
 //------------------------------------------------------------------------------
@@ -204,6 +210,151 @@ inline std::vector<SipHeader> release_refer_headers(std::string_view session_ide
                                                     const ServiceProfile &service = mcptt_service) {
   auto headers = pre_established_refer_headers(bye_refer_to(session_identity), session, service);
   headers.push_back({"Reason", "SIP;cause=200;text=\"User requested release\""});
+  return headers;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.2.1 (MCData ad hoc group data communication within the pre-established session: an SDS,
+// standalone or session, or an FD): the REFERs differ from the MCPTT ones above in the media feature tags and ICSIs,
+// which are the SDS or the FD subservice's.
+//   step 8 b) i) A), B) (step 9 b) i), ii); step 10 b) i) A), B)): the Accept-Contact header fields of an entry (or of a
+//   REFER by criteria) for a standalone SDS or an SDS session: the g.3gpp.mcdata.sds media feature tag and the
+//   g.3gpp.icsi-ref of the SDS ICSI, with "require" and "explicit" (RFC 3841);
+//   step 8 b) i) C), D) (step 9 b) iii), iv); step 10 b) i) C), D)): for an FD, the g.3gpp.icsi-ref of the FD ICSI and
+//   the g.3gpp.mcdata.fd media feature tag, with "require" and "explicit".
+inline std::vector<SipHeader> mcdata_sds_accept_contacts() {
+  return {{"Accept-Contact", "*;+g.3gpp.mcdata.sds;require;explicit"},
+          {"Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata.sds\";require;explicit"}};
+}
+
+inline std::vector<SipHeader> mcdata_fd_accept_contacts() {
+  return {{"Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata.fd\";require;explicit"},
+          {"Accept-Contact", "*;+g.3gpp.mcdata.fd;require;explicit"}};
+}
+
+inline std::vector<SipHeader> mcdata_accept_contacts(bool fd) {
+  return fd ? mcdata_fd_accept_contacts() : mcdata_sds_accept_contacts();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.2.1 steps 6) a) (7) a) for an FD) and 16) (RFC 3840): the Contact of the REFER: the
+// g.3gpp.mcdata.sds (g.3gpp.mcdata.fd) and g.3gpp.mcdata media feature tags and the g.3gpp.icsi-ref media feature tag
+// with both the SDS (FD) ICSI and the MCData ICSI (one tag, its values a comma separated list, RFC 3840 section 9).
+inline std::string mcdata_adhoc_contact(std::string_view target, bool fd = false) {
+  const std::string sub = fd ? "fd" : "sds";
+  return "<" + std::string(target) + ">;+g.3gpp.mcdata." + sub +
+         ";+g.3gpp.mcdata;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata." + sub +
+         ",urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata\"";
+}
+
+//------------------------------------------------------------------------------
+// Helper: the header fields every MCData ad hoc REFER within the session has (TS 24.282 clause 24.2.2.2.1): 2)
+// Refer-Sub "false", 3) Supported "norefersub", 4) Require "multiple-refer", 6) b) (7) b)) P-Preferred-Service the SDS
+// (FD) ICSI, 15) Target-Dialog the session, 6) a) (7) a)) / 16) the Contact.
+inline std::vector<SipHeader> mcdata_adhoc_headers(std::string_view refer_to, const DialogIdentifiers &session,
+                                                   std::string_view contact_target, bool fd = false) {
+  return {{"Refer-To", std::string(refer_to)},
+          {"Refer-Sub", "false"},
+          {"Supported", "norefersub"},
+          {"Require", "multiple-refer"},
+          {"P-Preferred-Service", fd ? mcdata::fd_icsi : mcdata::sds_icsi},
+          {"Target-Dialog", target_dialog_value(session)},
+          {"Contact", mcdata_adhoc_contact(contact_target, fd)}};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.2.1: the setup REFER outside a dialog (the Request-URI, step 1, the session's identity: the
+// caller's), `content_id` the Content-ID of the body the Refer-To names:
+//   - step 8 (list): a) the Refer-To a "cid" URL pointing to the application/resource-lists+xml body, b) one <entry>
+//     per called user whose "uri" has, in its headers portion, the Accept-Contact header fields of i) A) and B) (C) and
+//     D) for an FD) (SPEC_DEFECTS_24282 D-130: the clause puts them in an hname "body", which holds a message body, not
+//     header fields; they are header fields of the URI, as the MCPTT clause 17.2.2.2.1 step 7 b) has them), c) the
+//     Content-ID on that body;
+//   - step 9 (criteria): a) the Refer-To a "cid" URL pointing to the application/vnd.3gpp.mcdata-info+xml body, which
+//     has the Content-ID (c) names "the application/resource-lists MIME body part", which a REFER by criteria does not
+//     have: the body the Refer-To points to is meant, D-131) and e) the criteria; b) the Accept-Contact header fields,
+//     in the REFER itself (i), ii) for an SDS, iii), iv) for an FD);
+//   - step 10 (following an ad hoc group emergency alert, Target::alert_group): a) the Refer-To a "cid" URL pointing to
+//     the application/resource-lists+xml body, b) a single <entry> in a <list>, its "uri" the ad hoc group identity
+//     learnt with the alert (`users`, one), with the Accept-Contact header fields of i) A)-D) as a list entry's, c)
+//     the Content-ID on that body; d) the <adhoc-grp-emg-alert-grp-ind> "true" is the caller's, in the MCData-Info;
+//   - steps 11 and 12: the MCData-Info and the SDP offer, bodies of the REFER; 13) for an FD the
+//     application/vnd.3gpp.mcdata-signalling body with the FD SIGNALLING PAYLOAD (`fd_signalling`); 14) clause 6.4,
+//     one multipart/mixed body, the SIP engine's.
+inline Refer mcdata_setup_refer(const Request &request, const DialogIdentifiers &session, std::string_view content_id,
+                                std::string_view contact_target) {
+  if (request.info_xml.empty()) throw std::invalid_argument("an ad hoc group REFER needs its MCData-Info");
+  if (request.fd && request.fd_signalling.empty())
+    throw std::invalid_argument("an ad hoc group FD REFER needs its FD SIGNALLING PAYLOAD (24.2.2.2.1 13))");
+  Refer refer;
+  refer.headers = mcdata_adhoc_headers(cid_refer_to(content_id), session, contact_target, request.fd);
+  if (!request.sdp.empty()) refer.parts.push_back({"application/sdp", request.sdp});
+  BodyPart info{mcdata::info_mime, request.info_xml};
+  if (request.target == Target::criteria) {
+    for (auto &header : mcdata_accept_contacts(request.fd)) refer.headers.push_back(std::move(header));
+    info.content_id = std::string(content_id);
+    refer.parts.push_back(std::move(info));
+  } else {
+    if (request.users.empty()) throw std::invalid_argument("an ad hoc group REFER needs its called users");
+    if (request.target == Target::alert_group && request.users.size() != 1)
+      throw std::invalid_argument("the REFER of a communication following an ad hoc emergency alert names its one group");
+    std::vector<ReferEntry> entries;
+    for (const auto &user : request.users) entries.push_back({user, mcdata_accept_contacts(request.fd), {}});
+    refer.parts.push_back(refer_resource_list_part(entries, content_id, "mcx-entry"));
+    refer.parts.push_back(std::move(info));
+  }
+  if (request.fd) refer.parts.push_back({mcdata::signalling_mime, request.fd_signalling});
+  for (const auto &part : request.others) refer.parts.push_back(part);
+  return refer;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.5.2.1: the rejoin REFER: clause 24.2.2.2.1 with its steps 8 to 10 clarified, the Refer-To
+// 1) the MCData session identity to rejoin, 2) with, in the headers portion of its SIP URI, the Content-Type
+// "application/vnd.3gpp.mcdata-info+xml" and the hname "body" holding the MCData-Info (`uri_info_xml`, the request
+// type "adhoc-group-sds-session"), and, as the entries of the setup REFER have, the Accept-Contact header fields of
+// step 8 b) i); steps 11 and 12 kept: the MCData-Info and the SDP offer as bodies. Require "multiple-refer" (step 4) is
+// kept although the Refer-To names no URI list (RFC 5368 section 4; SPEC_DEFECTS_24282 D-133).
+inline Refer mcdata_rejoin_refer(std::string_view session_identity, std::string_view uri_info_xml,
+                                 std::string_view body_info_xml, std::string_view sdp,
+                                 const DialogIdentifiers &session, std::string_view contact_target) {
+  if (session_identity.empty() || session_identity.find_first_of("?<>\r\n \t") != std::string_view::npos)
+    throw std::invalid_argument("invalid MCData session identity to rejoin");
+  if (uri_info_xml.empty()) throw std::invalid_argument("the rejoin REFER needs its MCData-Info");
+  std::string uri(session_identity);
+  char separator = '?';
+  const auto append = [&](std::string_view name, std::string_view value) {
+    uri += separator;
+    uri += escape_uri_header(name);
+    uri += '=';
+    uri += escape_uri_header(value);
+    separator = '&';
+  };
+  for (const auto &header : mcdata_sds_accept_contacts()) append(header.name, header.value);
+  append("Content-Type", mcdata::info_mime);
+  append("body", uri_info_xml);
+  Refer refer;
+  refer.headers = mcdata_adhoc_headers("<" + uri + ">", session, contact_target);
+  if (!sdp.empty()) refer.parts.push_back({"application/sdp", std::string(sdp)});
+  refer.parts.push_back({mcdata::info_mime, std::string(body_info_xml)});
+  return refer;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.2.3.2.1 (release, `release` true) and 24.2.4.2.1 (leave): the REFER outside a dialog to the
+// session's identity (3), the caller's): 4) Refer-Sub "false", 5) Supported "norefersub", 6)-7) the Refer-To the
+// MCData session identity with the "method" "BYE", 8) Target-Dialog the session; the release's 8A) Reason "SIP;
+// cause=200;text="User requested release"" (RFC 3326); P-Preferred-Service the SDS (FD: the FD) ICSI and the Contact
+// (TS 24.229).
+inline std::vector<SipHeader> mcdata_bye_headers(std::string_view session_identity, const DialogIdentifiers &session,
+                                                 std::string_view contact_target, bool release, bool fd = false) {
+  std::vector<SipHeader> headers{{"Refer-To", bye_refer_to(session_identity)},
+                                 {"Refer-Sub", "false"},
+                                 {"Supported", "norefersub"},
+                                 {"Target-Dialog", target_dialog_value(session)},
+                                 {"P-Preferred-Service", fd ? mcdata::fd_icsi : mcdata::sds_icsi},
+                                 {"Contact", mcdata_adhoc_contact(contact_target, fd)}};
+  if (release) headers.push_back({"Reason", "SIP;cause=200;text=\"User requested release\""});
   return headers;
 }
 

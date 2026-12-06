@@ -120,10 +120,11 @@ void Client::ipcon_open(const std::string &target, bool to_alias, const std::str
           ipcon_result_["peer"] = ipcon_peer_.address + ":" + std::to_string(ipcon_peer_.port);
           event("mcdata_ipconn_open", {{"target", ipcon_result_.value("target", "")}, {"peer", ipcon_result_["peer"]}});
         } catch (const std::exception &error) {
-          // TS 24.282 clause 20.2.1: the media plane could not be established.
+          // TS 24.282 clause 20.2.1 p5/1) and p6: the media plane could not be established: the user told, and the BYE
+          // carries the Reason FAILURE_CAUSE, cause 1, text "Media bearer or QoS lost" (p6/1)a)-c))
           ipcon_result_["state"] = "sdp-failed";
           failure(error.what());
-          ipcon_close();
+          ipcon_close({{"Reason", "FAILURE_CAUSE;cause=1;text=\"Media bearer or QoS lost\""}});
         }
       },
       ipcon_headers());
@@ -179,10 +180,10 @@ SipResponse Client::ipcon_incoming(const SipMessage &request, const mcdata::Info
 
 //------------------------------------------------------------------------------
 // Helper: release the IP connectivity session with a SIP BYE request and close the tunnel.
-void Client::ipcon_close() {
+void Client::ipcon_close(const std::vector<SipHeader> &bye_headers) {
   if (!ipcon_dialog_.empty()) {
     const auto dialog = ipcon_dialog_;
-    schedule([this, dialog] { sip_.bye(dialog); });
+    schedule([this, dialog, bye_headers] { sip_.bye(dialog, {}, bye_headers); });
   }
   if (ipcon_result_.is_object() && ipcon_result_.value("state", "") == "open") ipcon_result_["state"] = "closed";
   ipcon_reset();

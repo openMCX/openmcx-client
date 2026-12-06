@@ -273,6 +273,94 @@ void test_release() {
   check(mcx::parse_pre_established_refer(headers, {}).leave, "17.3.x: the participating function reads a REFER BYE");
 }
 
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.2.1 (MCData ad hoc group SDS within the pre-established session): the list and criteria
+// forms, with the SDS subservice's feature tags, read back by the participating function's parser.
+const std::string accept_sds = "*;+g.3gpp.mcdata.sds;require;explicit";
+const std::string accept_sds_icsi =
+    "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata.sds\";require;explicit";
+const std::string mcdata_info = "<mcdatainfo><mcdata-Params><request-type>adhoc-group-sds-session</request-type>"
+                                "</mcdata-Params></mcdatainfo>";
+
+void check_mcdata_common(const std::vector<mcx::SipHeader> &headers) {
+  check(values(headers, "Refer-Sub") == std::vector<std::string>{"false"}, "24.2.2.2.1 2): Refer-Sub \"false\"");
+  check(values(headers, "Supported") == std::vector<std::string>{"norefersub"}, "24.2.2.2.1 3): Supported norefersub");
+  check(values(headers, "Require") == std::vector<std::string>{"multiple-refer"}, "24.2.2.2.1 4): multiple-refer");
+  check(values(headers, "P-Preferred-Service") ==
+            std::vector<std::string>{"urn:urn-7:3gpp-service.ims.icsi.mcdata.sds"},
+        "24.2.2.2.1 6) b): P-Preferred-Service the SDS ICSI");
+  check(values(headers, "Target-Dialog").size() == 1, "24.2.2.2.1 15): Target-Dialog");
+  const auto contacts = values(headers, "Contact");
+  check(contacts.size() == 1 && contacts.front().find("+g.3gpp.mcdata.sds") != std::string::npos &&
+            contacts.front().find(";+g.3gpp.mcdata;") != std::string::npos &&
+            contacts.front().find("icsi.mcdata.sds,urn%3Aurn-7%3A3gpp-service.ims.icsi.mcdata\"") != std::string::npos,
+        "24.2.2.2.1 6) a), 16): Contact with the SDS and MCData tags and both ICSIs");
+}
+
+void test_mcdata_list() {
+  mcx::adhoc_refer::Request request;
+  request.users = {bob, carol};
+  request.info_xml = mcdata_info;
+  request.sdp = "v=0\r\n";
+  const auto refer = mcx::adhoc_refer::mcdata_setup_refer(request, session, "list1@mcx", contact);
+  check_mcdata_common(refer.headers);
+  check(values(refer.headers, "Accept-Contact").empty(), "24.2.2.2.1 8): no Accept-Contact in the REFER of a list");
+  const auto parsed = mcx::parse_pre_established_refer(refer.headers, refer.parts);
+  check(!parsed.criteria && !parsed.rejoin && parsed.entry_uris.size() == 2, "8) a), c): the cid names the list");
+  if (parsed.entry_uris.size() == 2) {
+    const auto entry = mcx::parse_refer_entry_uri(parsed.entry_uris.front());
+    check(entry.target == bob, "8) b): the entry is the called user");
+    check(values(entry.headers, "Accept-Contact") == std::vector<std::string>{accept_sds, accept_sds_icsi},
+          "8) b) i) A), B): the entry's Accept-Contact header fields, require and explicit");
+    check(entry.body.empty(), "8) b): no body in the entry");
+  }
+  bool sdp = false, info = false;
+  for (const auto &part : refer.parts) {
+    sdp = sdp || part.content_type == "application/sdp";
+    info = info || part.content_type == mcx::mcdata::info_mime;
+  }
+  check(sdp && info, "11), 12): the MCData-Info and the SDP offer are bodies of the REFER");
+}
+
+void test_mcdata_criteria() {
+  mcx::adhoc_refer::Request request;
+  request.target = mcx::adhoc_refer::Target::criteria;
+  request.info_xml = mcdata_info;
+  request.sdp = "v=0\r\n";
+  const auto refer = mcx::adhoc_refer::mcdata_setup_refer(request, session, "crit1@mcx", contact);
+  check_mcdata_common(refer.headers);
+  check(values(refer.headers, "Accept-Contact") == std::vector<std::string>{accept_sds, accept_sds_icsi},
+        "24.2.2.2.1 9) b): the Accept-Contact header fields in the REFER");
+  const auto parsed = mcx::parse_pre_established_refer(refer.headers, refer.parts);
+  check(parsed.criteria && parsed.referred_parts.size() == 1 &&
+            parsed.referred_parts.front().content_type == mcx::mcdata::info_mime,
+        "9) a), c): the cid names the MCData-Info");
+}
+
+void test_mcdata_rejoin_and_release() {
+  const std::string identity = "sip:mcdata-server@mcx.test;mcdata-session=ab12";
+  const auto refer = mcx::adhoc_refer::mcdata_rejoin_refer(identity, mcdata_info, mcdata_info, "v=0\r\n", session,
+                                                           contact);
+  const auto parsed = mcx::parse_pre_established_refer(refer.headers, refer.parts);
+  check(parsed.rejoin && parsed.session_identity == identity, "24.2.5.2.1 1): the Refer-To the session identity");
+  check(parsed.entry.body.size() == 1 && parsed.entry.body.front().content_type == mcx::mcdata::info_mime &&
+            parsed.entry.body.front().body == mcdata_info,
+        "24.2.5.2.1 2): Content-Type and body (the MCData-Info) in the headers portion");
+  for (const bool release : {true, false}) {
+    const auto headers = mcx::adhoc_refer::mcdata_bye_headers(identity, session, contact, release);
+    const auto bye = mcx::parse_pre_established_refer(headers, {});
+    check(bye.leave && bye.session_identity == identity, "24.2.3.2.1 6), 7) / 24.2.4.2.1: Refer-To with BYE");
+    check(values(headers, "Refer-Sub") == std::vector<std::string>{"false"} &&
+              values(headers, "Supported") == std::vector<std::string>{"norefersub"} &&
+              values(headers, "Target-Dialog").size() == 1,
+          "24.2.3.2.1 4), 5), 8): Refer-Sub, Supported, Target-Dialog");
+    check(values(headers, "Reason") ==
+              (release ? std::vector<std::string>{"SIP;cause=200;text=\"User requested release\""}
+                       : std::vector<std::string>{}),
+          "24.2.3.2.1 8A): the Reason of a release only (none in the leave of 24.2.4.2.1)");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +370,9 @@ int main() {
   test_rejoin();
   test_prearranged_rejoin();
   test_release();
+  test_mcdata_list();
+  test_mcdata_criteria();
+  test_mcdata_rejoin_and_release();
   if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
   return failures ? 1 : 0;
 }

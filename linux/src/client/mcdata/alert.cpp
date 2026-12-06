@@ -25,10 +25,29 @@ const char *Client::mdea_name(int state) {
 // send the SIP MESSAGE request of an MCData emergency alert and follow the MDEA state on its response.
 void Client::mcdata_alert(bool activate, std::string group, const std::string &originator) {
   if (!mcdata_authorized_) throw std::runtime_error("emergency alert requires MCData service authorisation");
-  // TS 24.282 clause 16.2.1.1: without a group from the user, the <uri-entry> of <GroupEmergencyAlert>, else the
-  // group last used (here the configured MCData group).
+  // TS 24.282 clause 16.2.1.2 p3: the user's own alert to cancel, when there are several outstanding and the user did
+  // not say which: an indication, and the procedure ends.
+  const bool own = originator.empty() || originator == mcdata_user();
+  if (!activate && own && group.empty()) {
+    if (mcdata_own_alerts_.size() > 1) {
+      status_["mcdata_alert_cancel_ambiguous"] = Json(std::vector<std::string>(mcdata_own_alerts_.begin(),
+                                                                                mcdata_own_alerts_.end()));
+      event("mcdata_alert_cancel_ambiguous", {{"groups", status_["mcdata_alert_cancel_ambiguous"]}});
+      throw std::runtime_error("more than one outstanding emergency alert: name the group to cancel");
+    }
+    if (mcdata_own_alerts_.size() == 1) group = *mcdata_own_alerts_.begin();
+  }
+  // TS 24.282 clause 16.2.1.1 p3: without a group from the user, the <uri-entry> of <GroupEmergencyAlert>, else the
+  // group of the most recent communication or affiliation request since the service was acquired; if neither gives
+  // one, the user is told and the procedure ends (the configured MCData group is no choice of the user's).
   if (group.empty() && activate && !mcdata_alert_entry_uri_.empty()) group = mcdata_alert_entry_uri_;
-  if (group.empty()) group = activate || mcdata_alert_group_.empty() ? mcdata_group() : mcdata_alert_group_;
+  if (group.empty() && activate && !mcdata_last_group_.empty()) group = mcdata_last_group_;
+  if (group.empty() && !activate) group = mcdata_alert_group_.empty() ? mcdata_group() : mcdata_alert_group_;
+  if (group.empty()) {
+    status_["mcdata_alert_no_group"] = true;
+    event("mcdata_alert_no_group");
+    throw std::runtime_error("no MCData group for the emergency alert (TS 24.282 clause 16.2.1.1 p3)");
+  }
   if (activate) {
     require_mcdata_profile({"allow-activate-emergency-alert"}); // TS 24.282 clause 6.2.8.1.6 1)
     mcdata_alert_authorised(group);                              // TS 24.282 clause 6.2.8.1.6 2), 3)
@@ -67,6 +86,10 @@ void Client::mcdata_alert(bool activate, std::string group, const std::string &o
                                      {"status", response.status_code},
                                      {"warning", std::string(get_header(response.headers, "Warning"))},
                                      {"alert_ind", alert_state ? Json(*alert_state) : Json(nullptr)}};
+        // TS 24.282 clause 16.2.1.2 p3: the user's outstanding alerts, by group
+        if (activate && response.status_code < 300) mcdata_own_alerts_.insert(group);
+        if (!activate && !third_party && response.status_code >= 200 && response.status_code < 300)
+          mcdata_own_alerts_.erase(group);
         if (activate)
           mdea_ = response.status_code < 300 ? 3 : 1;
         else if (!third_party && response.status_code >= 300 && mdea_ == 4 && alert_state.value_or(true))
@@ -113,6 +136,21 @@ void Client::mcdata_alert_authorised(const std::string &group) {
   status_["mcdata_alert_not_allowed"] = {{"group", group}, {"reason", reason}};
   event("mcdata_alert_not_allowed", {{"group", group}, {"reason", reason}});
   throw std::runtime_error("emergency alert not allowed on " + group + " (" + reason + ", TS 24.282 clause 6.2.8.1.6)");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.1.3 p5 2) and 3) with clause 6.2.8.1.6: the cancel of the user's own emergency alert with its
+// emergency group communication is authorised by <allow-cancel-emergency-alert>; otherwise the user "should" be told
+// and the communication alone is cancelled.
+bool Client::mcdata_alert_cancel_authorised() {
+  try {
+    require_mcdata_profile({"allow-cancel-emergency-alert"});
+    return true;
+  } catch (const std::runtime_error &error) {
+    status_["mcdata_alert_cancel_not_authorised"] = true;
+    event("mcdata_alert_cancel_not_authorised", {{"reason", error.what()}}); // TS 24.282 clause 6.2.8.1.3 p5 3)
+    return false;
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -294,19 +332,31 @@ SipResponse Client::mcdata_alias_notify(const SipMessage &message) {
     mcdata_aliases_active_ = active;
     // TS 24.282 clause 8.2.6.2: rules with a functional alias criterion (mcdata/location_rules.cpp).
     if (active != before) schedule([this, before] { mcdata_rules_aliases_changed(before); });
-    for (auto alias = mcdata_aliases_by_location_.begin(); alias != mcdata_aliases_by_location_.end();)
-      alias = active.contains(*alias) ? std::next(alias) : mcdata_aliases_by_location_.erase(alias);
+    // TS 24.282 clause 22.2.1.2 p3: an alias the client activated on a location trigger stays "activated due to a
+    // location area trigger" until it is no longer active: a NOTIFY sent before the activation took effect (the
+    // alias still requested, not yet listed) does not end it (fault seen in suite D.8.2, step 6 package N5a: the
+    // subscription's first NOTIFY, empty, came after the PUBLISH and the manual deactivation lock was lost)
+    for (auto alias = mcdata_aliases_by_location_.begin(); alias != mcdata_aliases_by_location_.end();) {
+      const bool pending = !before.contains(*alias) && !mcdata_alias_publish_open_.empty() &&
+                           mcdata_aliases_wanted_.contains(*alias);
+      alias = active.contains(*alias) || pending ? std::next(alias) : mcdata_aliases_by_location_.erase(alias);
+    }
     mcdata_aliases_standing_ = standing;
     if (!notified.publish_id.empty() && notified.publish_id == mcdata_alias_publish_open_)
       mcdata_alias_publish_open_.clear();
     if (mcdata_alias_publish_open_.empty()) mcdata_aliases_wanted_ = standing;
     mcdata_takeover_possible_ = possible;
+    // TS 24.282 clause 22.2.1.3 p6: the status of the MCData user for each functional alias in the MIME body, given to
+    // the user (the status field and the event)
+    mcdata_alias_statuses_ = statuses;
     const bool handled = !notified.publish_id.empty() && mcdata_fa_last_result_.is_object() &&
                          mcdata_fa_last_result_.value("p_id_fa", "") == notified.publish_id;
     const auto take_over = settle_alias_outcomes(mcdata_fa_last_result_, statuses, handled, mcdata_takeover_wanted_);
     if (!take_over.empty()) schedule([this, take_over] { mcdata_publish_functional_alias("takeover", take_over); });
-    event("mcdata_functional_alias_notified",
-          {{"p_id_fa", notified.publish_id}, {"active", active}, {"take_over_possible", possible}});
+    event("mcdata_functional_alias_notified", {{"p_id_fa", notified.publish_id},
+                                               {"active", active},
+                                               {"take_over_possible", possible},
+                                               {"statuses", statuses}});
   }
   if (get_header(message.headers, "Subscription-State").starts_with("terminated")) {
     mcdata_alias_dialog_.clear();
@@ -330,7 +380,9 @@ void Client::mcdata_notify(Json &received, mcdata::DispositionNotification type)
     notice.application_id = received.at("application_id").get<std::uint8_t>();
   // TS 24.282 clause 6.2.3.1 step 9b: the Extended application ID of the message
   if (received.contains("extended_application_id") && received.at("extended_application_id").is_string())
-    notice.extended_application_id = received.at("extended_application_id").get<std::string>();
+    notice.extended_application_id = mcdata::extended_application_id(
+        static_cast<mcdata::ExtendedApplicationType>(received.value("extended_application_type", 1)),
+        received.at("extended_application_id").get<std::string>());
   // TS 24.582 clauses 6.1.2.6 1.a and 6.1.2.5: a message of the SDS session still open is answered in it (an MSRP
   // SEND of the SDS NOTIFICATION, 6.1.2.5.3); otherwise, standalone or after the release, by SIP MESSAGE (TS 24.282
   // clauses 9.2.1.3, 9.2.4.2.4, 12.2.1.1).

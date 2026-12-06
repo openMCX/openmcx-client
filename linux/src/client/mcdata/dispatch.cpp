@@ -101,7 +101,9 @@ std::optional<SipResponse> Client::mcdata_group_state_received(const std::vector
           return response;
         }
         mcdata_group_priority_received(alert_info, false); // not a session of this client
-        if (alert_info.alert == true) mcdata_alert_incoming(alert_info, parts);
+        // TS 24.282 clause 16.2.1.3 p1 1) and 2): the alert part of a combined notice, an alert or its cancellation
+        // (2)b): MDEA 1 when <originated-by> names this user)
+        if (alert_info.alert.has_value()) mcdata_alert_incoming(alert_info, parts);
         bounded_push(mcdata_group_notifications_, {{"group", alert_info.calling_group},
                                                    {"from", alert_info.calling_user},
                                                    {"emergency", mdeg_ == 2},
@@ -230,8 +232,16 @@ SipResponse Client::mcdata_fd_termination_received(const SipMessage &message, co
     break;
   default: break;
   }
+  // TS 24.282 clause 13.2.3.3.2.1 3): a TRANSMISSION STOPPED names the file transmission by its Conversation ID, Message
+  // ID and FILE URL together; the other termination messages by the Message ID of the distribution
+  const auto conversation = mcdata::uuid_text(answer.conversation);
+  const bool stopped = answer.type == mcdata::TerminationType::TransmissionStopped;
+  bool identified = false;
   for (auto &entry : mcdata_files_sent_)
-    if (entry.at("message_id") == id) {
+    if (entry.at("message_id") == id &&
+        (!stopped || (entry.value("conversation_id", std::string{}) == conversation &&
+                      entry.value("file_url", std::string{}) == answer.file_url))) {
+      identified = true;
       if (!state.empty()) entry["state"] = state;
       // TS 24.282 clause 13.2.4.5.2.1: the controlling function's PSI, for the extension request (13.2.4.5.2.2 3)a));
       // the clause reads it from the mcdata-signalling body, but the server puts it in the MCData-Info (13.2.4.5.4.1)
@@ -244,7 +254,15 @@ SipResponse Client::mcdata_fd_termination_received(const SipMessage &message, co
                 {"release", answer.release ? Json(static_cast<int>(*answer.release)) : Json(nullptr)},
                 {"extension", answer.extension ? Json(static_cast<int>(*answer.extension)) : Json(nullptr)},
                 {"reason", reason},
-                {"message_id", id}});
+                {"reason_text", reason_text(reason)},
+                {"message_id", id},
+                {"conversation_id", conversation},
+                {"file_url", answer.file_url},
+                {"identified", identified},
+                // TS 24.282 clause 13.2.2.3.2.1.2 3): a message with an Application ID or an Extended application ID
+                // is for the application
+                {"to", answer.application_id || answer.extended_application_id ? "application" : "user"},
+                {"application_id", answer.application_id ? Json(*answer.application_id) : Json(nullptr)}});
   event("mcdata_file_termination_result",
         {{"message_id", id}, {"type", static_cast<int>(answer.type)}, {"state", state}, {"reason", reason}});
   return response;
@@ -262,11 +280,25 @@ SipResponse Client::mcdata_fd_unavailable_received(const BodyPart &signalling, c
     found->second["state"] = notice.type == mcdata::FdNetworkNotificationType::Expired ? "expired" : "deleted";
     mcdata_tdu2_.erase(id);
   }
-  bounded_push(mcdata_file_notifications_, {{"from", mcdata_service()},
-                                            {"group", info.calling_group},
-                                            {"network_notification", static_cast<int>(notice.type)},
-                                            {"message_id", id}});
-  event("mcdata_file_unavailable", {{"message_id", id}, {"type", static_cast<int>(notice.type)}});
+  // TS 24.282 clause 12.4.4 6), 7): to the application named by the Application ID or Extended application ID, else
+  // to the user
+  const auto extended = notice.extended_application_id
+                            ? Json(mcdata::extended_application_data(*notice.extended_application_id))
+                            : Json(nullptr);
+  const char *to = notice.application_id || notice.extended_application_id ? "application" : "user";
+  bounded_push(mcdata_file_notifications_,
+               {{"from", mcdata_service()},
+                {"group", info.calling_group},
+                {"network_notification", static_cast<int>(notice.type)},
+                {"message_id", id},
+                {"application_id", notice.application_id ? Json(*notice.application_id) : Json(nullptr)},
+                {"extended_application_id", extended},
+                {"delivered_to", to}});
+  event("mcdata_file_unavailable", {{"message_id", id},
+                                    {"type", static_cast<int>(notice.type)},
+                                    {"delivered_to", to},
+                                    {"application_id", notice.application_id ? Json(*notice.application_id) : Json(nullptr)},
+                                    {"extended_application_id", extended}});
   return response;
 }
 
@@ -325,8 +357,14 @@ SipResponse Client::mcdata_sds_received(const std::vector<BodyPart> &parts, cons
       {"group", info.calling_group},
       {"request_type", info.request_type},
       {"application_id", sds.application_id ? Json(*sds.application_id) : Json(nullptr)},
+      // TS 24.282 table 15.2.24-1: the Extended application ID's data and its content type (table 15.2.24-2)
       {"extended_application_id",
-       sds.extended_application_id ? Json(*sds.extended_application_id) : Json(nullptr)},
+       sds.extended_application_id ? Json(mcdata::extended_application_data(*sds.extended_application_id))
+                                   : Json(nullptr)},
+      {"extended_application_type",
+       sds.extended_application_id
+           ? Json(static_cast<int>(static_cast<std::uint8_t>((*sds.extended_application_id)[0])))
+           : Json(nullptr)},
       {"application_metadata", sds.application_metadata ? Json(*sds.application_metadata) : Json(nullptr)},
       {"disposition", static_cast<int>(sds.disposition)},
       {"displayed", false},
@@ -448,10 +486,12 @@ bool Client::mcdata_sds_accepted(Json &received, const mcdata::SdsSignalling &sd
     return false;
   }
   const auto extended = cfg_.at("mcdata").value("extended_applications", std::vector<std::string>{});
-  if (sds.extended_application_id &&
-      std::find(extended.begin(), extended.end(), *sds.extended_application_id) == extended.end()) {
+  // TS 24.282 table 15.2.24-3: the configured applications are compared with the data, not the content type octet
+  const auto extended_data =
+      sds.extended_application_id ? mcdata::extended_application_data(*sds.extended_application_id) : std::string{};
+  if (sds.extended_application_id && std::find(extended.begin(), extended.end(), extended_data) == extended.end()) {
     ++mcdata_discarded_;
-    event("mcdata_sds_discarded", {{"message_id", id}, {"extended_application_id", *sds.extended_application_id}});
+    event("mcdata_sds_discarded", {{"message_id", id}, {"extended_application_id", extended_data}});
     return false;
   }
   if (mcdata_storage_limit_ && mcdata_received_.size() >= *mcdata_storage_limit_) {
@@ -464,9 +504,46 @@ bool Client::mcdata_sds_accepted(Json &received, const mcdata::SdsSignalling &sd
   return true;
 }
 
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 9.2.1.2 3)-4), 10.2.1.2.2 1)-2), 10.2.1.2.3 8)b)-c) and TS 24.582 clause 6.1.1.3.2 3.-4.: the
+// conversation threads: a message with a new Conversation ID instantiates a new conversation with its Message ID the
+// first message of the thread; one in an existing conversation is a new message of that thread (no InReplyTo) or is
+// associated with the message its InReplyTo names. Returns the message's place in the thread: "new_conversation",
+// "first" (the thread's first message) and "in_reply_to_known" (the message replied to is in the thread). The
+// conversations of the messages this client sent are known too (mcdata_send_sds). At most 64 conversations are kept.
+Json Client::mcdata_thread(const mcdata::Uuid &conversation, const mcdata::Uuid &message,
+                           const std::optional<mcdata::Uuid> &in_reply_to) {
+  const auto key = mcdata::uuid_text(conversation), id = mcdata::uuid_text(message);
+  const bool fresh = !mcdata_conversations_.contains(key);
+  if (fresh) {
+    if (mcdata_conversations_.size() >= 64) mcdata_conversations_.erase(mcdata_conversations_.begin());
+    mcdata_conversations_[key] = {{"first", id}, {"messages", Json::array()}};
+  }
+  auto &thread = mcdata_conversations_[key];
+  bool known = false;
+  std::string reply;
+  if (in_reply_to) {
+    reply = mcdata::uuid_text(*in_reply_to);
+    for (const auto &entry : thread["messages"]) known = known || entry.value("message_id", "") == reply;
+  }
+  bool seen = false;
+  for (const auto &entry : thread["messages"]) seen = seen || entry.value("message_id", "") == id;
+  if (!seen) {
+    thread["messages"].push_back({{"message_id", id}, {"in_reply_to", in_reply_to ? Json(reply) : Json(nullptr)}});
+    if (thread["messages"].size() > 50) thread["messages"].erase(thread["messages"].begin());
+  }
+  return {{"conversation_id", key},
+          {"new_conversation", fresh},
+          {"first", thread.value("first", "")},
+          {"in_reply_to", in_reply_to ? Json(reply) : Json(nullptr)},
+          {"in_reply_to_known", known}};
+}
+
 void Client::mcdata_deliver_sds(Json &received, const mcdata::SdsSignalling &sds, const mcdata::DataPayload &payload,
                                 const std::string &id, const mcdata::Info &info) {
   received["delivered_to"] = sds.application_id || sds.extended_application_id ? "application" : "user";
+  // TS 24.282 clause 9.2.1.2 3), 4)a), 4)b) (TS 24.582 clause 6.1.1.3.2 3., 4.a., 4.b. over the media plane)
+  received["thread"] = mcdata_thread(sds.conversation, sds.message, sds.in_reply_to);
   Json contents = Json::array();
   for (const auto &part : payload.payloads)
     contents.push_back({{"content_type", static_cast<int>(part.type)},
@@ -544,6 +621,7 @@ void Client::mcdata_tick() {
 //   mcdata-location request|configure ...  (TS 24.282 clauses 17.3.2.2 and 17.3.3.2)
 //   mcdata-msgstore <operation> ...        (TS 24.282 clause 21.2)
 //   mcdata-msgstore-ctrl enable|disable ... (TS 24.282 clause 21.3.2)
+//   mcdata-pck-forget [<MCData ID>]   (lab use only: the PCK contexts with that user, or all, forgotten)
 //   mcdata-pre-establish | mcdata-pre-release   (the pre-established session, TS 24.282 clauses 18.3.2.1, 18.3.3.1.1;
 //                                     sds-media, a media plane standalone SDS and sds-session then go over it, 9.2.5)
 void Client::mcdata_command(const std::string &cmd) {
@@ -627,12 +705,18 @@ void Client::mcdata_command(const std::string &cmd) {
   if (verb == "mcdata-fa") return mcdata_fa_command(words);
   if (verb == "mcdata-pre-establish") return mcdata_pre_establish(); // TS 24.282 clause 18.3.2.1
   if (verb == "mcdata-pre-release") return mcdata_pre_release();     // TS 24.282 clause 18.3.3.1.1
+  if (verb == "mcdata-pck-forget") {                                 // lab use only (mcdata_forget_pcks)
+    std::string peer;
+    words >> peer;
+    return mcdata_forget_pcks(peer);
+  }
   mcdata_sds_command(verb, words);
 }
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 10.2.4.2.1: FD using HTTP, originating:
-// fd-send [mandatory] [completed] [app=<n>] [available=<seconds>] [url=<file URL>] <MCData ID|group=<id>|fa=<alias>> <path>
+// fd-send [mandatory] [completed] [app=<n>|ext-app=<id>] [reply=<received message ID>] [available=<seconds>]
+//         [url=<file URL>] <MCData ID|group=<id>|fa=<alias>> <path>
 void Client::mcdata_fd_send_command(std::istringstream &words) {
   FdRequest request;
   std::string word;
@@ -643,8 +727,14 @@ void Client::mcdata_fd_send_command(std::istringstream &words) {
       request.completion = true;
     else if (word.starts_with("app="))
       request.application = static_cast<std::uint8_t>(std::stoul(word.substr(4)));
+    else if (word.starts_with("ext-app="))
+      request.extended_application = mcdata_extended_application_option(word.substr(8)); // 6.2.2.2 7)b)
+    else if (word.starts_with("reply="))
+      mcdata_reply_ids(word.substr(6), request.conversation, request.in_reply_to); // 6.2.2.2 3), 5)
     else if (word.starts_with("available="))
       request.available_for = std::stoull(word.substr(10));
+    else if (word.starts_with("description="))
+      request.description = word.substr(12); // TS 24.282 clause 15.2.17 file-description
     // url=<file URL> sends an FD request for a file that is already stored
     // (or, for negative tests, one that is not).
     else if (word.starts_with("url="))
@@ -675,13 +765,30 @@ void Client::mcdata_fd_send_command(std::istringstream &words) {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.4.2.3 (SDS session) and clause 13.2.2.2 (release over the media plane):
-// sds-session <MCData ID|group=<id>|adhoc=<ad hoc group>> | send [delivery|read|both] <text> | close
+// sds-session <MCData ID|group=<id>|adhoc=<ad hoc group>> | send [reply=<message ID>] [app=<n>] [delivery|read|both]
+// <text> | close
 void Client::mcdata_sds_session_command(std::istringstream &words) {
   std::string word;
   words >> word;
   if (word == "send") {
     std::string next, text;
     words >> next;
+    // reply=<received message ID>: an SDS in reply to one received in the session (TS 24.582 clause 6.1.1.2.2 1.e.);
+    // app=<n>: an SDS for an application, its Application ID (TS 24.282 clause 6.2.2.1 7)a))
+    std::optional<mcdata::Uuid> in_reply_to;
+    std::optional<std::uint8_t> application;
+    for (bool option = true; option;) {
+      option = false;
+      if (next.starts_with("reply=")) {
+        in_reply_to = mcdata::parse_uuid(next.substr(6));
+        words >> next;
+        option = true;
+      } else if (next.starts_with("app=")) {
+        application = static_cast<std::uint8_t>(std::stoul(next.substr(4)));
+        words >> next;
+        option = true;
+      }
+    }
     auto disposition = mcdata::DispositionRequest::None;
     if (next == "delivery")
       disposition = mcdata::DispositionRequest::Delivery;
@@ -694,8 +801,9 @@ void Client::mcdata_sds_session_command(std::istringstream &words) {
     std::getline(words, rest);
     if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
     if (!rest.empty()) text = text.empty() ? rest : text + " " + rest;
-    if (text.empty()) throw std::runtime_error("usage: sds-session send [delivery|read|both] <text>");
-    return mcdata_session_send(text, disposition);
+    if (text.empty())
+      throw std::runtime_error("usage: sds-session send [reply=<message ID>] [app=<n>] [delivery|read|both] <text>");
+    return mcdata_session_send(text, disposition, in_reply_to, application);
   }
   if (word == "close") {
     // a communication over the pre-established session may still be being established (no media plane yet)
@@ -739,16 +847,23 @@ void Client::mcdata_sds_session_command(std::istringstream &words) {
 }
 
 //------------------------------------------------------------------------------
-// fd-media [mandatory] [completed] [emergency|imminent] <MCData ID|group=<id>|adhoc=<ad hoc group>> <path>
-// (TS 24.282 clauses 10.2.5 and 24.2.2)
+// fd-media [mandatory] [completed] [emergency|imminent] [app=<n>|ext-app=<id>] [reply=<received message ID>]
+//          <MCData ID|group=<id>|adhoc=<ad hoc group>> <path>    (TS 24.282 clauses 10.2.5 and 24.2.2)
 void Client::mcdata_fd_media_command(std::istringstream &words) {
   std::string word, target, path;
   bool mandatory = false, completion = false;
   std::string priority = "normal";
   std::optional<std::string> application_metadata;
+  FdMediaIds ids;
   while (words >> word) {
     if ((word == "emergency" || word == "imminent") && target.empty())
       priority = word; // TS 24.282 clause 10.2.5.2.3 8)a0), 9)c)-d)
+    else if (word.starts_with("app=") && target.empty())
+      ids.application = static_cast<std::uint8_t>(std::stoul(word.substr(4))); // TS 24.282 clause 6.2.2.3 7)a)
+    else if (word.starts_with("ext-app=") && target.empty())
+      ids.extended_application = mcdata_extended_application_option(word.substr(8)); // 6.2.2.3 7)b)
+    else if (word.starts_with("reply=") && target.empty())
+      mcdata_reply_ids(word.substr(6), ids.conversation, ids.in_reply_to); // 6.2.2.3 3), 5)
     else if (word.starts_with("metadata=") && target.empty())
       application_metadata = word.substr(9); // TS 24.282 clause 6.2.2.3 10)
     else if (word == "mandatory" && target.empty())
@@ -766,7 +881,30 @@ void Client::mcdata_fd_media_command(std::istringstream &words) {
     throw std::runtime_error("usage: fd-media [mandatory] [completed] <MCData ID|group=<id>> <path>");
   const bool group = target.starts_with("group=");
   return mcdata_send_file_media(group ? target.substr(6) : target, group, path, mandatory, completion,
-                                application_metadata, priority);
+                                application_metadata, priority, ids);
+}
+
+//------------------------------------------------------------------------------
+// reply=<received message ID> of fd-send / fd-media: the file continues the conversation of a message this client
+// received (an SDS, or an FD request) and replies to it (TS 24.282 clauses 6.2.2.2 / 6.2.2.3 3) and 5)).
+void Client::mcdata_reply_ids(const std::string &id, std::optional<mcdata::Uuid> &conversation,
+                              std::optional<mcdata::Uuid> &in_reply_to) const {
+  const Json *original = nullptr;
+  if (const auto found = mcdata_received_.find(id); found != mcdata_received_.end()) original = &found->second;
+  if (const auto found = mcdata_files_.find(id); !original && found != mcdata_files_.end()) original = &found->second;
+  if (!original || !original->contains("conversation_id"))
+    throw std::runtime_error("reply=" + id + ": no received message with that Message ID");
+  conversation = mcdata::parse_uuid(original->at("conversation_id").get<std::string>());
+  in_reply_to = mcdata::parse_uuid(id);
+}
+
+// ext-app=<id>: the Extended application ID IE contents, a content type octet (URI or TEXT, TS 24.282 table
+// 15.2.24-2) and the data, as for an SDS
+std::string Client::mcdata_extended_application_option(const std::string &value) {
+  return mcdata::extended_application_id(client_rules::extended_application_is_uri(value)
+                                             ? mcdata::ExtendedApplicationType::Uri
+                                             : mcdata::ExtendedApplicationType::Text,
+                                         value);
 }
 
 //------------------------------------------------------------------------------
@@ -965,7 +1103,9 @@ void Client::mcdata_sds_reply_command(std::istringstream &words) {
   reply.disposition = disposition;
   reply.conversation = mcdata::parse_uuid(original.at("conversation_id").get<std::string>());
   reply.in_reply_to = mcdata::parse_uuid(id);
-  return mcdata_send_sds(reply);
+  // TS 24.282 clause 9.2.1.1 p2/2)b) with TS 24.582 clause 6.1.1.2.2 1.e.: a reply over the limit goes over the media
+  // plane too, with its Reply ID
+  return mcdata_send_sds_on_plane(reply);
 }
 
 //------------------------------------------------------------------------------
@@ -1049,7 +1189,11 @@ void Client::mcdata_sds_command(const std::string &verb, std::istringstream &wor
     else if (word.starts_with("app="))
       application = static_cast<std::uint8_t>(std::stoul(word.substr(4)));
     else if (word.starts_with("ext-app="))
-      extended_application = word.substr(8);
+      // TS 24.282 table 15.2.24-1: the contents, a content type octet (URI or TEXT, table 15.2.24-2) and the data
+      extended_application = mcdata::extended_application_id(client_rules::extended_application_is_uri(word.substr(8))
+                                                                 ? mcdata::ExtendedApplicationType::Uri
+                                                                 : mcdata::ExtendedApplicationType::Text,
+                                                             word.substr(8));
     else if (word.starts_with("metadata="))
       metadata = word.substr(9);
     else if (word.starts_with("content="))
@@ -1081,21 +1225,6 @@ void Client::mcdata_sds_command(const std::string &verb, std::istringstream &wor
                                      {"limit", *mcdata_tx_limits_.max_data_size_sds}});
     throw std::runtime_error("SDS larger than <max-data-size-sds-bytes> (TS 24.282 clause 11.1 step 3)");
   }
-  if (verb == "sds-group") {
-    const bool media = mcdata_tx_limits_.max_payload_size_sds_cplane &&
-                       text.size() > *mcdata_tx_limits_.max_payload_size_sds_cplane;
-    mcdata_group_sds_allowed(target, text.size(), media, false);
-  }
-  // TS 24.282 clause 9.2.1.1 2): a one-to-one or pre-arranged group standalone SDS whose payload is larger than the
-  // <max-payload-size-sds-cplane-bytes> of the MCData service configuration goes over the media plane (clause
-  // 9.2.3.2.3); the payload size is the Payload IE's contents less its content type octet (clause 9.2.2.3.1 NOTE 4).
-  if ((verb == "sds" || verb == "sds-group") && !application && !extended_application && !metadata &&
-      content == "text" && !tamper && !tamper_signature &&
-      mcdata_tx_limits_.max_payload_size_sds_cplane && text.size() > *mcdata_tx_limits_.max_payload_size_sds_cplane) {
-    event("mcdata_sds_plane", {{"plane", "media"}, {"size", text.size()},
-                               {"limit", *mcdata_tx_limits_.max_payload_size_sds_cplane}});
-    return mcdata_send_media_sds(target, text, verb == "sds-group", priority, disposition);
-  }
   SdsRequest request;
   request.type = verb == "sds-group" ? "group-sds" : verb == "sds-adhoc" ? "ad-hoc-group-sds" : "one-to-one-sds";
   request.target = target;
@@ -1121,7 +1250,16 @@ void Client::mcdata_sds_command(const std::string &verb, std::istringstream &wor
   request.to_alias = verb == "sds-fa"; // one-to-one SDS to a functional alias
   request.tamper_key = tamper;
   request.tamper_signature = tamper_signature;
-  mcdata_send_sds(request);
+  if (verb == "sds-group") {
+    // the payload size as sent (binary data and a location coded, TS 24.282 clause 9.2.2.3.1 NOTE 4)
+    const bool media = mcdata_tx_limits_.max_payload_size_sds_cplane &&
+                       request.text.size() > *mcdata_tx_limits_.max_payload_size_sds_cplane;
+    mcdata_group_sds_allowed(target, request.text.size(), media, false);
+  }
+  // TS 24.282 clause 9.2.1.1 p2/2): the signalling control plane, or the media plane (clause 9.2.3.2.3) for a one-to-one
+  // or pre-arranged group standalone SDS whose payload is larger than <max-payload-size-sds-cplane-bytes>, of any
+  // content type (TS 24.582 clauses 6.1.1.2.2 1.f., 6.1.1.2.3 1.b.i.)
+  mcdata_send_sds_on_plane(request);
 }
 
 //------------------------------------------------------------------------------
@@ -1170,6 +1308,7 @@ void Client::mcdata_status() {
   status_["mcdata_media_received"] = mcdata_media_received_;
   status_["mcdata_media_sent"] = mcdata_media_sent_;
   status_["mcdata_media_notifications"] = mcdata_media_notifications_;
+  status_["mcdata_media_send_failures"] = mcdata_media_send_failures_;
   status_["mcdata_media_session"] = mcdata_media_session_;
   status_["mcdata_media_files"] = mcdata_media_files_;
   status_["mcdata_group_notifications"] = mcdata_group_notifications_;
@@ -1219,6 +1358,7 @@ void Client::mcdata_status() {
   status_["mcdata_adhoc_alerts"] = mcdata_adhoc_alerts_;
   status_["mcdata_functional_alias_subscription_result"] = mcdata_alias_subscription_result_;
   status_["mcdata_functional_aliases_take_over_possible"] = mcdata_takeover_possible_;
+  status_["mcdata_functional_alias_statuses"] = mcdata_alias_statuses_;
   status_["mcdata_alert_state"] = mdea_name(mdea_);
   // TS 24.282 annex G.4: the priority states (for the record; a test observes them by the requests they shape)
   status_["mcdata_priority_states"] = {{"mdeg", mdeg_name(mdeg_)},   {"mdegc", mdegc_name(mdegc_)},

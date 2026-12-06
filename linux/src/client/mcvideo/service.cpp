@@ -16,30 +16,6 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// Lab use only, like MCX_CSK_KEYLOGFILE (core/client.cpp) and SSLKEYLOGFILE: with the environment variable
-// MCX_PCK_KEYLOGFILE set, each MCVideo PCK the client binds to a call (generated as the initiator, or opened from the
-// caller's I_MESSAGE) is appended to that file as "PCK <MCVideo ID> <PCK-ID> <hex PCK> <hex RAND>", so that a test
-// system can authenticate and decrypt the call's SRTP media (TS 33.180 clause 7.4.1) between two real clients. Nothing
-// is written without the variable.
-namespace {
-void keylog_pck(const keying::KeyMessage &key, const std::string &user) {
-  const char *file = std::getenv("MCX_PCK_KEYLOGFILE");
-  if (!file || !*file) return;
-  static const char *digits = "0123456789abcdef";
-  auto hex = [](const auto &bytes) {
-    std::string out;
-    for (const auto byte : bytes) {
-      out += digits[static_cast<std::uint8_t>(byte) >> 4];
-      out += digits[static_cast<std::uint8_t>(byte) & 15];
-    }
-    return out;
-  };
-  std::ofstream log(file, std::ios::app);
-  log << "PCK " << user << ' ' << key.csb_id << ' ' << hex(key.key) << ' ' << hex(key.random) << '\n';
-}
-} // namespace
-
-//------------------------------------------------------------------------------
 // Helper: the MCVideo selected group: the one a remote change set (TS 24.281 clause 9.2.4.2.2), else the configured
 // one.
 std::string Client::mcvideo_group() const {

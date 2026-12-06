@@ -67,6 +67,9 @@ std::vector<SipHeader> Client::mcdata_priority_headers(const char *level) const 
 // communication grants it (SIP 2xx), or returns the states it moved from (SIP 4xx, 5xx or 6xx).
 void Client::mcdata_priority_response(const SipResponse &response) {
   const bool pending_info = info_pending(response);
+  // TS 24.282 clause 6.2.8.3.4 3) / 6.2.8.3.5 3): the emergency alert sent with an emergency one-to-one request (MDPEA
+  // 2): initiated on a 2xx without warning 149, MDPEA 1 on a refusal
+  if (mdpea_ == 2) mdpea_ = response.status_code >= 300 ? 1 : pending_info ? 2 : 3;
   if (response.status_code >= 300) {
     if (mdegc_ != 1) {
       mdegc_ = 1;
@@ -115,6 +118,10 @@ void Client::mcdata_priority_info(const mcdata::Info &info) {
   }
   // Step 4: this client's requests carry no <originated-by>, so a pending alert cancellation (MDEA 4) is settled.
   if (mdea_ == 4 && info.alert) mdea_ = *info.alert ? 3 : 1;
+  // TS 24.282 clause 6.2.8.3.7 (a priority one-to-one communication; MDPEA is other than 1 only there): 1) MDPEA 2
+  // (the alert sent with the request awaits confirmation): a) <alert-ind> "false": MDPEA 1, b) "true": MDPEA 3;
+  // 2) MDPEA 4 (its cancellation pending): a) "true": MDPEA 3, b) "false": MDPEA 1.
+  if ((mdpea_ == 2 || mdpea_ == 4) && info.alert) mdpea_ = *info.alert ? 3 : 1;
   status_["mcdata_priority_corrections"] = status_.value("mcdata_priority_corrections", 0u) + 1;
   event("mcdata_session_priority_corrected", {{"emergency", mdeg_ == 2}, {"imminent", mdig_ == 2}});
 }
@@ -138,6 +145,8 @@ void Client::mcdata_group_priority_received(const mcdata::Info &info, bool in_se
       mcdata_session_imminent_ = false;
     }
   } else if (info.emergency == false) {
+    // TS 24.282 clause 6.2.7.4 p2 3)b)ii)B): this user's own alert cancelled by another (<originated-by> this user)
+    if (info.alert == false && !info.originated_by.empty() && info.originated_by == mcdata_user()) mdea_ = 1;
     mdeg_ = 1;
     mdegc_ = 1;
     if (in_session) mcdata_session_emergency_ = false;

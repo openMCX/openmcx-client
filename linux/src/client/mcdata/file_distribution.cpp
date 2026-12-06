@@ -38,9 +38,24 @@ std::string Client::sha256_hex(const std::string &data) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 10.2.2.1: the <MCDataContentServerURI> of the configuration, or the absolute URI
-// learned from an "msf-disc-res" when the client had none (TS 24.282 clause 10.2.1.3).
+// RFC 5547 section 6 (TS 24.282 clause 15.2.17): the file-date of a file: its modification time in seconds since 1970,
+// 0 when it cannot be read.
+std::uint64_t Client::mcdata_file_mtime(const std::string &path) {
+  std::error_code error;
+  if (path.empty() || !std::filesystem::exists(path, error)) return 0;
+  const auto written = std::filesystem::last_write_time(path, error);
+  if (error) return 0;
+  const auto system = std::chrono::clock_cast<std::chrono::system_clock>(written);
+  const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(system.time_since_epoch()).count();
+  return seconds > 0 ? static_cast<std::uint64_t>(seconds) : 0;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 10.2.2.1 p2 and clause 10.2.4.1 p2 2)a): the <MCDataContentServerURI> of the MCData user profile;
+// without one, the content server of the configuration, or the absolute URI learned from an "msf-disc-res" when the
+// client had none (TS 24.282 clause 10.2.1.3).
 std::string Client::mcdata_content_server() const {
+  if (!mcdata_profile_content_server_.empty()) return mcdata_profile_content_server_;
   const auto &endpoints = cfg_.at("endpoints");
   if (endpoints.contains("content")) return endpoints.at("content").get<std::string>();
   if (!mcdata_discovered_content_server_.empty()) return mcdata_discovered_content_server_;
@@ -167,7 +182,9 @@ bool Client::mcdata_download(Json &file) {
   // A file stored by another system's media storage function is fetched through
   // this system's own, which forwards the request (TS 24.282 clause 10.2.3.1 NOTE 2; TS 24.482
   // annex A is not supplied).
-  const auto own = cfg_.at("endpoints").value("content", std::string{});
+  // the own content server (TS 24.282 clause 10.2.2.1 p2: the user profile's <MCDataContentServerURI> first)
+  const auto own = !mcdata_profile_content_server_.empty() ? mcdata_profile_content_server_
+                                                          : cfg_.at("endpoints").value("content", std::string{});
   const auto source = own.empty() || url.starts_with(own) ? url : own + "/mcdata/remote-files?url=" + url_encode(url);
   const auto response = http_.request("GET", source, {}, {{"Authorization", bearer()}});
   file["download_status"] = response.status;
@@ -223,6 +240,11 @@ void Client::mcdata_fd_notify(Json &file, mcdata::FdNotificationType type) {
   notice.message = mcdata::parse_uuid(file.at("message_id").get<std::string>());
   notice.sender = mcdata_user();
   if (!file.at("application_id").is_null()) notice.application_id = file.at("application_id").get<std::uint8_t>();
+  // TS 24.282 clause 6.2.3.2: the Extended application ID of the FD request, as for an SDS (clause 6.2.3.1 9)b))
+  if (file.contains("extended_application_id") && file.at("extended_application_id").is_string())
+    notice.extended_application_id = mcdata::extended_application_id(
+        static_cast<mcdata::ExtendedApplicationType>(file.value("extended_application_type", 1)),
+        file.at("extended_application_id").get<std::string>());
   mcdata_request(
       "",
       {{mcdata::info_mime, mcdata::info_xml(info)},
@@ -302,16 +324,25 @@ void Client::mcdata_send_file(const FdRequest &request) {
     info.functional_alias = mcdata_alias_in_use_;
   mcdata::FdSignalling signalling;
   signalling.date_time = static_cast<std::uint64_t>(std::time(nullptr));
-  signalling.conversation = request.conversation.value_or(mcdata::random_uuid());
+  signalling.conversation = request.conversation.value_or(mcdata::random_uuid()); // TS 24.282 6.2.2.2 2), 3)
   signalling.message = mcdata::random_uuid();
-  signalling.application_id = request.application;
+  signalling.in_reply_to = request.in_reply_to;                     // 5)
+  signalling.application_id = request.application;                  // 7)a)
+  signalling.extended_application_id = request.extended_application; // 7)b)
   signalling.mandatory_download = request.mandatory;
   signalling.completion_requested = request.completion;
   signalling.file_url = url;
   signalling.application_metadata = request.application_metadata; // TS 24.282 clause 6.2.2.2 12)
+  // TS 24.282 clause 6.2.2.2 11) and clause 15.2.17: the Metadata IE with its four parts: the file-selector, the
+  // file-date (the file's modification time), the file-availability (the user's, else the service configuration's
+  // <default-file-availability>, TS 24.484 clause 10.4.2.1) and the file-description (the user's, else the file name).
+  const auto file_name = name.empty() ? std::filesystem::path(request.path).filename().string() : name;
+  const auto available_for = request.available_for ? request.available_for
+                                                   : mcdata_tx_limits_.default_file_availability.value_or(0);
   signalling.metadata = mcdata::file_metadata(
-      name.empty() ? std::filesystem::path(request.path).filename().string() : name, size, "application/octet-stream",
-      "", request.available_for ? static_cast<std::uint64_t>(std::time(nullptr)) + request.available_for : 0, digest);
+      file_name, size, "application/octet-stream", request.description.empty() ? file_name : request.description,
+      available_for ? static_cast<std::uint64_t>(std::time(nullptr)) + available_for : 0, digest,
+      mcdata_file_mtime(request.path));
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
   if (!request.group) parts.push_back({resource_lists_mime, private_call_resource_list(request.target)});
   parts.push_back({mcdata::signalling_mime, mcdata::encode(signalling)});
@@ -326,6 +357,11 @@ void Client::mcdata_send_file(const FdRequest &request) {
                                     {"bytes", size},
                                     {"status", nullptr},
                                     {"mandatory", request.mandatory},
+                                    // TS 24.282 clause 6.2.2.4 3)a), b): kept for the FD HTTP TERMINATION
+                                    {"application_id", request.application ? Json(*request.application) : Json(nullptr)},
+                                    {"extended_application_id", request.extended_application
+                                                                    ? Json(*request.extended_application)
+                                                                    : Json(nullptr)},
                                     {"dppk_id", key ? Json(key->csb_id) : Json(nullptr)}});
   FdRequest retry = request;
   retry.conversation = signalling.conversation;
@@ -385,6 +421,12 @@ void Client::mcdata_cancel_file(const std::string &id, mcdata::TerminationType t
   request.type = type;
   request.extension = extension;
   request.file_url = record.value("file_url", std::string{});
+  // TS 24.282 clause 6.2.2.4 3)a), b) ("may set"): the stored Application ID, or Extended application ID, of an FD for
+  // an application
+  if (const auto app = record.find("application_id"); app != record.end() && app->is_number_unsigned())
+    request.application_id = static_cast<std::uint8_t>(app->get<unsigned>());
+  else if (const auto ext = record.find("extended_application_id"); ext != record.end() && ext->is_string())
+    request.extended_application_id = ext->get<std::string>();
   mcdata::Info info;
   info.client_id = client_id();
   // TS 24.282 clause 13.2.4.5.2.2 3)a): the stored PSI of the controlling function, else the MCData PSI the MESSAGE
@@ -440,7 +482,18 @@ void Client::mcdata_file_incoming(const mcdata::Info &info, const mcdata::FdSign
                {"sha256", mcdata::metadata_sha256(request.metadata.value_or(std::string{}))},
                {"mandatory", request.mandatory_download},
                {"completion_requested", request.completion_requested},
+               // TS 24.282 clauses 10.2.1.2.2 1), 2), 10.2.1.2.3 8)b), c): the conversation thread the file joins
+               {"in_reply_to", request.in_reply_to ? Json(mcdata::uuid_text(*request.in_reply_to)) : Json(nullptr)},
                {"application_id", request.application_id ? Json(*request.application_id) : Json(nullptr)},
+               // TS 24.282 table 15.2.24-1: the Extended application ID's data and its content type (table 15.2.24-2)
+               {"extended_application_id",
+                request.extended_application_id
+                    ? Json(mcdata::extended_application_data(*request.extended_application_id))
+                    : Json(nullptr)},
+               {"extended_application_type",
+                request.extended_application_id && !request.extended_application_id->empty()
+                    ? Json(static_cast<int>(static_cast<std::uint8_t>((*request.extended_application_id)[0])))
+                    : Json(nullptr)},
                // TS 24.282 clause 10.2.1.2.1 7): the Application metadata container, kept for the application
                {"application_metadata",
                 request.application_metadata ? Json(*request.application_metadata) : Json(nullptr)},
@@ -455,6 +508,20 @@ void Client::mcdata_file_incoming(const mcdata::Info &info, const mcdata::FdSign
     event("mcdata_file_discarded", {{"message_id", id}, {"application_id", *request.application_id}});
     return;
   }
+  // TS 24.282 clause 10.2.1.2.2 6)b) and clause 10.2.1.2.3 2A)b): an unknown Extended application ID is discarded too
+  // (the configured applications are compared with the data, not the content type octet, table 15.2.24-3)
+  const auto extended = cfg_.at("mcdata").value("extended_applications", std::vector<std::string>{});
+  if (request.extended_application_id &&
+      std::find(extended.begin(), extended.end(), file.at("extended_application_id").get<std::string>()) ==
+          extended.end()) {
+    ++mcdata_discarded_;
+    event("mcdata_file_discarded", {{"message_id", id}, {"extended_application_id", file.at("extended_application_id")}});
+    return;
+  }
+  // TS 24.282 clause 10.2.1.2.2 4)a), 5)a), 6)a): for the user, or for an application (not for user consumption)
+  file["delivered_to"] = request.application_id || request.extended_application_id ? "application" : "user";
+  // TS 24.282 clause 10.2.1.2.2 1), 2)a), 2)b) (mandatory) and clause 10.2.1.2.3 8)b), 8)c)i), ii) (non-mandatory)
+  file["thread"] = mcdata_thread(request.conversation, request.message, request.in_reply_to);
   mcdata_files_[id] = file;
   mcdata_files_order_.push_back(id);
   while (mcdata_files_order_.size() > 20) {

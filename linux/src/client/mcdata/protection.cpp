@@ -298,6 +298,15 @@ std::uint64_t Client::data_pck_end(const keying::KeyMessage &key) const {
 }
 
 //------------------------------------------------------------------------------
+// Lab use only ("mcdata-pck-forget [<MCData ID>]"): the PCK contexts with the user (all of them when empty) dropped;
+// the next one-to-one payload to that user carries a new PCK in an I_MESSAGE (mcdata_pck_for).
+void Client::mcdata_forget_pcks(const std::string &peer) {
+  const auto before = mcdata_pcks_.size();
+  std::erase_if(mcdata_pcks_, [&peer](const auto &entry) { return peer.empty() || entry.second.peer == peer; });
+  event("mcdata_pcks_forgotten", {{"peer", peer}, {"dropped", before - mcdata_pcks_.size()}});
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.2.2.1 step 2c: an existing unexpired context with the peer, or a new PCK
 // whose I_MESSAGE the request carries in an application/mikey body.
 std::pair<keying::KeyMessage, std::string> Client::mcdata_pck_for(const std::string &peer) {
@@ -320,6 +329,7 @@ std::pair<keying::KeyMessage, std::string> Client::mcdata_pck_for(const std::str
   auto [key, message] = mcdata_keys_->make_pck(peer, kms);
   if (mcdata_pcks_.size() >= 256) throw std::runtime_error("MCData PCK context capacity reached");
   mcdata_pcks_[key.csb_id] = {key, peer, data_pck_end(key), kms};
+  keylog_pck(key, mcdata_user()); // lab use only (MCX_PCK_KEYLOGFILE)
   status_["mcdata_pck_kms"] = {{"target", peer}, {"kms_uri", kms}, {"source", source}, {"known", true}};
   event("mcdata_pck_kms", status_["mcdata_pck_kms"]);
   return {key, message};
@@ -432,7 +442,9 @@ std::pair<std::string, std::string> Client::mcdata_target_kms(const std::string 
 // holds a certificate of (2.); then "a new MIKEY message using the selected KMSs", else the communication fails.
 bool Client::mcdata_kms_redirect(const SipResponse &response) {
   const auto body = krr_body(response);
-  const auto target = mcdata_media_peer_;
+  // The INVITE's target, not mcdata_media_peer_: a failure response ends the dialog (RFC 3261 13.2.2.3) and the
+  // dialog's end clears the communication's peer before the response reaches this handler.
+  const auto target = mcdata_krr_peer_;
   if (!body || target.empty() || !mcdata_keys_ || !mcdata_media_retry_) return false;
   Json record{{"target", target}};
   std::string chosen;
@@ -534,6 +546,7 @@ void Client::mcdata_accept_pck(const std::string &encoded, const std::string &se
   auto [key, initiator] = mcdata_keys_->accept_pck(sender, encoded);
   if (mcdata_pcks_.size() >= 256) throw std::runtime_error("MCData PCK context capacity reached");
   mcdata_pcks_[key.csb_id] = {key, initiator, data_pck_end(key)};
+  keylog_pck(key, mcdata_user()); // lab use only (MCX_PCK_KEYLOGFILE)
   event("mcdata_pck_accepted", {{"from", sender}, {"pck_id", key.csb_id}});
 }
 

@@ -398,9 +398,12 @@ SipResponse Client::incoming_clear_info(const SipMessage &message) {
     }
     return mcdata_com_release_received(message);
   }
-  if (mcdata_enabled() && message.from_uri == mcdata_service() &&
-      get_header(message.headers, "Info-Package") == "g.3gpp.mcdata-info") {
-    // TS 24.282 clause 6.2.8.1.13: the controlling function corrects the priority of this session.
+  // TS 24.282 clause 6.2.8.1.13 (group) names the package g.3gpp.mcdata-info, as the controlling function sends it
+  // (clause 6.3.7.1.10 2)); clause 6.2.8.3.7 (one-to-one) writes g.3gpp.mcdatainfo (SPEC_DEFECTS_24282 D-137): both.
+  if (const auto package = get_header(message.headers, "Info-Package");
+      mcdata_enabled() && message.from_uri == mcdata_service() &&
+      (package == "g.3gpp.mcdata-info" || package == "g.3gpp.mcdatainfo")) {
+    // TS 24.282 clauses 6.2.8.1.13 and 6.2.8.3.7: the controlling function corrects the priority of this session.
     if (asserted_identity(message) != mcdata_service() || message.dialog_id != mcdata_media_dialog_ ||
         mcdata_media_dialog_.empty()) {
       response.status_code = 403;

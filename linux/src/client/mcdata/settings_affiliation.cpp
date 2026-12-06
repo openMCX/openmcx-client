@@ -405,8 +405,32 @@ SipResponse Client::mcdata_extra_notify(const SipMessage &message) {
     const auto group = subject.substr(4);
     if (terminated) mcdata_gdd_dialogs_.erase(group);
     auto &entry = mcdata_gdd_[group];
+    // RFC 6665 section 4.1.2.4: the first NOTIFY can arrive before the 2xx to the SUBSCRIBE (no entry yet).
+    if (!entry.is_object()) entry = Json::object();
     entry["notifications"] = entry.value("notifications", 0) + 1;
-    entry["body"] = !mcdata_part(message, "application/pidf+xml").empty();
+    const auto pidf = mcdata_part(message, "application/pidf+xml");
+    entry["body"] = !pidf.empty();
+    // TS 24.282 clause 8.2.7 p4: "the MCData client shall determine per-group dynamic data of the MCData group in the
+    // MIME body" (clause 8.4.1.2, per-group affiliation information: the <presence> "entity" the group, a <tuple> per
+    // member, an <affiliation> "client" per client of the member and its <functionalAlias> elements). A NOTIFY
+    // without state (RFC 6665, e.g. a final one) leaves what was determined.
+    if (!pidf.empty()) {
+      try {
+        const auto data = parse_group_dynamic_data(pidf, Service::mcdata);
+        if (!data.group.empty() && data.group != group) throw std::runtime_error("dynamic data of another group");
+        Json members = Json::array();
+        for (const auto &member : data.members) {
+          Json clients = Json::array();
+          for (const auto &client : member.clients) clients.push_back(client.client);
+          members.push_back({{"id", member.id}, {"clients", clients}, {"functional_aliases", member.functional_aliases}});
+        }
+        entry["members"] = members;
+        event("mcdata_gdd_notified", {{"group", group}, {"members", members.size()}});
+      } catch (const std::exception &error) {
+        event("mcdata_gdd_unread", {{"group", group}, {"reason", error.what()}});
+      }
+      return response;
+    }
     event("mcdata_gdd_notified", {{"group", group}});
     return response;
   }
@@ -531,6 +555,9 @@ void Client::mcdata_publish_affiliation(const std::vector<std::string> &added, b
   Affiliation affiliation{mcdata_user(), client_id(), random_id(),
                           none ? std::vector<std::string>{} : mcdata_interest(added), {}, true};
   const bool affiliate = !affiliation.groups.empty();
+  // TS 24.282 clause 16.2.1.1 p3: the group of the most recent affiliation request (the one asked for, else the last
+  // group of the interest list)
+  if (affiliate) mcdata_last_group_ = added.empty() ? affiliation.groups.back() : added.back();
   mcdata_sent_pid_ = affiliation.publication_id;
   std::vector<SipHeader> headers{{"Expires", affiliate ? mcdata_forever : "0"}};
   const bool refresh = !mcdata_affiliation_etag_.empty();
