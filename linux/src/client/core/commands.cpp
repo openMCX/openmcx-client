@@ -888,13 +888,18 @@ void Client::chat_join_command(const std::string &cmd) {
 //------------------------------------------------------------------------------
 // TS 24.380 clause 6.2.4.3.5: "ptt <wav>" requests the floor and transmits the file once granted (without floor
 // control, TS 24.379 clause 11.1.2: at once); "ptt live" transmits the dispatcher's microphone (media.live).
+// "ptt preempt <wav>" / "ptt preempt live": the user "explicitly requests to pre-empt the current RTP media packets'
+// sender" (clause 6.2.1 NOTE): the Floor Request asks for the highest floor priority permitted in the call (the
+// negotiated "mc_priority", floor_message), a request with pre-emptive floor priority (clause 6.2.4.4.11 item 7.).
 void Client::ptt_command(const std::string &cmd) {
   if (!remote_ || status_.value("call_state", "") != "active") throw std::runtime_error("PTT requires active call");
   if (talking_ || requesting_) throw std::runtime_error("PTT already active");
-  if (cmd == "ptt live") {
+  const bool preempt = cmd.starts_with("ptt preempt ");
+  const auto source = cmd.substr(preempt ? 12 : 4);
+  if (source == "live") {
     start_live_transmission();
   } else {
-    wav_path_ = cmd.substr(4);
+    wav_path_ = source;
     transmit_ = read_wav(wav_path_);
   }
   transmit_offset_ = 0;
@@ -907,6 +912,8 @@ void Client::ptt_command(const std::string &cmd) {
     return;
   }
   requesting_ = true;
+  if (preempt) next_floor_priority_ = 255; // capped by the negotiated priority (floor_message)
+  floor_timers_.set_next_request_preemptive(preempt);
   send_floor(FloorType::Request);
 }
 
@@ -931,6 +938,7 @@ void Client::hangup_command() {
     }
     if (!ambient_hidden()) release();
     if (!dialog_.empty()) sip_.bye(dialog_);
+    floor_timers_.release_call(); // TS 24.380 clause 6.2.4.7.2 1. and 3. (below)
     return;
   }
   // TS 24.379 clause 10.1.1.2.3.2: a call over the pre-established session is left by REFER "BYE" (clause 6.2.4.2).
@@ -945,6 +953,10 @@ void Client::hangup_command() {
   }
   release();
   if (!dialog_.empty()) sip_.bye(dialog_);
+  // TS 24.380 clause 6.2.4.7.2 ('MCPTT call release - 1', the call is going to be released): "1. shall stop sending
+  // floor control messages and stop all running timers" (the T100 of the Floor Release just sent included) and "3.
+  // shall enter the 'Releasing' state" until the BYE completes (clause 6.2.4.8.2, clear_call_state).
+  floor_timers_.release_call();
 }
 
 //------------------------------------------------------------------------------

@@ -133,10 +133,7 @@ void Client::floor_participant_tick(std::uint64_t now) {
       status_["floor_owner"] = "";
     }
     mix_talkers(true);
-    if (status_.value("media_rendering", false)) {
-      status_["media_rendering"] = false;
-      event("media_rendering", {{"on", false}});
-    }
+    media_rendering_ended();
   }
   const auto state = floor_timers_.state();
   if (state == FloorParticipantState::NoPermission || state == FloorParticipantState::PendingRelease) {
@@ -351,14 +348,7 @@ void Client::save_status(std::uint64_t now) {
 //------------------------------------------------------------------------------
 // Helper: the floor participant state (TS 24.380 clause 6.2.4) and the priority state of the status file.
 void Client::floor_and_priority_status() {
-  switch (floor_timers_.state()) {
-  case FloorParticipantState::NoPermission: status_["floor_state"] = "NoPermission"; break;
-  case FloorParticipantState::PendingRequest: status_["floor_state"] = "PendingRequest"; break;
-  case FloorParticipantState::HasPermission: status_["floor_state"] = "HasPermission"; break;
-  case FloorParticipantState::PendingRelease: status_["floor_state"] = "PendingRelease"; break;
-  case FloorParticipantState::Queued: status_["floor_state"] = "Queued"; break;
-  case FloorParticipantState::Releasing: status_["floor_state"] = "Releasing"; break;
-  }
+  status_["floor_state"] = floor_state_name(floor_timers_.state());
   talkers_status();
   status_["media_flow"] = media_flow_stopped_ ? "stopped" : "flowing";
   status_["floor_overridden"] = floor_overridden_;

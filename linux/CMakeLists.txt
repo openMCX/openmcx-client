@@ -160,7 +160,7 @@ add_library(mcx_sip_without_engine STATIC
 target_include_directories(mcx_sip_without_engine PRIVATE ${OPENMCX_SERVER_DIR}/src/sip_common
     ${OPENMCX_SERVER_DIR}/src/media)
 target_link_libraries(mcx_sip_without_engine PUBLIC mcx_core mcx_keying mcx_ims_aka)
-foreach(feature emergency_states private_states group_states rest_states)
+foreach(feature emergency_states private_states group_states rest_states presession_24380 floor_24380)
     add_executable(test_${feature} tests/test_${feature}.cpp)
     target_compile_options(test_${feature} PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(test_${feature} PRIVATE mcx_client_under_test mcx_sip_without_engine mcx_client_under_test

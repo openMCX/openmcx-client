@@ -228,10 +228,26 @@ void Client::pre_session_release_command() {
 // TS 24.379 clause 8.3.1.2: an UPDATE or re-INVITE from the participating function modifying the session outside a
 // call: 488 without an acceptable offer (step 1; parse_sdp refuses an offer without the MCPTT speech codec), otherwise
 // 200 (OK) with the answer (step 2 a, clause 6.2.2): the session's media, the offered floor priority taken (TS 24.380
-// clause 14.3.3), the implicit floor request kept, and the ICE attributes. Clause 8.4.1.2: its BYE, with no call over
-// the session, is answered 200 (OK) (step 2 b); the dialog's end releases the media plane resources. Clause
-// 11.1.6.2.2.4: its INFO with a <release-reason> (pre_session_info).
+// clause 14.3.3) and the ICE attributes; no parameter the offer lacks (TS 24.380 clause 14.3.1). Clause 8.4.1.2: its
+// BYE, with no call over the session, is answered 200 (OK) (step 2 b); the dialog's end releases the media plane
+// resources. Clause 11.1.6.2.2.4: its INFO with a <release-reason> (pre_session_info).
 std::optional<SipResponse> Client::pre_session_request(const SipMessage &message) {
+  auto response = pre_session_request_response(message);
+  // TS 24.380 clause 14.3.1 p1: the answer's fmtp attribute "shall not include parameters that were not present in
+  // the associated SDP offer"; clauses 14.3.4 to 14.3.6 ("mc_granted", "mc_implicit_request", "mc_ssrc") are the
+  // MCPTT server's, never this client's answer (client_rules::answer_floor_parameters): the session's own offer
+  // (pre_session_->local, whose implicit floor request the answer copies) is not the offer being answered. Clause
+  // 14.3.8: "mc_floor_ssrc" only when the offer had one.
+  if (response && response->local_media && message.remote_media) {
+    auto &answer = *response->local_media;
+    answer.implicit_request = answer.granted = false;
+    answer.granted_audio_ssrc = answer.granted_video_ssrc = 0;
+    if (!message.remote_media->floor_ssrc) answer.floor_ssrc = 0;
+  }
+  return response;
+}
+
+std::optional<SipResponse> Client::pre_session_request_response(const SipMessage &message) {
   if (!pre_session_ || message.dialog_id != pre_session_->dialog) return std::nullopt;
   SipResponse response;
   response.status_code = 200;
@@ -502,6 +518,24 @@ std::string Client::pre_session_refer_call(const std::vector<std::string> &targe
   local_.floor_ssrc = session.local.floor_ssrc;
   auto offer = local_;
   offer.ice = session.local.ice;
+  // TS 24.380 clause 14.2.6 p1: a private or first-to-answer call without floor control "using a pre-established
+  // session" offers "mc_no_floor_ctrl" and none of the floor control related fmtp attributes; with TS 24.379 clause
+  // 11.1.2.2 p2 2) ("the SDP parameters of the pre-established session") the offer keeps the session's media-floor
+  // control section. "mc_floor_ssrc" (the SSRC "used by the answerer in the media floor control messages", 14.2.7) is
+  // a floor control related attribute: a call without floor control has no floor control messages, so it is left out
+  // too (14.2.6 over 14.2.7's "if multiplexing is supported"). A session established without a control section has
+  // none to keep: the offer has no control section, as the session.
+  if (offer.control == MediaControl::none && session.local.control != MediaControl::none) {
+    offer.control = session.local.control;
+    offer.floor_port = session.local.floor_port;
+    offer.floor_address = session.local.floor_address;
+    offer.floor_ssrc = 0;
+    offer.no_floor_control = true;
+    offer.floor_priority.reset();
+    offer.implicit_request = offer.granted = offer.queueing = false;
+    offer.granted_audio_ssrc = 0;
+    offer.control_removed = false;
+  }
   if (offer.ice && offer.control == MediaControl::none) offer.ice->control.clear();
   offer.rtcp_port = session.local.rtcp_port;
 
@@ -675,9 +709,14 @@ bool Client::pre_session_floor(const Datagram &datagram) {
   if (!pre_session_ || !pre_session_->remote) return false;
   const auto &remote = *pre_session_->remote;
   if (!sent_by_server(datagram.source, remote.floor_address, remote.floor_port)) return false;
-  // An on-demand call (its own ports at the server) is not the session's.
-  if (!dialog_.empty() && !call_over_pre_session()) return false;
-  if (wire_ssrc(datagram.bytes, true) != pre_session_->local.floor_ssrc) return true;
+  // An on-demand call's floor control is not the session's, though the server may send both from one control port:
+  // the SSRC this client assigned (TS 24.380 clause 14.2.7) tells them apart. The session's own messages still
+  // reach its state machine during the call: a Connect is acknowledged, 'Busy' (TS 24.380 clause 9.2.2.3.2 1.a, 2.).
+  const auto ssrc = wire_ssrc(datagram.bytes, true);
+  if (!dialog_.empty() && !call_over_pre_session() &&
+      (ssrc != pre_session_->local.floor_ssrc || ssrc == local_.floor_ssrc))
+    return false;
+  if (ssrc != pre_session_->local.floor_ssrc) return true;
   const auto bytes = protected_floor() ? protection_.unprotect_floor(datagram.bytes) : datagram.bytes;
   if (is_pre_established_message(bytes)) {
     if (const auto message = decode_pre_established(bytes)) pre_session_message(*message);

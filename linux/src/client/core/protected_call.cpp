@@ -200,6 +200,23 @@ std::string Client::key_group_of(const std::string &call_group) const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 13.3.3: item 1. A) "in an on-network group call of an MCPTT group which is not a constituent MCPTT
+// group of a temporary MCPTT group" the group's GMK; item 2. A) "which is a constituent MCPTT group of a temporary
+// MCPTT group": "the GMK and GMK-ID of the temporary MCPTT group", once received. Until it is, the constituent's own.
+std::string Client::call_key_group_of(const std::string &call_group) const {
+  const auto key_group = key_group_of(call_group);
+  if (key_group != call_group) return key_group; // a regroup using a preconfigured group (TS 33.180 7.3.11, 7.3.12)
+  const auto temporary = mcptt_temporary_of_.find(call_group);
+  if (temporary == mcptt_temporary_of_.end()) return key_group;
+  try {
+    (void)gmk_for(temporary->second);
+    return temporary->second;
+  } catch (const std::exception &) {
+    return key_group;
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 clause 5.7 with annex E.6 (MC group IDs, Activation and Expiry times, Status): the newest usable GMK of the
 // group among those received on the key subscriptions.
 keying::KeyMessage Client::gmk_for(const std::string &group_id) const {
@@ -223,7 +240,7 @@ keying::KeyMessage Client::gmk_for(const std::string &group_id) const {
 // TS 33.180 clauses 7.3.4, 7.3.5, 7.3.11, 7.3.12 and 7.4.2: the call's media is keyed with the GMK of its group
 // (key_group_of); a call whose group's GMK this client does not hold cannot be keyed (false).
 bool Client::select_call_key(const std::string &call_group) {
-  const auto key_group = key_group_of(call_group);
+  const auto key_group = call_key_group_of(call_group);
   try {
     protection_.set_group(gmk_for(key_group));
   } catch (const std::exception &error) {
@@ -281,6 +298,8 @@ void Client::update_key_subscriptions() {
     if (const auto preconfigured = regroup.value("preconfigured", std::string{}); !preconfigured.empty())
       wanted.insert(preconfigured);
   wanted.insert(mcdata_temporary_groups_.begin(), mcdata_temporary_groups_.end());
+  // TS 24.380 clause 13.3.3 item 2. A): the GMK of a temporary group formed from a group of this client.
+  for (const auto &[constituent, temporary] : mcptt_temporary_of_) wanted.insert(temporary);
   // TS 24.282 clause 23.1: an MCData regroup takes the security keys of its preconfigured group.
   for (const auto &[tgi, regroup] : mcdata_regroups_.items())
     if (const auto preconfigured = regroup.value("preconfigured", std::string{}); !preconfigured.empty())

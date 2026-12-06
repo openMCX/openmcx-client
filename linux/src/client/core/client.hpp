@@ -203,6 +203,9 @@ class Client {
   // m=application, both parties speak at once and no floor message is exchanged.
   // No floor control in the call: no media plane control channel (TS 24.379 clause 11.1.2), or one with
   // "mc_no_floor_ctrl" (TS 24.380 clauses 14.2.6, 14.3.7).
+  // The end of the received media's rendering (reported "media_rendering" off), and a floor participant state's name.
+  void media_rendering_ended();
+  static const char *floor_state_name(FloorParticipantState state);
   bool no_floor() const { return local_.control == MediaControl::none || local_.no_floor_control; }
 
   // TS 24.380 clauses 14.2.7, 14.3.8 and 8.2 (client_rules::floor_ssrc_to_send, floor_ssrc_received): the SSRC of
@@ -355,6 +358,10 @@ class Client {
   // TS 33.180 clauses 7.3.4, 7.3.5, 7.3.11 and 7.3.12: the group whose GMK keys a call on the group: the
   // preconfigured group of a regroup this client was told of (TS 24.379 clause 16), else the group itself.
   std::string key_group_of(const std::string &group) const;
+  // TS 24.380 clause 13.3.3 item 2. A): the group whose GMK keys the media of a call on call_group: key_group_of,
+  // except that a constituent MCPTT group of a temporary MCPTT group (its document's <on-network-regrouped>,
+  // mcptt_temporary_of_) takes the temporary group's GMK when this client holds it; item 1. A) otherwise.
+  std::string call_key_group_of(const std::string &call_group) const;
 
   // TS 33.180 clause 5.7 and annex E.6: the newest usable GMK whose MC group IDs include the group; throws if none.
   keying::KeyMessage gmk_for(const std::string &group) const;
@@ -2365,6 +2372,10 @@ private:
   // (<on-network-regrouped>), whose GMK is subscribed to (TS 33.180 clause 5.7), and the constituent group named in
   // <associated-group-id> for an SDS to a temporary group.
   std::set<std::string> mcdata_temporary_groups_;
+  // TS 24.481 clause 6.3.14.3: the temporary MCPTT group each group document names in <on-network-regrouped>
+  // (constituent -> temporary group ID); its GMK keys the constituent's calls (call_key_group_of, TS 24.380 clause
+  // 13.3.3 item 2. A)) and is subscribed to (update_key_subscriptions).
+  std::map<std::string, std::string> mcptt_temporary_of_;
   // TS 24.282 clause 23: the regroups using a preconfigured group this client knows (temporary group identity ->
   // {preconfigured, groups, users}) and the result of its last regroup request
   Json mcdata_regroups_ = Json::object(), mcdata_regroup_result_ = nullptr;
@@ -3208,6 +3219,7 @@ private:
   std::unique_ptr<IceAgent> pre_session_agent(const MediaDescription &local);
   // TS 24.379 clauses 8.3.1.2 and 8.4.1.2: a request in the session's dialog; nothing when it is not.
   std::optional<SipResponse> pre_session_request(const SipMessage &message);
+  std::optional<SipResponse> pre_session_request_response(const SipMessage &message);
   // TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request with a <release-reason> in the session's dialog.
   SipResponse pre_session_info(const SipMessage &message);
   // TS 24.380 clauses 9.2.2.2.2 and 9.2.2.3.3: the session's dialog confirmed or ended; false when it is not.

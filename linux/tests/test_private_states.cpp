@@ -1242,7 +1242,8 @@ void test_pre_session_forwarding_refer() {
   disconnect.type = mcx::PreEstablishedMessageType::Disconnect;
   disconnect.session_identity = "sip:session-1@mcx.test";
   c->pre_session_message(disconnect);
-  check(c->dialog_.empty(), "TS 24.380 9.2.2.3.4: the call to bob ended by the Disconnect");
+  check(c->dialog_.empty(),
+        "TS 24.380 9.2.2.4.5 (the REFER answered 2xx: in use, 9.2.2.3.5 2.): the call to bob ended by the Disconnect");
   bool failed = false;
   for (const auto &sent : mcx::fake_sip::sent())
     if (sent.method == "MESSAGE") {
@@ -1724,6 +1725,87 @@ void test_first_to_answer_pre_session_sdp() {
     const auto refer = refer_text(mcx::fake_sip::last("REFER"));
     check(sdp_count(refer) == sdps && refer.find("mc_implicit_request") == std::string::npos, what);
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 14.2.6 p1: "When the MCPTT user wants to make a private call or a first-to-answer call without
+// floor control using a pre-established session, the MCPTT client shall include the "mc_no_floor_ctrl" fmtp attribute
+// in SDP offer of a SIP request. The floor control related fmtp attributes shall not be included." With TS 24.379
+// clause 11.1.2.2 p2 2) (the SDP parameters of the pre-established session): the media-floor control section stays.
+void test_no_floor_pre_session_offer() {
+  const auto entry_sdps = [](const std::string &refer) {
+    std::vector<std::string> sdps;
+    for (auto at = refer.find("v=0"); at != std::string::npos; at = refer.find("v=0", at + 1)) {
+      const auto end = refer.find("--", at);
+      sdps.push_back(refer.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    }
+    return sdps;
+  };
+  for (const bool first_to_answer : {false, true}) {
+    auto c = authorised_client();
+    with_pre_session(*c);
+    c->pre_session_->local.control = c->pre_session_->remote->control = mcx::MediaControl::floor;
+    c->pre_session_->local.implicit_request = true;
+    c->pre_session_->local.queueing = true;
+    c->pre_session_->local.floor_priority = 5;
+    if (first_to_answer)
+      c->first_to_answer_call(bob + " " + carol + " no-floor");
+    else
+      c->private_call(bob + " auto no-floor");
+    const auto refer = refer_text(mcx::fake_sip::last("REFER"));
+    const auto sdps = entry_sdps(refer);
+    bool ok = mcx::fake_sip::count("REFER") == 1 && !sdps.empty();
+    for (const auto &sdp : sdps)
+      ok = ok && sdp.find("m=application") != std::string::npos && sdp.find("mc_no_floor_ctrl") != std::string::npos &&
+           sdp.find("mc_priority") == std::string::npos && sdp.find("mc_queueing") == std::string::npos &&
+           sdp.find("mc_implicit_request") == std::string::npos && sdp.find("mc_granted") == std::string::npos &&
+           sdp.find("mc_ssrc") == std::string::npos && sdp.find("mc_floor_ssrc") == std::string::npos;
+    check(ok, first_to_answer
+                  ? "TS 24.380 14.2.6 p1: a first-to-answer call without floor control using a pre-established session: "
+                    "each entry's SDP offer has \"mc_no_floor_ctrl\" and no floor control related fmtp attribute"
+                  : "TS 24.380 14.2.6 p1: a private call without floor control using a pre-established session: the "
+                    "SDP offer has \"mc_no_floor_ctrl\" and no floor control related fmtp attribute");
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 14.3.1 p1: "the answerer may associate an SDP fmtp attribute with the media description. The SDP
+// fmtp attribute shall not include parameters that were not present in the associated SDP offer." TS 24.379 clause
+// 8.3.1.2 2) a): the 200 (OK) to the participating function's UPDATE or re-INVITE modifying the pre-established
+// session; the session was established with an implicit floor request (the client's own offer), the server's offer
+// has neither "mc_implicit_request" nor "mc_granted" (TS 37.579-2 test 5.4 step 8). Clause 14.3.8: without
+// "mc_floor_ssrc" in the offer, none in the answer.
+void test_pre_session_modify_answer_fmtp() {
+  for (const char *method : {"UPDATE", "INVITE"})
+    for (const bool offered_floor_ssrc : {true, false}) {
+      auto c = authorised_client();
+      with_pre_session(*c);
+      c->pre_session_->local.implicit_request = true;
+      c->pre_session_->local.floor_ssrc = 0x4321;
+      SipMessage message;
+      message.method = method;
+      message.dialog_id = c->pre_session_->dialog;
+      message.remote_media = server_media(*c);
+      message.remote_media->implicit_request = message.remote_media->granted = false;
+      message.remote_media->granted_audio_ssrc = 0;
+      message.remote_media->floor_priority = 3;
+      if (!offered_floor_ssrc) message.remote_media->floor_ssrc = 0;
+      const auto answer = c->pre_session_request(message);
+      check(answer && answer->status_code == 200 && answer->local_media && !answer->local_media->implicit_request &&
+                !answer->local_media->granted && !answer->local_media->granted_audio_ssrc &&
+                answer->local_media->floor_priority == 3,
+            (std::string("TS 24.380 14.3.1 p1: the 200 (OK) to the session's ") + method +
+             " has no \"mc_implicit_request\", \"mc_granted\" or \"mc_ssrc\" the offer lacked (14.3.3: the offered "
+             "\"mc_priority\" returned)")
+                .c_str());
+      check(answer && answer->local_media && (answer->local_media->floor_ssrc != 0) == offered_floor_ssrc,
+            (std::string("TS 24.380 14.3.8 p1: the answer to the session's ") + method +
+             (offered_floor_ssrc ? " with" : " without") + " \"mc_floor_ssrc\" in the offer " +
+             (offered_floor_ssrc ? "has" : "has no") + " \"mc_floor_ssrc\"")
+                .c_str());
+      check(c->pre_session_->local.implicit_request,
+            "TS 24.380 14.3.1: the session's own offer is unchanged, only the answer leaves the parameter out");
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -2369,6 +2451,8 @@ int main() {
       {"ambient_terminating", test_ambient_terminating},
       {"ambient_pre_session", test_ambient_pre_session},
       {"first_to_answer_pre_session_sdp", test_first_to_answer_pre_session_sdp},
+      {"no_floor_pre_session_offer", test_no_floor_pre_session_offer},
+      {"pre_session_modify_answer_fmtp", test_pre_session_modify_answer_fmtp},
   };
   for (const auto &[name, test] : tests) {
     try {

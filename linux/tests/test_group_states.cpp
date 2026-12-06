@@ -1055,6 +1055,110 @@ void test_adhoc_refused_media_plane() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 6.2.4.4.11 (Floor Taken in 'U: pending Request') item 7.: "if: a. the floor participant has
+// requested the floor with pre-emptive floor priority; and b. the Floor Taken message is received as a result of the
+// floor being taken by another floor participant; then remain in the 'U: pending request state'; otherwise, a. shall
+// stop timer T101 (Floor Request); and b. shall enter the 'U: has no permission' state". Clause 6.2.1 NOTE: a
+// pre-emptive request is one the user explicitly makes to pre-empt the current sender ("ptt preempt"), at the highest
+// floor priority permitted in the call (the negotiated "mc_priority", 5 here).
+void test_floor_taken_preemptive_pending() {
+  using namespace mcx;
+  const auto wav = std::filesystem::temp_directory_path() / ("mcx-unit-preempt-" + std::to_string(getpid()) + ".wav");
+  mcx::write_wav(wav, std::vector<std::int16_t>(1600, 0));
+  for (const bool preempt : {true, false}) {
+    auto c = ready_client();
+    in_group_call(*c);
+    c->ptt_command(std::string(preempt ? "ptt preempt " : "ptt ") + wav.string());
+    check(c->floor_timers_.state() == FloorParticipantState::PendingRequest &&
+              c->floor_timers_.preemptive_request() == preempt,
+          "TS 24.380 6.2.4.3.5: the Floor Request sent, 'U: pending Request' (pre-emptive only for \"ptt preempt\")");
+    const auto request = c->floor_message(FloorType::Request);
+    const auto *priority = find_floor_field(request, FloorFieldId::FloorPriority);
+    if (preempt)
+      check(priority && read_priority(*priority) == 5,
+            "TS 24.380 6.2.1 NOTE: the pre-emptive request asks for the highest priority permitted (mc_priority 5)");
+    FloorPacket taken;
+    taken.type = FloorType::Taken;
+    taken.ssrc = c->remote_->floor_ssrc;
+    taken.fields = {granted_party_identity_field("sip:carol@mcx.test"), audio_ssrc_field(0x2222),
+                    message_sequence_field(1)};
+    c->floor_message(taken, false);
+    const auto later = mcx::monotonic_ms() + 1500;
+    const auto retried = c->floor_timers_.tick(later);
+    if (preempt)
+      check(c->floor_timers_.state() == FloorParticipantState::PendingRequest && c->requesting_ &&
+                retried.size() == 1 && retried.front().type == FloorType::Request,
+            "TS 24.380 6.2.4.4.11 7.: a pre-emptive request, the floor taken by another participant: remain in 'U: "
+            "pending Request', T101 running (its expiry sends the Floor Request again, 6.2.4.4.5)");
+    else
+      check(c->floor_timers_.state() == FloorParticipantState::NoPermission && retried.empty(),
+            "TS 24.380 6.2.4.4.11 7.a., 7.b. (otherwise): T101 stopped, 'U: has no permission'");
+  }
+  std::filesystem::remove(wav);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.2.4.3.4, 6.2.4.4.7, 6.2.4.6.6 1. ("R: RTP Media" in each state): "shall request the MCPTT client
+// to start rendering the RTP media packets". The rendering is reported per talk burst: a Floor Taken (another burst)
+// or a Floor Idle (the burst over, 6.2.4.3.2) ends the report, so the media of the next burst, in whatever state it
+// arrives (e.g. 'U: pending Release'), is reported again with that state (Client::audio_packet).
+void test_media_rendering_per_burst() {
+  using namespace mcx;
+  for (const auto type : {FloorType::Taken, FloorType::Idle}) {
+    auto c = ready_client();
+    in_group_call(*c);
+    c->status_["media_rendering"] = true;
+    FloorPacket packet;
+    packet.type = type;
+    packet.ssrc = c->remote_->floor_ssrc;
+    packet.fields = {message_sequence_field(1)};
+    if (type == FloorType::Taken) {
+      packet.fields.push_back(granted_party_identity_field("sip:carol@mcx.test"));
+      packet.fields.push_back(audio_ssrc_field(0x2222));
+    }
+    c->floor_message(packet, false);
+    check(!c->status_.value("media_rendering", true),
+          type == FloorType::Taken
+              ? "TS 24.380 6.2.4.3.3 with 6.2.4.3.4 1.: a Floor Taken starts another talk burst: its RTP media is "
+                "reported rendered anew"
+              : "TS 24.380 6.2.4.3.2 with 6.2.4.6.6 1.: a Floor Idle ends the talk burst: the next RTP media is "
+                "reported rendered anew");
+  }
+  check(std::string(Client::floor_state_name(FloorParticipantState::PendingRelease)) == "PendingRelease",
+        "the rendering report names the participant state ('U: pending Release', 6.2.4.6.6)");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 13.3.3: "1. in an on-network group call of an MCPTT group which is not a constituent MCPTT group of
+// a temporary MCPTT group: A) [...] using [...] the GMK and GMK-ID [of the MCPTT group]"; "2. in an on-network group
+// call of an MCPTT group which is a constituent MCPTT group of a temporary MCPTT group: A) if [...] the GMK and the
+// GMK-ID of the temporary MCPTT group were received [...]: i) shall encrypt sent media [...] using [...] the GMK and
+// GMK-ID of the temporary MCPTT group [...]; and ii) shall decrypt received media [...] using [...] the GMK and GMK-ID
+// of the temporary MCPTT group". The constituent's group document names the temporary group (<on-network-regrouped>,
+// TS 24.481 clause 6.3.14.3).
+void test_temporary_group_media_key() {
+  const std::string constituent = "sip:a@mcx.test", temporary = "sip:t@mcx.test", other = "sip:b@mcx.test";
+  auto c = ready_client(true);
+  c->mcptt_temporary_of_[constituent] = temporary;
+  check(c->call_key_group_of(constituent) == constituent,
+        "TS 24.380 13.3.3 2.A): the temporary group's GMK not received yet: the constituent's call is not keyed with it");
+  mcx::keying::KeyMessage gmk;
+  gmk.csb_id = 0x10000123;
+  mcx::keying::KeyProperties properties;
+  properties.type = 0;
+  properties.activation_unix_seconds = static_cast<std::uint64_t>(std::time(nullptr)) - 60;
+  properties.groups = {temporary};
+  gmk.properties = properties;
+  c->group_keys_[gmk.csb_id] = gmk;
+  check(c->call_key_group_of(constituent) == temporary,
+        "TS 24.380 13.3.3 2.A)i), ii): a call of a constituent MCPTT group of a temporary MCPTT group: media encrypted "
+        "and decrypted with the temporary group's GMK and GMK-ID");
+  check(c->call_key_group_of(other) == other && c->call_key_group_of(temporary) == temporary,
+        "TS 24.380 13.3.3 1.A)i), ii): a group that is no constituent of a temporary group: its own GMK");
+  check(c->select_call_key(constituent), "TS 24.380 13.3.3 2.A): the temporary group's GMK selected for the call");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.2.8.1.26 (from clause 17.2.2.2.1, re-INVITE step 1): "Upon receipt of a SIP re-INVITE request
 // within the pre-established session targeted by the sent SIP REFER request [...] 2) if [...] "MIAGC 2:
 // imminent-peril-call-requested: [...] b) if the SIP re-INVITE request contains <imminentperil-ind> element set to a
@@ -1688,6 +1792,9 @@ void test_adhoc_busy_rejection() {
 
 int main() {
   test_prearranged_invite_priority();
+  test_floor_taken_preemptive_pending();
+  test_media_rendering_per_burst();
+  test_temporary_group_media_key();
   test_chat_invite_priority();
   test_group_media_plane_interaction();
   test_prearranged_reinvite_priority();

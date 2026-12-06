@@ -613,7 +613,7 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
     return properties && properties->expiry_unix_seconds != 0 && properties->expiry_unix_seconds <= now;
   });
   while (group_keys_.size() > 16) group_keys_.erase(group_keys_.begin());
-  const auto in_use = key_group_of(call_group_.empty() ? group() : call_group_);
+  const auto in_use = call_key_group_of(call_group_.empty() ? group() : call_group_);
   if (key_group == in_use) protection_.set_group(key);
   status_["group_key_notifications"] = status_.value("group_key_notifications", 0ULL) + 1;
   if (selected) {
@@ -968,6 +968,11 @@ SipResponse Client::incoming_group(const SipMessage &message) {
   local_.octet_aligned = message.remote_media->octet_aligned;
   call_type_ = info.session_type == "chat" ? "chat" : info.broadcast == true ? "broadcast" : "prearranged";
   call_group_ = via_hierarchy || via_regroup || via_monitor ? info.calling_group : std::string{};
+  // TS 24.380 clause 6.2.4.2.3: the terminating floor participant of the call established "1. shall create an
+  // instance of a 'Floor participant state transition diagram for basic operation'; and 2. shall enter the 'U: has no
+  // permission' state" (as for a terminating private or ad hoc call): nothing of an earlier participant carries over.
+  floor_sequence_.reset();
+  floor_timers_ = participant_timers();
   // TS 24.379 clause 16.2.1.2 1): the regroup's in-progress emergency state, as its call says (clause 10.1.1.2.1.2 4)).
   if (info.emergency && regroups_.contains(info.calling_group)) {
     regroups_[info.calling_group]["emergency"] = *info.emergency;
