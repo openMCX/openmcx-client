@@ -29,6 +29,7 @@ import org.openmcx.client.media.AudioSource
 import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
+import org.openmcx.client.mcptt.AhMea
 import org.openmcx.client.mcptt.CallError
 import org.openmcx.client.mcptt.CallType
 import org.openmcx.client.mcptt.LocalMedia
@@ -856,10 +857,14 @@ class PrivateServicesTest {
         assertEquals("organization=mcx.test", info(alert).participantCriteria)
         assertTrue(part(alert, "application/vnd.3gpp.mcptt-location-info+xml")!!.contains("Report"))
         assertEquals(adhocGroup, alerts.adhoc.value?.group)
+        // Annex G.20 with §12.1A.1.1 6), 7) and its 2xx: "AH-MEA 3", the MCPTT emergency state set (G.1).
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
         // An unauthorised cancellation stays here; then the authorised one goes, one body and not multipart.
         lab.client.profile = adhocProfile(true, false)
         assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
         assertEquals(1, messages(lab).size)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
         lab.client.profile = adhocProfile(true, true)
         alerts.cancelAdhoc()
         val cancel = messages(lab).last()
@@ -867,7 +872,53 @@ class PrivateServicesTest {
         val cancelled = McpttInfo.parse(String(cancel.body))
         assertEquals(false, cancelled.adhocAlert)
         assertEquals(adhocGroup, cancelled.requestUri)
+        // §12.1A.1.2 7): "AH-MEA 4" until the receipt, the alert still up and the MCPTT emergency state cleared (G.20);
+        // a second cancellation is not sent meanwhile.
+        assertEquals(AhMea.CANCEL_PENDING, alerts.adhocAlertState.value)
+        assertEquals(adhocGroup, alerts.adhoc.value?.group)
+        assertFalse(alerts.inEmergencyState())
+        assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
+        assertEquals(2, messages(lab).size)
+        // A receipt for another client of the user is not this client's; this client's ends the alert ("AH-MEA 1").
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = adhocGroup, requestUri = alice, clientId = "urn:uuid:other",
+            adhocAlert = false, adhocAlertReceived = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        assertEquals(AhMea.CANCEL_PENDING, alerts.adhocAlertState.value)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = adhocGroup, requestUri = alice, clientId = "urn:uuid:1",
+            adhocAlert = false, adhocAlertReceived = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("AH-MEA 1") { alerts.adhocAlertState.value == AhMea.NO_ALERT }
         assertNull(alerts.adhoc.value)
+        assertFalse(alerts.inEmergencyState())
+        lab.client.stop()
+    }
+
+    /**
+     * §12.1A.1.1: a refused ad hoc alert "AH-MEA 1", the MCPTT emergency state left set (NOTE 5); §12.1A.1.2: a refused
+     * cancellation without <adhoc-alert-ind> in the answer restores "AH-MEA 3" (2)), the state set again (G.20).
+     */
+    @Test
+    fun adhocAlertStatesOnRefusals() = runBlocking {
+        val adhocGroup = "sip:adhoc-alert-3@mcx.test"
+        var refuse = true
+        val lab = start(status = { r -> if (r.method == "MESSAGE" && refuse) 403 else null },
+            answer = { r -> if (r.method == "MESSAGE" && "adhoc-alert-ind>true" in String(r.body))
+                McpttInfo.CONTENT_TYPE to McpttInfo(callingGroupId = adhocGroup).encode().toByteArray() else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers += alerts
+        lab.client.profile = adhocProfile(true, true)
+        val here = org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0)
+        assertTrue(runCatching { alerts.sendAdhoc("organization=mcx.test", here) }.isFailure)
+        assertEquals(AhMea.NO_ALERT, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
+        refuse = false
+        alerts.sendAdhoc("organization=mcx.test", here)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        refuse = true
+        assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
+        assertEquals(adhocGroup, alerts.adhoc.value?.group)
         lab.client.stop()
     }
 
@@ -905,6 +956,7 @@ class PrivateServicesTest {
             originatedBy = alice).encode(), from = psi)
         assertEquals(200, lab.core.answer().status)
         waitFor("own ad hoc alert ended") { alerts.adhoc.value == null }
+        assertEquals(AhMea.NO_ALERT, alerts.adhocAlertState.value) // §12.1A.1.3 2) b)
         // Not allowed: nothing sent.
         lab.client.profile = adhocProfile(true, false)
         val sent = messages(lab).size
@@ -1455,6 +1507,104 @@ class PrivateServicesTest {
         val resume = lab.core.requests.last { it.method == "INVITE" && it.callId == call.dialog!!.callId }
         assertEquals("sendrecv", McpttSdp.remote(part(resume, "application/sdp")!!).direction)
         assertTrue(messages(lab).isEmpty())
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * Requesting side, §11.1.8.2.3 3): an announced transfer to a user this client already has a call with. During the
+     * announced transfer of bob to carol (bob held, the call with carol established), the user transfers carol to bob
+     * instead: 1) the call with carol is put on hold; 3) a), b) the call with bob is re-INVITEd with
+     * <transfer-announced-ind> "true" and its media as established ("sendonly": still held); c) the
+     * <replaces-header-value> of its 200 (OK) goes in the transfer request to carol; on its success both calls end.
+     */
+    @Test
+    fun announcedTransferToATargetAlreadyInACall() = runBlocking {
+        val announcing = { r: SipRequest -> r.method == "INVITE" && r.to.tag != null &&
+            runCatching { info(r).service["transfer-announced-ind"] }.getOrNull() == "true" }
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && r.to.tag == null && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(answer = { r -> when {
+            announcing(r) -> ok(r, McpttInfo(service = mapOf("replaces-header-value" to "bdlg;atag;btag")))
+            toCarol(r) -> ok(r, McpttInfo(sessionType = "private", requestUri = carol))
+            else -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) } })
+        val withBob = lab.service.privateCall(bob)
+        val withCarol = lab.service.services.announceTransfer(carol)
+        assertTrue(withBob.held)
+        assertFalse(lab.service.services.state.value.announced!!.existing)
+        val target = lab.service.services.announceTransfer(bob)
+        assertTrue(target === withBob)
+        assertTrue(withCarol.held)
+        val hold = lab.core.requests.last { it.method == "INVITE" && it.callId == withCarol.dialog!!.callId }
+        assertEquals("sendonly", McpttSdp.remote(part(hold, "application/sdp")!!).direction)
+        val reinvite = lab.core.requests.single(announcing)
+        assertEquals(withBob.dialog!!.callId, reinvite.callId)
+        assertEquals("sendonly", McpttSdp.remote(part(reinvite, "application/sdp")!!).direction)
+        assertEquals("private", info(reinvite).sessionType)
+        val announced = lab.service.services.state.value.announced!!
+        assertEquals(carol, announced.transferred)
+        assertEquals(bob, announced.target)
+        assertEquals("bdlg;atag;btag", announced.replaces)
+        assertTrue(announced.existing)
+        assertEquals("announcing", announced.state)
+        lab.service.services.completeTransfer()
+        val request = messages(lab).last()
+        assertEquals(PrivateServiceRules.TRANSFER, info(request).requestType)
+        assertEquals(bob, info(request).calledPartyId)
+        assertEquals("bdlg;atag;btag", info(request).service["replaces-header-value"])
+        assertEquals(listOf(carol), ResourceLists.parse(part(request, ResourceLists.CONTENT_TYPE)!!))
+        fromServer(lab, McpttInfo(callingUserId = carol, calledPartyId = bob,
+            service = mapOf("response-type" to "transfer-private-call-response", "transfer-call-outcome" to "success")))
+        waitFor("both calls ended") { withBob.state == "released" && withCarol.state == "released" }
+        assertNull(lab.service.services.state.value.announced)
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.8.2.3 3) d): the re-INVITE to the target already in a call answered without <replaces-header-value> (here
+     * the OpenMCX server's 488, which answers in-call re-INVITEs itself): the failure is indicated and the rest skipped;
+     * the call put on hold in 1) is resumed, and the announced transfer in progress before stays as it was.
+     */
+    @Test
+    fun announcedTransferToATargetAlreadyInACallWithoutTheDialog() = runBlocking {
+        val announcing = { r: SipRequest -> r.method == "INVITE" && r.to.tag != null &&
+            runCatching { info(r).service["transfer-announced-ind"] }.getOrNull() == "true" }
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && r.to.tag == null && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(status = { r -> if (announcing(r)) 488 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = if (toCarol(r)) carol else bob)) })
+        val withBob = lab.service.privateCall(bob)
+        val withCarol = lab.service.services.announceTransfer(carol)
+        val failed = runCatching { lab.service.services.announceTransfer(bob) }.exceptionOrNull()
+        assertTrue(failed is CallError)
+        assertTrue(lab.core.requests.any(announcing))
+        assertFalse(withCarol.held)
+        val resume = lab.core.requests.last { it.method == "INVITE" && it.callId == withCarol.dialog!!.callId }
+        assertEquals("sendrecv", McpttSdp.remote(part(resume, "application/sdp")!!).direction)
+        val announced = lab.service.services.state.value.announced!!
+        assertEquals(bob, announced.transferred)
+        assertEquals(carol, announced.target)
+        assertFalse(announced.existing)
+        assertTrue(messages(lab).isEmpty())
+        lab.service.services.cancelTransfer()
+        waitFor("target call ended") { withCarol.state == "released" }
+        assertFalse(withBob.held)
+        lab.service.hangup(withBob)
+        lab.client.stop()
+    }
+
+    /** RFC 3261 §14.1 for the hold of §11.1.8.2.3 1): a 491 (crossing re-INVITEs) is retried after 2.1 to 4 s (this client owns the Call-ID). */
+    @Test
+    fun holdRetriedAfter491() = runBlocking {
+        val refused = java.util.concurrent.atomic.AtomicInteger()
+        val lab = start(status = { r -> if (r.method == "INVITE" && r.to.tag != null && refused.getAndIncrement() == 0) 491 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = if (carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "")) carol else bob)) })
+        val call = lab.service.privateCall(bob)
+        val started = System.currentTimeMillis()
+        lab.service.services.announceTransfer(carol)
+        assertTrue(call.held)
+        val holds = lab.core.requests.filter { it.method == "INVITE" && it.callId == call.dialog!!.callId && it.to.tag != null }
+        assertEquals(2, holds.size)
+        assertTrue(System.currentTimeMillis() - started >= 2_100)
+        lab.service.services.cancelTransfer()
         lab.service.hangup(call)
         lab.client.stop()
     }

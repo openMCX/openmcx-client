@@ -1468,6 +1468,20 @@ class McvideoService(
         listener?.changed(call)
     }
 
+    /** [ServiceHandler.cskChanged]: the transmission control of the MCVideo calls in progress re-keyed to the new CSK. */
+    override fun cskChanged(service: McService, csk: KeyMessage) {
+        if (service != McService.MCVIDEO) return
+        for (call in _calls.value) {
+            if (call.state == "released") continue
+            val protection = call.media?.protection ?: continue
+            try {
+                if (protection.rekeyControl(csk)) event("call ${call.id}: transmission control re-keyed to the CSK %08x".format(csk.csbId))
+            } catch (e: Exception) {
+                event("call ${call.id}: transmission control not re-keyed: ${e.message}")
+            }
+        }
+    }
+
     override suspend fun flowLost() { _calls.value.forEach { release(it, "connection lost") } }
 
     /**

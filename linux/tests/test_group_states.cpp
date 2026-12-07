@@ -1231,6 +1231,95 @@ void test_adhoc_terminating_security() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 7.3.4: "The security context for a broadcast group communication is established similar to that
+// of a secure group communication where the GMK associated to the broadcast group shall be converted into the SRTP
+// Master Key/Salt per clause 7.4.2" (clause 7.3.5 the same for the group-broadcast group); TS 24.481 clause
+// 6.3.13.2.1: the GMK comes through a subscription to the group's <GKTPs>. A broadcast hierarchy call (TS 23.379 clause
+// 10.6.2.5.2) reaches alice through her selected group (<associated-group-id>) on a broadcast group whose GMK she does
+// not hold: the invitation has a 183 (Session Progress) while that group's GMK is subscribed to, and alice stays busy;
+// a refused subscription, or no key by the deadline, refuses the call with 488 (Not Acceptable Here). The key-installed
+// path needs a GMS and a KMS: the protected broadcast lab (tests/integration/protected_broadcast_scenario.py).
+void test_broadcast_hierarchy_key_wait() {
+  const std::string everyone = "sip:everyone@mcx.test";
+  // A key management client that is never provisioned (no KMS in the harness): the GMK never arrives.
+  const mcx::Json security{
+      {"kms_uri", "https://kms.mcx.test"},
+      {"key_parameter_profile",
+       {{"message_type", 10}, {"algorithm", 1}, {"key_parameters_iei", 121}, {"encrypted_payload_iei", 120}}}};
+  auto c = ready_client(true);
+  c->cfg_["gms"]["subscription_psi"] = "sip:gms@mcx.test";
+  c->keys_ = std::make_unique<mcx::KeyClient>(c->kms_http_, security, alice);
+  const auto invite = [&](const std::string &dialog) {
+    auto info = group_info();
+    info.broadcast = true;
+    info.calling_group = everyone;
+    info.associated_group = operations;
+    auto m = server_request(*c, "INVITE", info, dialog);
+    m.remote_media = server_media(*c);
+    m.remote_media->protected_media = true;
+    return c->incoming(m);
+  };
+  const auto key_subscription = [&]() -> const mcx::fake_sip::Sent * {
+    for (auto it = mcx::fake_sip::sent().rbegin(); it != mcx::fake_sip::sent().rend(); ++it)
+      if (it->method == "SUBSCRIBE" && it->event == "xcap-diff" && it->body.find(everyone) != std::string::npos)
+        return &*it;
+    return nullptr;
+  };
+  const auto answered = [](const std::string &dialog) {
+    const auto *sent = mcx::fake_sip::last("ANSWER");
+    return sent && sent->dialog == dialog ? sent->response.status_code : 0;
+  };
+
+  auto r = invite("fake-dialog-bc1");
+  check(r.status_code == 183 && r.deferred && !r.local_media,
+        "TS 33.180 7.3.4: the hierarchy call waits for the broadcast group's GMK (183, answered later)");
+  check(key_subscription() != nullptr && c->broadcast_key_groups_.contains(everyone),
+        "TS 24.481 6.3.13.2.1: the broadcast group's <GKTPs> subscribed to on the invitation");
+  check(c->dialog_ == "fake-dialog-bc1" && c->status_.value("call_state", "") == "awaiting_key",
+        "the client waits in the invitation's dialog");
+  check(invite("fake-dialog-other").status_code == 486, "another invitation meanwhile finds the client busy");
+  // The GMS does not give this user the group's GMK: the call is refused, the key asked for again only when called.
+  const auto *subscription = key_subscription();
+  auto handler = subscription->handler;
+  handler(harness::response(403));
+  drain(*c);
+  check(answered("fake-dialog-bc1") == 488, "TS 33.180 7.3.4: without the broadcast group's GMK the call gets 488");
+  check(c->dialog_.empty() && !c->call_key_wait_ && !c->broadcast_key_groups_.contains(everyone),
+        "the refused key leaves no call and no wanted key behind");
+
+  // Again: subscribed anew; past the deadline without a key, refused.
+  const auto before = mcx::fake_sip::count("SUBSCRIBE");
+  check(invite("fake-dialog-bc2").status_code == 183 && mcx::fake_sip::count("SUBSCRIBE") == before + 1,
+        "the next invitation asks for the GMK again");
+  c->call_key_wait_->deadline_ms = 0;
+  c->call_key_wait_done({}, false);
+  check(answered("fake-dialog-bc2") == 488 && c->dialog_.empty(), "no GMK by the deadline: 488");
+  check(c->broadcast_key_groups_.contains(everyone), "the granted subscription is kept for later calls");
+
+  // A third invitation, cancelled while it waits: nothing is answered for it.
+  check(invite("fake-dialog-bc3").status_code == 183 && mcx::fake_sip::count("SUBSCRIBE") == before + 1,
+        "a later invitation waits on the subscription in place");
+  c->call_state("fake-dialog-bc3", SipCallState::disconnected, 487);
+  const auto answers = mcx::fake_sip::count("ANSWER");
+  c->call_key_wait_done(everyone, true);
+  check(!c->call_key_wait_ && c->dialog_.empty() && mcx::fake_sip::count("ANSWER") == answers,
+        "an invitation ended while waiting is not answered");
+
+  // Not through the selected group (no <associated-group-id>): refused at once, as before.
+  {
+    auto other = ready_client(true);
+    other->keys_ = std::make_unique<mcx::KeyClient>(other->kms_http_, security, alice);
+    auto info = group_info();
+    info.broadcast = true;
+    info.calling_group = everyone;
+    auto m = server_request(*other, "INVITE", info, "fake-dialog-bc4");
+    m.remote_media = server_media(*other);
+    m.remote_media->protected_media = true;
+    check(other->incoming(m).status_code == 488, "a broadcast call not reaching the client's group is still refused");
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 17.2.2.2.2: "Upon receiving a SIP re-INVITE request within a pre-established Session without an
 // associated MCPTT session [...], the MCPTT client shall follow the procedures as specified in clause 17.2.2.1.2";
 // clause 17.2.2.1.2: "1) may reject the SIP INVITE request if [...] c) any other reason outside the scope of this
@@ -1720,6 +1809,7 @@ int main() {
   test_adhoc_pre_session_release();
   test_adhoc_terminating_priority();
   test_adhoc_terminating_security();
+  test_broadcast_hierarchy_key_wait();
   test_adhoc_pre_session_offer();
   test_pre_session_modification();
   test_pre_session_release();

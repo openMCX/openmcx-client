@@ -16,6 +16,8 @@ import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
 import org.openmcx.client.location.LocationService
 import org.openmcx.client.mcdata.McdataInfo
+import org.openmcx.client.mcptt.AdhocPriorityTransitions
+import org.openmcx.client.mcptt.AhMea
 import org.openmcx.client.mcptt.FunctionalAliasRules
 import org.openmcx.client.mcptt.GroupPriorityStates
 import org.openmcx.client.mcptt.GroupPriorityStore
@@ -100,7 +102,12 @@ class EmergencyAlerts(
      */
     fun inEmergencyState(): Boolean = groupStore.emergencyState.value
     private val _adhoc = MutableStateFlow<OwnAdhocAlert?>(null)
+    /** This user's ad hoc group emergency alert, while it is up: initiated, or its cancellation not confirmed yet (MCPTT: AH-MEA 3, 4). */
     val adhoc: StateFlow<OwnAdhocAlert?> = _adhoc
+    /** TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state (AH-MEA), in the [groupStore]; MCPTT only. */
+    val adhocAlertState: StateFlow<AhMea> = groupStore.adhocAlert
+    /** The ad hoc alert states of annex G.20 are the MCPTT client's (TS 24.379 §12.1A.1); the other services keep the alert alone. */
+    private val adhocStates = service == LocationService.MCPTT
     val notices: MutableList<AreaNotice> = CopyOnWriteArrayList()
     /** The emergency and imminent peril states of the groups not in their initial states (§12.1.1.3 steps 3 to 6), by group. */
     val groupStates: StateFlow<Map<String, GroupPriorityState>> = groupStore.shown
@@ -435,7 +442,12 @@ class EmergencyAlerts(
         if (adhocNeedsLocation && location == null) throw AlertError("an ad hoc emergency alert needs this phone's location")
         // TS 24.281 §6.2.8.1.27: only an authorised request is sent.
         authoriseAdhoc?.invoke(false)
-        val response = message(Fields(clientId = client.config.clientId, adhocAlert = true, criteria = criteria), location)
+        // §12.1A.1.1 6) the MCPTT emergency state set, 7) "AH-MEA 2: adhoc-emergency-alert-confirm-pending".
+        moveAdhocAlert("sent (§12.1A.1.1)") { AdhocPriorityTransitions.alertRequested(it) }
+        val response = try { message(Fields(clientId = client.config.clientId, adhocAlert = true, criteria = criteria), location) }
+            catch (e: Exception) { moveAdhocAlert("not sent") { Step(AdhocPriorityTransitions.alertAnswered(it, 408)) }; throw e }
+        // §12.1A.1.1: 2xx "AH-MEA 3", 4xx to 6xx "AH-MEA 1" (the MCPTT emergency state left set, NOTE 5).
+        moveAdhocAlert("answered ${response.status} (§12.1A.1.1)") { Step(AdhocPriorityTransitions.alertAnswered(it, response.status)) }
         if (!response.isSuccess) throw failure("ad hoc alert to $criteria", response)
         val group = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == infoType }
             ?.let { runCatching { decode(it.text) }.getOrNull() }?.callingGroup ?: throw AlertError("no ad hoc group in the answer")
@@ -459,22 +471,39 @@ class EmergencyAlerts(
         event("ad hoc alert ${own.group} criteria now $criteria: ${response.status}")
     }
 
+    /** Move the MCPTT ad hoc alert state (G.20) and the MCPTT emergency state by [change] and say so; nothing for another service. */
+    private fun moveAdhocAlert(why: String, change: (AhMea) -> Step<AhMea>) {
+        if (!adhocStates) return
+        val (before, after) = groupStore.stepAdhocAlert(change)
+        if (before != after) event("own ad hoc alert $why: $after")
+    }
+
     /**
      * §12.1A.1.2: cancel this user's ad hoc alert, addressed to the group the server gave it (4) a)); with [originator]
      * (MCPTT), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
      * group of that user's alerts this client was notified of (§12.1A.1.3 1)). This user's own ad hoc alert state is
-     * left as it is (7) applies to a request without <originated-by>).
+     * left as it is (7) applies to a request without <originated-by>). The own cancellation: 4) f), 7) "AH-MEA 4:
+     * adhoc-emergency-alert-cancel-pending" as it goes; its 2xx leaves it pending (the alert still shown), the receipt
+     * settles it ([adhoc]); a 4xx to 6xx with <adhoc-alert-ind> "true" or none, "AH-MEA 3". MCData and MCVideo end the
+     * alert at the 2xx, as before.
      */
     suspend fun cancelAdhoc(originator: String? = null, group: String? = null) {
         if (originator != null && originator != userId) return cancelAdhocOf(originator, group)
         val own = _adhoc.value ?: throw AlertError("no ad hoc alert to cancel")
+        if (adhocStates && groupStore.adhocAlert.value == AhMea.CANCEL_PENDING)
+            throw AlertError("the ad hoc alert's cancellation is pending (${AhMea.CANCEL_PENDING})")
         // §12.1A.1.2 1), 2): an unauthorised cancellation (§6.2.8.1.19) is not sent.
         if (!adhocAuthorised(cancel = true)) throw AlertError("cancelling ad hoc group emergency alerts is not allowed for this user")
         authoriseAdhoc?.invoke(true)
-        val response = message(Fields(requestUri = own.group, clientId = client.config.clientId, adhocAlert = false), null)
-        if (!response.isSuccess) throw failure("ad hoc alert ${own.group} cancel", response)
-        _adhoc.value = null
-        event("ad hoc alert ${own.group} cancelled: ${response.status}")
+        moveAdhocAlert("cancel sent (§12.1A.1.2)") { AdhocPriorityTransitions.alertCancelRequested(it) }
+        val response = try { message(Fields(requestUri = own.group, clientId = client.config.clientId, adhocAlert = false), null) }
+            catch (e: Exception) { moveAdhocAlert("cancel not sent") { AdhocPriorityTransitions.alertCancelRefused(it, null) }; throw e }
+        if (!response.isSuccess) {
+            moveAdhocAlert("cancel refused ${response.status} (§12.1A.1.2)") { AdhocPriorityTransitions.alertCancelRefused(it, responseInfo(response)?.adhocAlert) }
+            throw failure("ad hoc alert ${own.group} cancel", response)
+        }
+        if (!adhocStates) _adhoc.value = null
+        event("ad hoc alert ${own.group} ${if (adhocStates) "cancel accepted, awaiting the receipt" else "cancelled"}: ${response.status}")
     }
 
     private suspend fun cancelAdhocOf(originator: String, named: String?) {
@@ -596,6 +625,14 @@ class EmergencyAlerts(
         val on = info.adhocAlert!!
         val group = info.callingGroup ?: info.requestUri
         if (info.adhocAlertReceived == true) {
+            // §12.1A.1.2: the receipt "with an <mcptt-client-id> matching the MCPTT client ID included in the sent SIP
+            // MESSAGE request"; one for another client of the user is not this client's.
+            if (adhocStates && info.clientId != null && info.clientId != client.config.clientId) {
+                event("ad hoc alert receipt for client ${info.clientId} ignored"); return
+            }
+            // §12.1A.1.2 receipt 1) "AH-MEA 4" -> "AH-MEA 1", the emergency state cleared; 2) -> "AH-MEA 3"; the alert's own
+            // receipt "AH-MEA 2" -> "AH-MEA 3".
+            moveAdhocAlert("receipt (§12.1A.1.2)") { AdhocPriorityTransitions.alertReceipt(it, on) }
             if (group != null) _adhoc.value = if (on) OwnAdhocAlert(group, info.criteria ?: _adhoc.value?.criteria ?: "") else null
             event("own ad hoc alert $group ${if (on) "active" else "ended"}")
             return
@@ -606,6 +643,7 @@ class EmergencyAlerts(
             val originator = info.originatedBy ?: user
             if (originator == userId) {
                 // 2) b): this user's own alert cancelled by an authorised user: "AH-MEA 1: no-adhoc-alert".
+                if (info.originatedBy == userId) moveAdhocAlert("cancelled by $user (§12.1A.1.3 2) b))") { AdhocPriorityTransitions.alertCancelledByOther(it) }
                 if (user != userId && _adhoc.value != null) {
                     val own = _adhoc.value!!
                     _adhoc.value = null

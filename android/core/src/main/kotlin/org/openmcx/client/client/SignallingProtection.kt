@@ -89,6 +89,12 @@ class SignallingProtection(
     private val cskHeld: (McService) -> Boolean,
     /** Unix seconds. */
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
+    /**
+     * The MCPTT or MCVideo CSK that a renewal's upload or a key download replaced, until the server answers or the next
+     * key download (TS 24.379 clause 7.2.2 step 3, TS 33.180 clause 9.2.1.4): received XML under it is still opened
+     * while it may be used (annex E.6.10); never used to send.
+     */
+    private val replaced: (McService) -> KeyMessage? = { null },
 ) {
     /** What the protection did, for the status (debug status `keys.xml_protection`). */
     val xmlEncrypted = AtomicInteger()
@@ -145,6 +151,13 @@ class SignallingProtection(
     /** TS 33.180 clause 9.3.3 and annex F.1.4: the XPK of [service]: its CSK and CSK-ID, with its MC service user ID. */
     private fun xmlKey(service: McService): XmlProtection.Key? {
         val key = csk(service) ?: return null
+        return XmlProtection.Key(key.key, key.csbId, userOf(service) ?: return null)
+    }
+
+    /** The XPK of the replaced CSK of [service] ([replaced]) whose CSK-ID is [id], while it may be used. */
+    private fun replacedKey(service: McService, id: Long): XmlProtection.Key? {
+        val key = replaced(service)?.takeIf { it.csbId == id } ?: return null
+        if (runCatching { KeyUse.requireInUse(key, now()) }.isFailure) return null
         return XmlProtection.Key(key.key, key.csbId, userOf(service) ?: return null)
     }
 
@@ -373,14 +386,18 @@ class SignallingProtection(
     private fun openIncoming(transmission: SipTransmission, parts: List<Part>): List<Part> {
         // A request naming an XPK-ID this client does not hold is refused first: the MCPTT, MCVideo and MCData CSKs are
         // held (the MCData CSK also while it is uploaded, below).
-        if (!transmission.isResponse) refuseUnknownKeys(parts) { id -> McService.entries.any { csk(it)?.csbId == id } }
+        // The replaced MCPTT and MCVideo CSKs too, receive-only, while they may be used ([replaced]).
+        if (!transmission.isResponse) refuseUnknownKeys(parts) { id ->
+            McService.entries.any { csk(it)?.csbId == id || replacedKey(it, id) != null }
+        }
         if (McService.entries.none { csk(it) != null }) return parts
-        // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2).
+        // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2), or the one of
+        // them a renewal or key download replaced.
         fun keyFor(id: Long?): XmlProtection.Key? = when {
             id == null -> null
             csk(McService.MCPTT)?.csbId == id -> xmlKey(McService.MCPTT)
             csk(McService.MCVIDEO)?.csbId == id -> xmlKey(McService.MCVIDEO)
-            else -> null
+            else -> replacedKey(McService.MCPTT, id) ?: replacedKey(McService.MCVIDEO, id)
         }
         var out = parts
         // TS 24.379 clause 6.6.1.4 step 1 (TS 24.282 clause 6.5.1.4): the signatures under this client's CSK are

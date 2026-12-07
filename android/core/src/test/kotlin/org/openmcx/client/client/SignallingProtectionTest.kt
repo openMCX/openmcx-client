@@ -174,6 +174,30 @@ class SignallingProtectionTest {
         assertEquals(1, protection.xmlVerified.get()); assertEquals(1, protection.xmlDecrypted.get())
     }
 
+    /**
+     * TS 24.379 clause 7.2.2 step 3 and TS 33.180 clause 9.2.1.4: the CSK a renewal's upload or a key download replaced
+     * still opens received XML while it may be used (annex E.6.10), until the client forgets it; then, or past its
+     * Expiry time, content under it names an XPK-ID this client does not hold (140 for the encrypted body, checked first).
+     */
+    @Test fun replacedCskOpensReceivedXmlUntilForgotten() {
+        val replaced = mutableMapOf<McService, KeyMessage>()
+        val renewing = SignallingProtection(config, { documents[it] }, { csks[it] }, { it in held }, { now }, { replaced[it] })
+        val old = csk(0x20000001, expiry = now + 30)
+        csks[McService.MCPTT] = old
+        val parts = serverParts(key(McService.MCPTT, "sip:alice.mcptt@mcx.test"))
+        csks[McService.MCPTT] = csk(0x20000005)
+        replaced[McService.MCPTT] = old
+        val opened = renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts)
+        assertTrue(opened.single().text.contains("SECRET-TOKEN"))
+        now += 30 // its Expiry time
+        assertEquals("140", assertThrows(KeyError::class.java) {
+            renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts) }.message!!.take(3))
+        now -= 30
+        replaced.clear() // the server answered the renewal
+        assertEquals("140", assertThrows(KeyError::class.java) {
+            renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts) }.message!!.take(3))
+    }
+
     @Test fun integrityFailureIs139AndUndecryptableIs140() {
         csks[McService.MCPTT] = csk(0x20000001)
         val key = key(McService.MCPTT, "sip:alice.mcptt@mcx.test")

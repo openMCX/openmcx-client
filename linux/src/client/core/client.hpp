@@ -373,6 +373,27 @@ class Client {
   // At the end of a call on another group: the selected group's GMK keys the media again.
   void restore_group_key();
 
+  // TS 33.180 clauses 7.3.4 and 7.3.5 ("the GMK associated to the broadcast group"): the broadcast groups of the
+  // hierarchy calls this client was invited to without holding their GMK. The client learns of such a group only from
+  // the invitation (<mcptt-calling-group-id>, with its selected group in <associated-group-id>); the GMK is then
+  // obtained through a GKTP subscription (TS 24.481 clause 6.3.13.2.1, update_key_subscriptions), kept for later calls
+  // on the group. At most 16 groups.
+  std::set<std::string> broadcast_key_groups_;
+  // A broadcast hierarchy call invited before its broadcast group's GMK is held: answered 183 (Session Progress) at
+  // once and taken again (incoming_group) when the key is installed; refused with 488 when the GKTP subscription is
+  // refused or ended, or after broadcast_key_wait_ms.
+  struct CallKeyWait {
+    std::string key_group;
+    SipMessage invite;
+    std::int64_t deadline_ms = 0;
+  };
+  static constexpr std::int64_t broadcast_key_wait_ms = 10000;
+  std::optional<CallKeyWait> call_key_wait_;
+  // Starts the wait for the broadcast group's GMK; false when it cannot be asked for (the 488 of incoming_group).
+  bool await_broadcast_key(const SipMessage &message, const std::string &broadcast_group);
+  // The waiting call's key installed (or not: refused subscription; key_group empty: from tick, past the deadline).
+  void call_key_wait_done(const std::string &key_group, bool installed);
+
   // TS 24.481 clause 6.3.13.2.1: one GKTP subscription for each further group whose GMK this client needs besides
   // the selected group's: the monitored groups and the preconfigured groups of the regroups it was told of. New ones
   // are subscribed, those no longer needed end (RFC 6665 section 4.1.2.3).
@@ -557,6 +578,10 @@ class Client {
   std::set<std::string> active_aliases_, takeover_possible_aliases_, takeover_wanted_, aliases_wanted_,
       standing_aliases_;
   std::string alias_publish_open_;
+  // TS 24.379 clause 9A.2.1.3 step 2a: the subscriptions to the users of a functional alias, dialog -> alias, and the
+  // users each alias's last NOTIFY listed (status alias_users; the last answer in alias_follow_result).
+  std::map<std::string, std::string> alias_user_dialogs_;
+  Json alias_users_ = Json::object();
   // TS 24.379 clauses 9A.4.2.1.2 and 9A.4.2.1.3: the binding requests sent (status alias_binding_result).
   unsigned alias_binding_requests_ = 0;
 
@@ -1060,6 +1085,19 @@ class Client {
   void procedures_status(const ServiceProfile &service);
 
   void authorize();
+  // TS 24.379 clauses 7.2.1 and 7.2.2 step 3: the new CSK and its upload for a service authorisation (initial or
+  // renewed) with protection enabled.
+  // outlive_unix: the Expiry time of the CSK a renewal replaces, which the new CSK outlives (KeyClient::make_csk).
+  void new_csk_upload(std::uint64_t outlive_unix = 0);
+  // TS 24.379 clause 7.2.2 step 3: whether the MCPTT service authorisation carries a CSK (media or floor protection,
+  // XML confidentiality or integrity protection).
+  [[nodiscard]] bool mcptt_csk_required() const;
+  // TS 33.180 annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: an MCPTT or MCVideo CSK the server has
+  // not renewed shortly before its Expiry time is replaced by a renewed service authorisation (core/tokens.cpp).
+  void csk_renewal_tick();
+  // Whether a CSK is due for that renewal now (Unix seconds), and when one that could not be made is tried again.
+  bool csk_renewal_due(const std::optional<keying::KeyMessage> &csk, const KeyClient *keys, std::int64_t now) const;
+  std::int64_t csk_renewal_retry_at_ = 0;
   // TS 24.379 clause 7.2.1: the service authorisation in a REGISTER instead of the PUBLISH of clause 7.2.2, when
   // mcptt.authorise_by_register is set; the SIP core passes it to the server in a third-party REGISTER.
   [[nodiscard]] bool authorise_by_register() const;
@@ -1140,6 +1178,11 @@ class Client {
   // attribute URIs of clause 4.8 encrypted under the CSK (the XPK). The MCData
   // service protects its own messages under the MCData CSK.
   std::optional<keying::KeyMessage> csk_;
+  // TS 24.379 clause 7.2.2 step 3 (TS 24.281 likewise): the CSK that the upload in a renewed service authorisation
+  // replaces, until the server answers it: still accepted for received XML (the server's requests protected before it
+  // held the new CSK can arrive after the upload went out), never used to send. A key download (TS 33.180 clause
+  // 9.2.1.4) puts the CSK it replaces here likewise (csk_key_download).
+  std::optional<keying::KeyMessage> csk_replaced_, mcvideo_csk_replaced_;
   unsigned xml_encrypted_ = 0, xml_decrypted_ = 0, xml_refused_ = 0;
 
   bool xml_protection() const;
@@ -1526,6 +1569,8 @@ private:
 
   void alias_status_command(const std::string &action, const std::vector<std::string> &arguments);
   SipResponse alias_status_notify(const SipMessage &message);
+  void alias_users_command(const std::string &action, const std::vector<std::string> &arguments);
+  SipResponse alias_users_notify(const SipMessage &message);
 
   void send_service_message(const std::string &target, McpttInfo info,
                             std::function<void(const SipResponse &)> done = {});
@@ -1693,7 +1738,7 @@ private:
 
   void mcvideo_result(const std::string &action, const SipResponse &response);
 
-  void mcvideo_authorize(const std::string &token = {});
+  void mcvideo_authorize(const std::string &token = {}, std::uint64_t csk_outlive_unix = 0);
 
   // granted: told whether the subscription was granted (TS 24.281 clause 9.2.4.2.2 step 1 b), group_selection.cpp).
   void mcvideo_subscribe(std::function<void(bool)> granted = {});
@@ -3374,7 +3419,7 @@ public:
 
   void renew_token();
 
-  void reauthorize();
+  void reauthorize(std::uint64_t csk_outlive_unix = 0);
 
   void authorization_lost(const std::string &what, const SipResponse &response);
 

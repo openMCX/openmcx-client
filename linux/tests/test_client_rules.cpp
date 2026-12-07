@@ -116,6 +116,19 @@ void test_token_renewal() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10: the client renews a CSK the server has not renewed 30 s before its
+// Expiry time (a quarter of a short key period), or past it; never one without Expiry time.
+void Clause_9_2_1_4_CskRenewalDue() {
+  using namespace mcx::client_rules;
+  check(!csk_renewal_due(0, 5000, 2592000), "a CSK without Expiry time is never renewed");
+  check(!csk_renewal_due(2000, 1969, 2592000), "not before the margin");
+  check(csk_renewal_due(2000, 1970, 2592000), "30 s before the Expiry time");
+  check(csk_renewal_due(2000, 2100, 2592000), "past the Expiry time");
+  check(!csk_renewal_due(2000, 1984, 60), "a 60 s key period: 15 s margin");
+  check(csk_renewal_due(2000, 1985, 60), "a 60 s key period: 15 s before");
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 table B.4.2.2-1: the scopes follow the configured services, key management only with keys.
 void test_oidc_scope() {
   using mcx::client_rules::oidc_scope;
@@ -919,6 +932,7 @@ void test_adhoc_priority_states() {
 }
 
 int main() {
+  Clause_9_2_1_4_CskRenewalDue();
   test_application_priority();
   test_alert_notice_effect();
   test_own_alert();

@@ -227,11 +227,15 @@ void Client::renew_token() {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 7.2.2: the service authorisation PUBLISH again, with the renewed token.
-void Client::reauthorize() {
+// TS 24.379 clause 7.2.2: the service authorisation PUBLISH again, with the renewed token and, protection enabled,
+// a new CSK (step 3, new_csk_upload); clause 7.2.1 likewise for the REGISTER.
+void Client::reauthorize(std::uint64_t csk_outlive_unix) {
+  new_csk_upload(csk_outlive_unix);
   if (authorise_by_register()) {
     register_authorization([this](const SipResponse &response) {
       if (response.status_code < 200) return;
+      csk_upload_.clear();
+      csk_replaced_.reset();
       if (response.status_code != 200) {
         authorization_lost("service authorization renewal", response);
         return;
@@ -246,6 +250,8 @@ void Client::reauthorize() {
   if (!auth_etag_.empty()) headers.push_back({"SIP-If-Match", auth_etag_});
   sip_.publish(service(), type, body, headers, [this](const SipResponse &response) {
     if (response.status_code < 200) return;
+    csk_upload_.clear();
+    csk_replaced_.reset();
     if (response.status_code != 200) {
       authorization_lost("service authorization renewal", response);
       return;
@@ -253,6 +259,47 @@ void Client::reauthorize() {
     auth_etag_ = get_header(response.headers, "SIP-ETag");
     event("service_authorization_renewed");
   });
+}
+
+//------------------------------------------------------------------------------
+// Helper: whether a CSK held is due for the client's renewal now (client_rules::csk_renewal_due).
+bool Client::csk_renewal_due(const std::optional<keying::KeyMessage> &csk, const KeyClient *keys,
+                             std::int64_t now) const {
+  if (!csk || !keys || !csk->properties) return false;
+  return client_rules::csk_renewal_due(csk->properties->expiry_unix_seconds, now, keys->key_period_seconds());
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 lets the server renew a CSK by a key download, "due to CSK revocation or expiry" (TS 24.379
+// and TS 24.281 clause 7.3.7: only with confidentiality protection enabled); annex E.6.10: past its Expiry time the
+// CSK "shall no longer be used", and XML protection under it stops. A CSK the server has not renewed by
+// client_rules::csk_renewal_margin_s before its Expiry time (integrity protection only, or a server that does not
+// renew) is replaced by the client: its service authorisation is renewed with the access token it holds and a new CSK
+// (TS 24.379 and TS 24.281 clause 7.2.2 step 3), one that outlives the CSK it replaces (KeyClient::make_csk). Once per
+// CSK: the upload is pending until the server answers.
+void Client::csk_renewal_tick() {
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  // The Expiry times of the CSKs held (0: none, or none set), for the status file.
+  const auto expiry = [](const std::optional<keying::KeyMessage> &csk) -> std::uint64_t {
+    return csk && csk->properties ? csk->properties->expiry_unix_seconds : 0;
+  };
+  status_["csk_expiry"] = expiry(csk_);
+  status_["mcvideo_csk_expiry"] = expiry(mcvideo_csk_);
+  if (logged_off_ || token_.empty() || now < csk_renewal_retry_at_) return;
+  try {
+    if (authorized_ && mcptt_csk_required() && csk_upload_.empty() && csk_renewal_due(csk_, keys_.get(), now)) {
+      event("csk_renewal", {{"service", "mcptt"}, {"csk_id", csk_->csb_id}});
+      reauthorize(csk_->properties->expiry_unix_seconds);
+    }
+    if (mcvideo_enabled() && mcvideo_authorized_ && mcvideo_csk_upload_.empty() &&
+        csk_renewal_due(mcvideo_csk_, mcvideo_keys_.get(), now)) {
+      event("csk_renewal", {{"service", "mcvideo"}, {"csk_id", mcvideo_csk_->csb_id}});
+      mcvideo_authorize({}, mcvideo_csk_->properties->expiry_unix_seconds);
+    }
+  } catch (const std::exception &error) {
+    failure(std::string("CSK renewal: ") + error.what());
+    csk_renewal_retry_at_ = now + client_rules::csk_renewal_retry_s;
+  }
 }
 
 //------------------------------------------------------------------------------

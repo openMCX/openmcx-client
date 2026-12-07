@@ -55,9 +55,11 @@ data class PrivateServicesState(
 /**
  * An announced transfer (TS 24.379 §11.1.8.2.3) of the private call with [transferred] (on hold) to [target]: "calling
  * target", "announcing" once the call to the target is established ([replaces]: the target's dialog from its 200 (OK)),
- * "transfer requested" once the transfer request is sent.
+ * "transfer requested" once the transfer request is sent. [existing]: the call to the target was already established
+ * (step 3), and announced by re-INVITE.
  */
-data class AnnouncedTransfer(val transferred: String, val target: String, val state: String, val replaces: String? = null)
+data class AnnouncedTransfer(val transferred: String, val target: String, val state: String, val replaces: String? = null,
+                             val existing: Boolean = false)
 
 /** The rules of the private call services, without I/O (TS 24.379 §10.1.5, §11.1.5 to §11.1.9; annex F.1). */
 object PrivateServiceRules {
@@ -395,25 +397,39 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         return send(peer, info, "transfer request to").also { if (it.status !in 200..299) throw failed(it) }
     }
 
-    /** The calls of the announced transfer in progress: the held call with the transferred user, the one with the target. */
+    /**
+     * The calls of the announced transfer in progress: the held call with the transferred user, the one with the target;
+     * and whether the target's call was already established (§11.1.8.2.3 3)).
+     */
     private var announcedCalls: Pair<Call, Call?>? = null
+    private var announcedExisting = false
 
     /**
-     * §11.1.8.2.3 1), 2) a) to c): an announced transfer of the established private call to [target]: the call is put
-     * on hold (RFC 5359 §2.1), then the target is called with <transfer-announced-ind> "true"; its 200 (OK) names its
-     * dialog in <replaces-header-value> (b)) and the user announces the transfer to the target (c)). Then
-     * [completeTransfer] or [cancelTransfer]. As the Linux client, the call to the target is a new one (step 3), a call
-     * to the target already established, is not offered).
+     * §11.1.8.2.3: an announced transfer of the established private call to [target]: 1) the call is put on hold (RFC
+     * 5359 §2.1; in the session's dialog for a call over the pre-established session). Then:
+     *  - 2) without a call to the target: a) the target is called (on demand, or over the pre-established session when
+     *    it is free, as the Linux client) with <transfer-announced-ind> "true"; b) the 200 (OK) names its dialog in
+     *    <replaces-header-value> (over the session only the REFER's 2xx can); c) the user announces the transfer;
+     *  - 3) with this user's call to the target already established (another call of this client, the held one of an
+     *    announced transfer in progress, whose roles are then swapped): a), b) a re-INVITE in that call with
+     *    <transfer-announced-ind> "true" and the media as established; c) the <replaces-header-value> of its 200 (OK);
+     *    d) without one the failure is indicated and the rest skipped: the call put on hold in 1) is resumed and the
+     *    transfer in progress before, if any, stays as it was.
+     * Then [completeTransfer] or [cancelTransfer].
      */
     suspend fun announceTransfer(target: String): Call {
         requireRight("allow-call-transfer")
-        if (announcedCalls != null) throw CallError("an announced transfer is already in progress")
-        val call = calls.active?.takeIf { it.type == CallType.PRIVATE && it.state == "established" && it.ambientType == null && !it.preEstablished }
+        val call = calls.active?.takeIf { it.type == CallType.PRIVATE && it.state == "established" && it.ambientType == null }
             ?: throw CallError("an announced transfer needs an established private call")
         val peer = call.peer ?: throw CallError("the call has no other party")
         if (target == peer || target == config.userId) throw CallError("the transfer target is a third user")
+        val existing = calls.current.firstOrNull { it !== call && it.type == CallType.PRIVATE && it.state == "established" &&
+            it.ambientType == null && it.peer == target }
+        if (existing != null) return announceToExisting(call, peer, existing)
+        if (announcedCalls != null) throw CallError("an announced transfer is already in progress")
         calls.hold(call, true)
         announcedCalls = call to null
+        announcedExisting = false
         _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "calling target")) }
         val placed = try {
             calls.serviceCall(target, Commencement.AUTOMATIC, ServiceCall("announcing", mapOf("transfer-announced-ind" to "true"), alongside = true))
@@ -424,12 +440,41 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         }
         announcedCalls = call to placed
         _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "announcing", placed.transferReplaces)) }
-        event("announced transfer: $target answered${placed.transferReplaces?.let { " ($it)" } ?: " without <replaces-header-value>"}")
+        event("announced transfer: $target answered${placed.transferReplaces?.let { " ($it)" } ?: " without <replaces-header-value>"}" +
+            if (placed.preEstablished) " (over the pre-established session)" else "")
         return placed
     }
 
+    /** §11.1.8.2.3 1), 3): the announced transfer of [call] (with [peer]) to the user of [existing], this user's call already established with the target. */
+    private suspend fun announceToExisting(call: Call, peer: String, existing: Call): Call {
+        val target = existing.peer!!
+        val before = announcedCalls to (announcedExisting to _state.value.announced)
+        val heldHere = !call.held
+        if (heldHere) calls.hold(call, true)
+        _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "announcing by re-INVITE", existing = true)) }
+        val replaces = try {
+            calls.announceInCall(existing)
+        } catch (e: Exception) {
+            event("announced transfer to $target by re-INVITE: ${e.message}")
+            null
+        }
+        if (replaces == null) {
+            // 3) d): the failure indicated, the rest of the steps skipped.
+            if (heldHere && call.state == "established") runCatching { calls.hold(call, false) }
+            announcedCalls = before.first
+            announcedExisting = before.second.first
+            _state.update { it.copy(announced = before.second.second) }
+            throw CallError("announced transfer to $target: no <replaces-header-value> in the answer to the re-INVITE (§11.1.8.2.3 3) d))")
+        }
+        announcedCalls = call to existing
+        announcedExisting = true
+        _state.update { it.copy(announced = AnnouncedTransfer(peer, target, "announcing", replaces, existing = true)) }
+        event("announced transfer: $target, already in a call with this user, named its dialog ($replaces)")
+        return existing
+    }
+
     /**
-     * §11.1.8.2.3 2) b), d) with §11.1.8.2.1 3): the transfer request to the held user, the target in
+     * §11.1.8.2.3 2) b), d), 3) c) with §11.1.8.2.1 3): the transfer request to the held user, the target in
      * <mcptt-called-party-id> (<call-to-functional-alias-ind> "false", NOTE 2) and its dialog in <replaces-header-value>
      * (3) d) ii) C)); without one, the call with the target is ended first (2) d)).
      */
@@ -445,16 +490,20 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         return result
     }
 
-    /** §11.1.8.2.3 2) e): the announced transfer abandoned: the call with the target ended, the held call resumed. */
+    /**
+     * §11.1.8.2.3 2) e): the announced transfer abandoned: the call with the target ended, the held call resumed. A call
+     * with the target that was already established (step 3)) is not this transfer's: it stays.
+     */
     suspend fun cancelTransfer() {
         val (_, placed) = announcedCalls ?: throw CallError("no announced transfer in progress")
-        placed?.let { runCatching { calls.hangup(it, releaseAll = false) } }
+        if (!announcedExisting) placed?.let { runCatching { calls.hangup(it, releaseAll = false) } }
         resumeHeld()
     }
 
     private suspend fun resumeHeld() {
         val (held, _) = announcedCalls ?: return
         announcedCalls = null
+        announcedExisting = false
         _state.update { it.copy(announced = null) }
         if (held.state == "established") calls.hold(held, false)
     }
@@ -688,6 +737,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
                 ?.let { runCatching { calls.hangup(it, releaseAll = false) } }
             announcedCalls?.let { (_, placed) ->
                 announcedCalls = null
+                announcedExisting = false
                 _state.update { it.copy(announced = null) }
                 placed?.takeIf { it.state != "released" }?.let { runCatching { calls.hangup(it, releaseAll = false) } }
             }

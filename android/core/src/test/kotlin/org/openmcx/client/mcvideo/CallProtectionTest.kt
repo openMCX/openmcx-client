@@ -42,6 +42,38 @@ class CallProtectionTest {
         assertArrayEquals(rtp, phone.protectRtp(rtp)) // media in the clear when only control is protected
     }
 
+    /**
+     * TS 33.180 clause 9.2.1.4 with RFC 3711 section 3.4: a call's floor control re-keyed to a new CSK goes on with its
+     * SRTCP indexes and replay list in both directions; packets under the old CSK are no longer accepted; a stream that
+     * starts under the new CSK starts at index 0; the same CSK-ID again changes nothing; a call without protected floor
+     * control is not re-keyed.
+     */
+    @Test fun controlReKeyedToANewCskKeepsItsIndexes() {
+        val next = KeyMessage(ByteArray(16) { (64 + it).toByte() }, ByteArray(16) { (80 + it).toByte() }, 0x20000002, 0)
+        val phone = CallProtection(csk, null, null, mcvideo = false)
+        val server = CallProtection(csk, null, null, mcvideo = false)
+        val fromServer = rtcp.copyOf().also { it[4] = 0x22 }
+        repeat(3) { assertArrayEquals(rtcp, server.unprotectControl(phone.protectControl(rtcp)!!)) }
+        assertArrayEquals(fromServer, phone.unprotectControl(server.protectControl(fromServer)!!))
+        val oldKey = phone.protectControl(rtcp)!! // in flight when the key changes
+        assertTrue(phone.rekeyControl(next)); assertTrue(server.rekeyControl(next))
+        assertEquals(0x20000002L, phone.csk?.csbId)
+        val wire = phone.protectControl(rtcp)!!
+        // E ‖ SRTCP index before the 4-octet MKI: index 4 (0 to 3 under the old CSK, the one in flight included).
+        assertEquals(4, wire[wire.size - 5].toInt())
+        assertArrayEquals(byteArrayOf(0x20, 0, 0, 2), wire.copyOfRange(wire.size - 4, wire.size))
+        assertArrayEquals(rtcp, server.unprotectControl(wire))
+        assertArrayEquals(fromServer, phone.unprotectControl(server.protectControl(fromServer)!!))
+        assertNull(server.unprotectControl(oldKey)) // the old MKI: dropped
+        assertNull(server.unprotectControl(wire)) // a replay under the new key
+        // A new SSRC under the new CSK starts at index 0.
+        val other = phone.protectControl(rtcp.copyOf().also { it[4] = 0x33 })!!
+        assertEquals(0, other[other.size - 5].toInt())
+        assertFalse(phone.rekeyControl(next)) // the same CSK-ID: nothing to re-key
+        assertFalse(CallProtection(null, null, null).rekeyControl(next)) // floor control in the clear
+        assertNull(CallProtection(null, null, null).csk)
+    }
+
     @Test fun protectedSdp() {
         val local = LocalVideoMedia("10.0.0.2", 20000, 20004, 20002, 111, 222, 333, protected = true, keyMgmt = "AAEC")
         val offer = McvideoSdp.offer(local)

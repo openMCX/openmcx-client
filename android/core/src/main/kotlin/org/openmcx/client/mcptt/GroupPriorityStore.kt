@@ -38,7 +38,21 @@ class GroupPriorityStore {
     /** G.1: the MCPTT emergency state of the user, as the transitions set and clear it ([Step.mes]). */
     val emergencyState: StateFlow<Boolean> = _emergencyState
 
+    private val _adhocAlert = MutableStateFlow(AhMea.NO_ALERT)
+    /** G.20: the state of this user's ad hoc group emergency alert (MCPTT, TS 24.379 §12.1A.1), "AH-MEA 1: no-adhoc-alert" first. */
+    val adhocAlert: StateFlow<AhMea> = _adhocAlert
+
     fun of(group: String): GroupPriorityStates = _all.value[group]?.states ?: GroupPriorityStates()
+
+    /** Move the ad hoc alert state (G.20) by [change], the MCPTT emergency state with it. Returns the states before and after. */
+    @Synchronized
+    fun stepAdhocAlert(change: (AhMea) -> Step<AhMea>): Pair<AhMea, AhMea> {
+        val before = _adhocAlert.value
+        val step = change(before)
+        _adhocAlert.value = step.states
+        step.mes?.let { applyEmergencyState(it) }
+        return before to step.states
+    }
 
     /** Move [group]'s states by [change]; [by] the user the indication named. Returns the states before and after. */
     @Synchronized
@@ -67,11 +81,13 @@ class GroupPriorityStore {
     /**
      * G.1: set or clear the MCPTT emergency state, as a transition says ([Step.mes]; a private call's too, [except] null);
      * a clearing leaves it set while the user's alert is outstanding on another group ("MEA 2" or "MEA 3" there), as the
-     * emergency call's cancellation leaves it with an alert outstanding.
+     * emergency call's cancellation leaves it with an alert outstanding; and while the user's ad hoc group emergency alert
+     * is ("AH-MEA 2" or "AH-MEA 3", G.1: "MCPTT emergency adhoc group call cancelled by initiator (if there is no
+     * outstanding MCPTT adhoc emergency alert)").
      */
     @Synchronized
     fun applyEmergencyState(set: Boolean, except: String? = null) {
-        _emergencyState.value = set || _all.value.any { (g, r) -> g != except &&
+        _emergencyState.value = set || _adhocAlert.value.outstanding || _all.value.any { (g, r) -> g != except &&
             (r.states.mea == Mea.CONFIRM_PENDING || r.states.mea == Mea.INITIATED) }
     }
 

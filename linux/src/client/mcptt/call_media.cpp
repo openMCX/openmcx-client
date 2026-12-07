@@ -178,11 +178,16 @@ void Client::implicit_floor_answered() {
   // TS 24.380 clause 14.3.4 and the "mc_granted" semantics of clause 12.1 (NOTE 3): the answer's "mc_granted" grants
   // the floor; the participant has permission as on a Floor Granted (clause 6.2.4.3.2), with the answer's "mc_ssrc".
   if (remote_->granted) {
+    audio_ssrc_ = remote_->granted_audio_ssrc ? remote_->granted_audio_ssrc : local_.audio_ssrc;
+    // The grant is applied to the participant state machine as a Floor Granted with the fields clause 8.2.5 requires
+    // (validate_on_network_floor); the answer gives no Duration (the T2 of the server, 0 here: unknown) and the
+    // negotiated "mc_priority" as the granted priority.
     FloorPacket granted;
     granted.type = FloorType::Granted;
     granted.ssrc = floor_ssrc_to_send();
+    granted.fields = {duration_field(0), priority_field(remote_->floor_priority.value_or(0)),
+                      audio_ssrc_field(audio_ssrc_)};
     floor_timers_.receive(granted, monotonic_ms());
-    audio_ssrc_ = remote_->granted_audio_ssrc ? remote_->granted_audio_ssrc : local_.audio_ssrc;
     talking_ = true;
     requesting_ = false;
     next_audio_ = monotonic_ms();
@@ -314,6 +319,7 @@ void Client::clear_call_state() {
   awaiting_answer_key_ = false;
   dialog_.clear();
   pending_answer_.reset();
+  call_key_wait_.reset(); // an invitation that ended while waiting for its broadcast group's GMK
   priority_pending_ = false;
   adhoc_setup_.reset(); // the call's REFER answers nothing any more
   // TS 24.379 clause 6.2.8.1.17 1) c) (also for a REFER's call released before its re-INVITE, clause 10.1.2.2.2.1): the

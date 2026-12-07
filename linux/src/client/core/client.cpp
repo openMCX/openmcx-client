@@ -43,6 +43,7 @@ void Client::tick() {
   if (mcvideo_enabled()) mcvideo_tick(now);
   // RFC 6665 section 4.1.2.2: the GKTP subscriptions are refreshed in their dialogs before they expire.
   if (keys_ && key_refresh_at_ && std::time(nullptr) >= key_refresh_at_) refresh_key_subscription(false);
+  if (call_key_wait_) call_key_wait_done({}, false); // past its deadline only
   if (keys_)
     for (const auto &[dialog, at] : std::map(extra_key_refresh_at_))
       if (at && std::time(nullptr) >= at) refresh_extra_key_subscription(dialog);
@@ -52,6 +53,7 @@ void Client::tick() {
     for (const auto &[dialog, at] : std::map(mcvideo_extra_key_refresh_at_))
       if (at && std::time(nullptr) >= at) mcvideo_refresh_extra_key_subscription(dialog);
   configuration_subscription_tick();
+  csk_renewal_tick();
   status_["protected_media"] = protected_media();
   status_["protected_floor"] = protected_floor();
   status_["protected_ready"] =
@@ -388,12 +390,16 @@ void Client::floor_and_priority_status() {
   // TS 24.379 clause 17.2.2.1: the preconfigured group keying the ad hoc call, and those whose GMKs are wanted.
   status_["adhoc_security_group"] = adhoc_security_group_;
   status_["adhoc_security_groups"] = adhoc_security_groups_;
+  // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast groups whose GMK was asked for on a hierarchy call invitation.
+  status_["broadcast_key_groups"] = broadcast_key_groups_;
   // TS 24.379 clause 18.1.1: "sent" {target, group, status, warning, outcome, request} of this user's last trigger,
   // "received" {from, group, status, warning, floor_requested} of the last one received.
   status_["remote_floor"] = remote_floor_;
   // TS 24.379 clause 9A.2.1.3: whether this user's functional alias status subscription is in place ("active" from
   // its SUBSCRIBE until a NOTIFY ends it, else "none"); its last answer in functional_alias_subscription_result.
   status_["functional_alias_subscription"] = alias_status_dialog_.empty() ? "none" : "active"; // group -> MIG state (TS 24.379 clause 10.1.6.2) // the selected group (TS 24.379 clauses 9.2.1.2, 10.1.4.2.2 step 2)
+  // TS 24.379 clause 9A.2.1.3 step 2a: the users of each followed alias, from its last per-functional alias NOTIFY.
+  status_["alias_users"] = alias_users_;
   // TS 24.379 clause 10.1.4.2: "sent", this user's last remote group selection request and its outcome
   // ({target, group, status, warning, outcome, request[, from]}); "received", the last request received
   // ({from, group, affiliation_required, outcome}).

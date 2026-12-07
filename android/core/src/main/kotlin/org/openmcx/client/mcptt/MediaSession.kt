@@ -189,7 +189,10 @@ class MediaSession(
         val buffer = ByteArray(1500)
         while (scope.isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.floor.receive(packet) } catch (e: Exception) { return }
+            // A floor socket handed over from a pre-established session (TS 24.379 §6.2.3.1.1 6)) keeps its read timeout
+            // (McpttPreSession.SOCKET_TIMEOUT_MS): a quiet floor channel is no reason to stop reading it.
+            try { ports.floor.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue }
+            catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("floor: packet failed authentication, dropped"); null } } ?: raw
             if (clear == null) continue

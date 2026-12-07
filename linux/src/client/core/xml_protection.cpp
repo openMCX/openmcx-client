@@ -260,19 +260,29 @@ bool Client::unprotected_subscription(const SipTransmission &transmission, const
 // (clause 6.6.2.4.2) under the MCPTT or MCVideo CSK. A request naming an XPK-ID this client does not hold is
 // refused first (xml_gate::refuse_unknown_keys: 403 with 139 or 140).
 std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
-  // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2).
+  // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2), or the one a
+  // renewed service authorisation replaces until the server answers (csk_replaced_, mcvideo_csk_replaced_), while it
+  // may be used (TS 33.180 annex E.6.10).
   const auto key_for = [this](std::optional<std::uint32_t> id) -> std::optional<xmlsec::Key> {
     if (id && csk_ && *id == csk_->csb_id) return xml_key();
     if (id && mcvideo_csk_ && *id == mcvideo_csk_->csb_id) return mcvideo_xml_key();
-    return std::nullopt;
+    const auto replaced = [&id](const std::optional<keying::KeyMessage> &csk,
+                                const std::string &owner) -> std::optional<xmlsec::Key> {
+      if (!id || !csk || *id != csk->csb_id) return std::nullopt;
+      keying::require_in_use(*csk, static_cast<std::uint64_t>(std::time(nullptr)));
+      return xmlsec::Key{csk->key, csk->csb_id, owner};
+    };
+    if (auto key = replaced(csk_replaced_, user())) return key;
+    return replaced(mcvideo_csk_replaced_, mcvideo_user());
   };
   if (!transmission.response)
     xml_gate::refuse_unknown_keys(
         parts, signed_mime,
         // The XPK-IDs held: the MCPTT, MCVideo and MCData CSKs (the MCData CSK also while it is uploaded, below).
         [this](std::uint32_t id) {
-          return (csk_ && csk_->csb_id == id) || (mcvideo_csk_ && mcvideo_csk_->csb_id == id) ||
-                 (mcdata_csk_ && mcdata_csk_->csb_id == id);
+          const auto names = [id](const std::optional<keying::KeyMessage> &csk) { return csk && csk->csb_id == id; };
+          return names(csk_) || names(mcvideo_csk_) || names(mcdata_csk_) || names(csk_replaced_) ||
+                 names(mcvideo_csk_replaced_);
         },
         [](const std::string &type) { return mcptt_xml_part(type) || mcvideo_xml_part(type) || mcdata_xml_part(type); });
   if (!csk_ && !mcvideo_csk_ && !mcdata_csk_) return parts;

@@ -106,6 +106,24 @@ constexpr std::int64_t token_renewal_delay_s(std::int64_t left, std::int64_t lea
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: how long before its
+// Expiry time a CSK the server has not renewed is replaced by the client (csk_renewal_margin_s, at most a quarter of
+// the key period; OpenMCX's choice, no specification gives a value): shorter than the server's lead
+// (security.csk_renewal_lead_s, at most half the key period), so that the server's key download comes first. And how
+// long the client waits before it tries again when the new CSK could not be made (the KMS unreachable, for example).
+inline constexpr std::int64_t csk_renewal_margin_s = 30;
+inline constexpr std::int64_t csk_renewal_retry_s = 30;
+
+//------------------------------------------------------------------------------
+// Whether a CSK with the Expiry time expiry_unix (0: "the key shall not expire", annex E.6.10) is due for the client's
+// renewal at now_unix: within csk_renewal_margin_s, at most a quarter of key_period_s, of it, or past it.
+constexpr bool csk_renewal_due(std::uint64_t expiry_unix, std::int64_t now_unix, std::uint64_t key_period_s) {
+  if (expiry_unix == 0) return false;
+  const auto margin = std::min<std::int64_t>(csk_renewal_margin_s, static_cast<std::int64_t>(key_period_s / 4));
+  return now_unix + margin >= static_cast<std::int64_t>(expiry_unix);
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 table B.4.2.2-1 and clause B.4.2.2: the scope of the authentication request: openid, and for MCPTT and
 // each further configured service (MCData, MCVideo) its service, configuration management and group management
 // scopes, with the key management scope where the client is provisioned with keys (security configured).

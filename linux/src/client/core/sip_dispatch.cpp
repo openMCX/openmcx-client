@@ -20,7 +20,11 @@ namespace mcx {
 // being the public service identity of the participating function (step 1 a) i)) and its signature verified with
 // that identity (steps 1 c) and d)); any failure is answered 488 with warning 136. On success the CSK and CSK-ID
 // replace those held for the participating function (step 2; TS 33.180 clause 9.2.1.4: "discard any previous CSKs
-// ... and use the new CSK for uplink signaling") and the answer is 200 (OK) (TS 33.180 clause 5.8.2 step 2).
+// ... and use the new CSK for uplink signaling") and the answer is 200 (OK) (TS 33.180 clause 5.8.2 step 2). The
+// CSK replaced is never used to send again, but still opens received XML while it may be used (annex E.6.10), until
+// the next service authorisation answer or key download (csk_replaced_): the server's requests protected under it
+// before it held the new CSK can arrive after the key download, as when its renewal crosses this client's own (OpenMCX
+// choice, the clauses give no grace period).
 // Spec defect (reported): step 1 e) says to decrypt "using the participating MCPTT function's (KMS provisioned) UID
 // key"; the key is encrypted to the MC user (TS 33.180 clause 5.8.1), so this client's own key is used. Not done: the
 // IDRi of type UID (identity hiding, step 1 b)), which the MIKEY library does not open, and the MCData "signalling
@@ -61,10 +65,12 @@ std::optional<SipResponse> Client::csk_key_download(const SipMessage &message) {
     // with their SRTCP indexes (mcptt_floor_streams, mcvideo_floor_streams, ProtectedCall::set_floor).
     if (name == "mcptt") {
       protection_.set_floor(csk, mcptt_floor_streams());
+      csk_replaced_ = csk_;
       csk_ = csk;
       status_["csk_id"] = csk.csb_id;
     } else if (name == "mcvideo") {
       mcvideo_protection_.set_floor(csk, mcvideo_floor_streams());
+      mcvideo_csk_replaced_ = mcvideo_csk_;
       mcvideo_csk_ = csk;
       status_["mcvideo_csk_id"] = csk.csb_id;
     } else {

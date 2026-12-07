@@ -25,7 +25,7 @@ import org.openmcx.client.security.SrtpKeys
  * clear packet. A key without Key Parameters has no Expiry time. The call itself is left as it is.
  */
 open class CallProtection(
-    private val csk: KeyMessage?,
+    csk: KeyMessage?,
     private val sentMedia: SecurityMaterial?,
     private val receivedMedia: SecurityMaterial?,
     private val mediaKey: KeyMessage? = null,
@@ -33,7 +33,10 @@ open class CallProtection(
     /** MCVideo (TS 33.180 CS-IDs 2/3, 5, 8) or MCPTT (CS-IDs 0/1, 4, 6), the service whose keys these are. */
     protected val mcvideo: Boolean = true,
 ) {
-    private val floor: SecurityMaterial? = csk?.let { SrtpKeys.floorControl(it, mcvideo = mcvideo) }
+    /** The CSK of floor or transmission control, replaced by [rekeyControl]; its SRTCP material. */
+    @Volatile var csk: KeyMessage? = csk
+        private set
+    @Volatile private var floor: SecurityMaterial? = csk?.let { SrtpKeys.floorControl(it, mcvideo = mcvideo) }
     private val floors = HashMap<Long, SecureStream>()
     private val sent = HashMap<Long, SecureStream>()
     private val received = HashMap<Long, SecureStream>()
@@ -83,13 +86,39 @@ open class CallProtection(
         if (!inUse(mediaKey)) null else on(received, it, packet, 8) { s -> s.unprotectRtp(packet) }
     } ?: packet.takeIf { receivedMedia == null }
 
-    fun protectControl(packet: ByteArray): ByteArray? = floor?.let {
-        if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.protectRtcp(packet) }
-    } ?: packet.takeIf { floor == null }
+    fun protectControl(packet: ByteArray): ByteArray? = synchronized(floors) {
+        floor?.let { if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.protectRtcp(packet) } } ?: packet.takeIf { floor == null }
+    }
 
-    fun unprotectControl(packet: ByteArray): ByteArray? = floor?.let {
-        if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.unprotectRtcp(packet) }
-    } ?: packet.takeIf { floor == null }
+    fun unprotectControl(packet: ByteArray): ByteArray? = synchronized(floors) {
+        floor?.let { if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.unprotectRtcp(packet) } } ?: packet.takeIf { floor == null }
+    }
+
+    /**
+     * TS 24.379 and TS 24.281 clause 7.2.5 with TS 33.180 clause 9.4.6: the user's CSK changed (a key download, clause
+     * 9.2.1.4, or the client's own upload in a service authorisation, TS 24.379 clause 7.2.2 step 3) while this call
+     * goes on: its floor or transmission control goes on under [next] (TS 33.180 clause 9.2.1.4: "use the new CSK for
+     * uplink signaling"), as the server re-keys its side. RFC 3711 section 3.4: each stream of the call, in either
+     * direction, keeps its SRTCP index and replay list under the new master key ([SecureStream.rekey]); a stream that
+     * starts later starts at index 0 under it. Only one floor key is held: packets in flight under the old MKI are
+     * dropped (as the Linux client's ProtectedCall::set_floor). A re-delivery of the same CSK-ID only updates its
+     * properties. Nothing changes for a call without protected floor control. False when nothing was re-keyed.
+     */
+    fun rekeyControl(next: KeyMessage): Boolean = synchronized(floors) {
+        val held = csk ?: return false
+        if (floor == null) return false
+        if (held.csbId == next.csbId) {
+            if (!held.key.contentEquals(next.key) || !held.random.contentEquals(next.random)) throw SrtpError("CSK ID collision")
+            csk = next
+            return false
+        }
+        // Derived first: a failure leaves the call's key and streams as they were.
+        val material = SrtpKeys.floorControl(next, mcvideo = mcvideo)
+        for (stream in floors.values) stream.rekey(material)
+        floor = material
+        csk = next
+        true
+    }
 
     /**
      * A group call under the group's GMK (TS 33.180 7.3, E.3.2), [gmk] carrying the GMK-ID: each sender's

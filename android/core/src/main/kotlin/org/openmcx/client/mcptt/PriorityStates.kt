@@ -15,6 +15,15 @@ package org.openmcx.client.mcptt
 //   MEPP  (G.10)  the emergency private priority state of a call: 1 no-emergency, 2 in-progress, 3 cancel-pending, 4 confirm-pending
 //   MEPC  (G.11)  the emergency private call state:               1 emergency-pc-capable, 2 emergency-pc-requested, 3 emergency-pc-granted
 //   MPEA  (G.12)  the private emergency alert state:              1 no-alert, 2 confirm-pending, 3 initiated, 4 cancel-pending
+//   MEAG  (G.15)  the emergency state of an ad hoc group:         1 no-emergency, 2 in-progress, 3 cancel-pending, 4 confirm-pending
+//   MEAGC (G.16)  the emergency ad hoc group call state:          1 emergency-gc-capable, 2 emergency-call-requested, 3 emergency-call-granted
+//   MIAG  (G.18)  the imminent peril state of an ad hoc group:    1 no-imminent-peril, 2 in-progress, 3 cancel-pending, 4 confirm-pending
+//   MIAGC (G.19)  the imminent peril ad hoc group call state:     1 imminent-peril-gc-capable, 2 requested, 3 granted
+//   AH-MEA (G.20) the ad hoc group emergency alert state:         1 no-adhoc-alert, 2 confirm-pending, 3 initiated, 4 cancel-pending
+// G.14 and G.17 are the controlling function's in-progress states of the ad hoc group ("true", "false"); MEAG and MIAG
+// are this client's view of them. An ad hoc group is new with each ad hoc call (§17.2.2.1.1 2xx step 4): the ad hoc
+// machines MEAG, MEAGC, MIAG and MIAGC are kept per call ([AdhocPriorityStates] on the Call; the Linux client keeps
+// them for its one call, client_rules.hpp); AH-MEA, of the user's one ad hoc alert, once ([GroupPriorityStore.adhocAlert]).
 // The group machines are kept per group (the Linux client keeps them for its one selected group, priority.cpp); MEGC,
 // MIGC and MEA, which annex G gives the client once, are kept per group too, as a client may be in a call on one group
 // while its alert is up on another. MES is the client's one state: transitions that set or clear it say so in [Step.mes].
@@ -93,6 +102,69 @@ enum class Mpea(override val label: String) : AnnexGState {
     override val machine get() = "MPEA"
     override val number get() = ordinal + 1
     override fun toString() = text
+}
+
+/** G.15: the MCPTT emergency ad hoc group state (the client's view of the ad hoc group's in-progress emergency state, G.14). */
+enum class Meag(override val label: String) : AnnexGState {
+    NO_EMERGENCY("no-emergency"), IN_PROGRESS("in-progress"), CANCEL_PENDING("cancel-pending"), CONFIRM_PENDING("confirm-pending");
+    override val machine get() = "MEAG"
+    override val number get() = ordinal + 1
+    override fun toString() = text
+}
+
+/** G.16: the MCPTT emergency ad hoc group call state. */
+enum class Meagc(override val label: String) : AnnexGState {
+    CAPABLE("emergency-gc-capable"), REQUESTED("emergency-call-requested"), GRANTED("emergency-call-granted");
+    override val machine get() = "MEAGC"
+    override val number get() = ordinal + 1
+    override fun toString() = text
+}
+
+/** G.18: the MCPTT imminent peril ad hoc group state (the client's view of G.17). */
+enum class Miag(override val label: String) : AnnexGState {
+    NO_IMMINENT_PERIL("no-imminent-peril"), IN_PROGRESS("in-progress"), CANCEL_PENDING("cancel-pending"), CONFIRM_PENDING("confirm-pending");
+    override val machine get() = "MIAG"
+    override val number get() = ordinal + 1
+    override fun toString() = text
+}
+
+/** G.19: the MCPTT imminent peril ad hoc group call state. */
+enum class Miagc(override val label: String) : AnnexGState {
+    CAPABLE("imminent-peril-gc-capable"), REQUESTED("imminent-peril-call-requested"), GRANTED("imminent-peril-call-granted");
+    override val machine get() = "MIAGC"
+    override val number get() = ordinal + 1
+    override fun toString() = text
+}
+
+/** G.20: the MCPTT ad hoc group emergency alert state. */
+enum class AhMea(override val label: String) : AnnexGState {
+    NO_ALERT("no-adhoc-alert"), CONFIRM_PENDING("adhoc-emergency-alert-confirm-pending"), INITIATED("adhoc-emergency-alert-initiated"),
+    CANCEL_PENDING("adhoc-emergency-alert-cancel-pending");
+    override val machine get() = "AH-MEA"
+    override val number get() = ordinal + 1
+    override fun toString() = text
+    /** The alert is outstanding (G.1: it keeps the MCPTT emergency state set): being raised or initiated (AH-MEA 2, 3). */
+    val outstanding: Boolean get() = this == CONFIRM_PENDING || this == INITIATED
+}
+
+/** The annex G states of one ad hoc group call and its ad hoc group (G.15, G.16, G.18, G.19). */
+data class AdhocPriorityStates(
+    val meag: Meag = Meag.NO_EMERGENCY,
+    val meagc: Meagc = Meagc.CAPABLE,
+    val miag: Miag = Miag.NO_IMMINENT_PERIL,
+    val miagc: Miagc = Miagc.CAPABLE,
+) {
+    /** The ad hoc group is in its in-progress emergency state, as this client sees it (MEAG 2, or MEAG 3 until released). */
+    val emergency: Boolean get() = meag == Meag.IN_PROGRESS || meag == Meag.CANCEL_PENDING
+    /** The same for imminent peril (MIAG 2, MIAG 3). */
+    val imminentPeril: Boolean get() = miag == Miag.IN_PROGRESS || miag == Miag.CANCEL_PENDING
+    fun names(): Map<String, String> = mapOf("meag" to meag.text, "meagc" to meagc.text, "miag" to miag.text, "miagc" to miagc.text)
+    companion object {
+        /** The states [after] changed from [before], as "MEAG 2: in-progress, MEAGC 3: emergency-call-granted"; empty if none. */
+        fun changes(before: AdhocPriorityStates, after: AdhocPriorityStates): String = listOfNotNull(
+            after.meag.takeIf { it != before.meag }, after.meagc.takeIf { it != before.meagc }, after.miag.takeIf { it != before.miag },
+            after.miagc.takeIf { it != before.miagc }).joinToString(", ")
+    }
 }
 
 /** The annex G states of one group (G.3, G.4, G.5, G.7, G.8). */
@@ -499,4 +571,182 @@ object PriorityTransitions {
         if (s.mepc != Mepc.REQUESTED) s else s.copy(mepc = Mepc.CAPABLE,
             mepp = if (s.mepp == Mepp.CONFIRM_PENDING) Mepp.NO_EMERGENCY else s.mepp,
             mpea = if (s.mpea == Mpea.CONFIRM_PENDING) Mpea.NO_ALERT else s.mpea)
+}
+
+/**
+ * The ad hoc group call transitions (TS 24.379 §6.2.8.1.21 to §6.2.8.1.27, §17.2.2.1.2 4), 5), annex G.15, G.16, G.18,
+ * G.19) and the ad hoc group emergency alert's (§12.1A.1.1 to §12.1A.1.3, annex G.20), one per clause item; no I/O.
+ * Checked item by item against the Linux client's (client_rules.hpp adhoc_priority_*, adhoc.cpp, incoming_calls.cpp).
+ */
+object AdhocPriorityTransitions {
+    // The calls: requests (§6.2.8.1.21, §6.2.8.1.25).
+
+    /**
+     * §6.2.8.1.21 (the INVITE or REFER of an emergency ad hoc group call, also one originated in the MCPTT emergency
+     * state, §17.2.2.1.1 15), §17.2.2.2.1 10)): 1) the MCPTT emergency state set; 3) "MEAGC 2: emergency-call-requested";
+     * 4) "MEAG 4: confirm-pending" (unconditionally, unlike §6.2.8.1.1 5) for a group: the ad hoc group is the call's).
+     */
+    fun emergencyRequested(s: AdhocPriorityStates): Step<AdhocPriorityStates> =
+        Step(s.copy(meagc = Meagc.REQUESTED, meag = Meag.CONFIRM_PENDING), mes = true)
+
+    /**
+     * §6.2.8.1.25 1): an imminent peril ad hoc group call request carries <imminentperil-ind> "true" and the
+     * Resource-Priority, and moves the states, only with "MIAGC 1" and the ad hoc group in "MEAG 1: no-emergency". A new
+     * ad hoc call's group is new, so it holds at the call's start (as the Linux client).
+     */
+    fun imminentIndicated(s: AdhocPriorityStates): Boolean = s.miagc == Miagc.CAPABLE && s.meag == Meag.NO_EMERGENCY
+
+    /** §6.2.8.1.25 1) b) "MIAGC 2: imminent-peril-call-requested", c) "MIAG 4: confirm-pending". */
+    fun imminentRequested(s: AdhocPriorityStates): AdhocPriorityStates =
+        if (!imminentIndicated(s)) s else s.copy(miagc = Miagc.REQUESTED, miag = Miag.CONFIRM_PENDING)
+
+    // The calls: the answers (§6.2.8.1.22, §6.2.8.1.23, §6.2.8.1.26).
+
+    /**
+     * §6.2.8.1.22 (a 2xx to the INVITE of a priority ad hoc group call, §17.2.2.1.1 2xx 6)): 1) with "MEAGC 2": a) "MEAG
+     * 2: in-progress", b) "MEAGC 3: emergency-call-granted", c) "MIAGC 1", "MIAG 1"; or 2) with "MIAGC 2": a) "MIAGC 3", b)
+     * "MIAG 2: in-progress".
+     */
+    fun granted(s: AdhocPriorityStates): AdhocPriorityStates = when {
+        s.meagc == Meagc.REQUESTED -> s.copy(meag = Meag.IN_PROGRESS, meagc = Meagc.GRANTED, miagc = Miagc.CAPABLE, miag = Miag.NO_IMMINENT_PERIL)
+        s.miagc == Miagc.REQUESTED -> s.copy(miagc = Miagc.GRANTED, miag = Miag.IN_PROGRESS)
+        else -> s
+    }
+
+    /**
+     * §6.2.8.1.23 (a 4xx, 5xx or 6xx to the INVITE or REFER of a priority ad hoc group call): 1) with "MEAGC 2": a)
+     * "MEAGC 1", b) "MEAG 4" -> "MEAG 1"; or 2) with "MIAGC 2": a) the confirm-pending MIAG -> "MIAG 1" (the clause writes
+     * "MIAG 1: confirm-pending": confirm-pending is MIAG 4, G.18, as the Linux client reads it), b) "MIAGC 1".
+     */
+    fun refused(s: AdhocPriorityStates): AdhocPriorityStates = when {
+        s.meagc == Meagc.REQUESTED -> s.copy(meagc = Meagc.CAPABLE, meag = if (s.meag == Meag.CONFIRM_PENDING) Meag.NO_EMERGENCY else s.meag)
+        s.miagc == Miagc.REQUESTED -> s.copy(miagc = Miagc.CAPABLE, miag = if (s.miag == Miag.CONFIRM_PENDING) Miag.NO_IMMINENT_PERIL else s.miag)
+        else -> s
+    }
+
+    /**
+     * §6.2.8.1.26: the participating function's re-INVITE in the pre-established session after this client's REFER for a
+     * priority ad hoc group call, with its <adhoc-emergency-ind> and <imminentperil-ind> (null: absent): 1) with "MEAGC
+     * 2": a) no <adhoc-emergency-ind> or "true", and no <imminentperil-ind>: i) "MEAG 2", ii) "MEAGC 3"; 2) with "MIAGC 2":
+     * a) <imminentperil-ind> "true" or absent: i) "MIAGC 3", ii) "MIAG 2"; or b) "false" with <adhoc-emergency-ind>
+     * "true": "MEAG 2" (the NOTE: the imminent peril request denied, the user takes part at the emergency level). In b)
+     * the clause leaves MIAGC and MIAG; they go back to "MIAGC 1" and (from "MIAG 4") "MIAG 1" as after a refusal
+     * (§6.2.8.1.23 2)), as the Linux client does, so that the release (§6.2.8.1.27) finds them as after a refusal.
+     */
+    fun preGranted(s: AdhocPriorityStates, adhocEmergency: Boolean?, imminent: Boolean?): AdhocPriorityStates {
+        var t = s
+        if (t.meagc == Meagc.REQUESTED && adhocEmergency != false && imminent == null) t = t.copy(meag = Meag.IN_PROGRESS, meagc = Meagc.GRANTED)
+        if (t.miagc == Miagc.REQUESTED) {
+            if (imminent != false) t = t.copy(miagc = Miagc.GRANTED, miag = Miag.IN_PROGRESS)
+            else if (adhocEmergency == true) t = t.copy(meag = Meag.IN_PROGRESS, miagc = Miagc.CAPABLE,
+                miag = if (t.miag == Miag.CONFIRM_PENDING) Miag.NO_IMMINENT_PERIL else t.miag)
+        }
+        return t
+    }
+
+    // The calls: the server's indications (§17.2.2.1.2, §17.2.2.2.2).
+
+    /**
+     * §17.2.2.1.2 (the INVITE inviting this client, and §17.2.2.2.2 its re-INVITE over the pre-established session; a
+     * re-INVITE in the call too: G.15 "Emergency adhoc group call request received (on behalf of another user)", G.18
+     * the same): 4) <adhoc-emergency-ind> "true": b) "MEAG 2: in-progress", c) "MIAGC 1", "MIAG 1"; 5) <imminentperil-ind>
+     * "true": b) "MIAG 2: in-progress" (not with 4): the emergency takes over, §6.2.8.1.22 1) c)). An indication "false"
+     * has no ad hoc clause; read as the group's (§10.1.1.2.1.6 3) c), d), 4) b), c)): G.15 "Emergency adhoc group call
+     * release request received from the MCPTT server" "MEAG 1", "MEAGC 3" -> "MEAGC 1"; "MIAG 1", "MIAGC 1".
+     */
+    fun indicated(s: AdhocPriorityStates, adhocEmergency: Boolean?, imminent: Boolean?): AdhocPriorityStates {
+        var t = s
+        if (adhocEmergency == true) t = t.copy(meag = Meag.IN_PROGRESS, miagc = Miagc.CAPABLE, miag = Miag.NO_IMMINENT_PERIL)
+        if (imminent == true && adhocEmergency != true) t = t.copy(miag = Miag.IN_PROGRESS)
+        if (adhocEmergency == false) t = t.copy(meag = Meag.NO_EMERGENCY, meagc = if (t.meagc == Meagc.GRANTED) Meagc.CAPABLE else t.meagc)
+        if (imminent == false) t = t.copy(miag = Miag.NO_IMMINENT_PERIL, miagc = if (t.miagc == Miagc.GRANTED) Miagc.CAPABLE else t.miagc)
+        return t
+    }
+
+    // The calls: release (§6.2.8.1.27; §17.2.3, §17.2.4).
+
+    /**
+     * G.15 "MEAG 3: cancel-pending": "Emergency adhoc group call release request sent by authorized user", the
+     * originator's release of its ad hoc call for all (§17.2.3.1.1, §17.2.3.2.1); G.18 "MIAG 3" the same for imminent
+     * peril. Only from the in-progress states.
+     */
+    fun releaseRequested(s: AdhocPriorityStates): AdhocPriorityStates = s.copy(
+        meag = if (s.meag == Meag.IN_PROGRESS) Meag.CANCEL_PENDING else s.meag,
+        miag = if (s.miag == Miag.IN_PROGRESS) Miag.CANCEL_PENDING else s.miag)
+
+    /** How an ad hoc call ended, for [released]: left (or failed), released by the server, released by this user for all. */
+    enum class Release { LEFT, BY_SERVER, BY_INITIATOR }
+
+    /**
+     * §6.2.8.1.27 (the release of a priority ad hoc group call in progress or being established, by either side, on
+     * demand or over the pre-established session, §17.2.3, §17.2.4; TS 24.380 §9.2.2): 1) "MEAGC 2": a) "MEAGC 1", b) the
+     * confirm-pending MEAG -> "MEAG 1" (written "MEAG 3: confirm-pending": confirm-pending is MEAG 4, G.15); 2) "MIAGC
+     * 2": a) "MIAGC 1", b) the confirm-pending MIAG (written "MIAG 3") -> "MIAG 1"; 3) the granted emergency call (written
+     * "MEAGC 2: emergency-call-granted": granted is MEAGC 3, G.16): a) "MEAG 1", b) "MEAGC 1"; 4) the granted imminent
+     * peril call (written "MIAGC 2"; MIAGC 3, G.19): a) "MIAG 1", b) "MIAGC 1". The same readings as the Linux client.
+     * Then the ad hoc group's release ([how] not LEFT): G.15 "MEAG 1" on the "release request received from the MCPTT
+     * server" or the "release response (success) in response to initiator's request", G.18 "MIAG 1" the same. G.1: "MCPTT
+     * emergency adhoc group call cancelled by initiator" clears the MCPTT emergency state (its "if there is no
+     * outstanding MCPTT adhoc emergency alert" is the store's, GroupPriorityStore.applyEmergencyState): this user's
+     * release for all of the emergency ad hoc call it was granted.
+     */
+    fun released(s: AdhocPriorityStates, how: Release = Release.LEFT): Step<AdhocPriorityStates> {
+        var t = s
+        if (t.meagc == Meagc.REQUESTED) t = t.copy(meagc = Meagc.CAPABLE, meag = if (t.meag == Meag.CONFIRM_PENDING) Meag.NO_EMERGENCY else t.meag)
+        if (t.miagc == Miagc.REQUESTED) t = t.copy(miagc = Miagc.CAPABLE, miag = if (t.miag == Miag.CONFIRM_PENDING) Miag.NO_IMMINENT_PERIL else t.miag)
+        if (t.meagc == Meagc.GRANTED) t = t.copy(meag = Meag.NO_EMERGENCY, meagc = Meagc.CAPABLE)
+        if (t.miagc == Miagc.GRANTED) t = t.copy(miag = Miag.NO_IMMINENT_PERIL, miagc = Miagc.CAPABLE)
+        if (how != Release.LEFT) t = t.copy(meag = Meag.NO_EMERGENCY, miag = Miag.NO_IMMINENT_PERIL)
+        return Step(t, mes = if (how == Release.BY_INITIATOR && s.meagc == Meagc.GRANTED) false else null)
+    }
+
+    // The ad hoc group emergency alert (§12.1A.1.1, §12.1A.1.2, §12.1A.1.3).
+
+    /** §12.1A.1.1 6) the MCPTT emergency state set ("may"), 7) "AH-MEA 2: adhoc-emergency-alert-confirm-pending" ("may"). */
+    fun alertRequested(s: AhMea): Step<AhMea> = Step(AhMea.CONFIRM_PENDING, mes = true)
+
+    /**
+     * §12.1A.1.1: a 2xx 1) "AH-MEA 2" -> "AH-MEA 3: adhoc-emergency-alert-initiated"; a 4xx, 5xx or 6xx "AH-MEA 1:
+     * no-adhoc-alert", the MCPTT emergency state left set (NOTE 5).
+     */
+    fun alertAnswered(s: AhMea, status: Int): AhMea = when {
+        status in 200..299 -> if (s == AhMea.CONFIRM_PENDING) AhMea.INITIATED else s
+        status >= 300 -> AhMea.NO_ALERT
+        else -> s
+    }
+
+    /**
+     * §12.1A.1.2 4) f), 7): the cancellation of this user's own alert (no <originated-by>) "AH-MEA 4:
+     * adhoc-emergency-alert-cancel-pending" (G.20: the MCPTT emergency state "is clear"; G.1 clears it with the
+     * initiator's cancellation). Another user's alert cancelled (with <originated-by>) leaves this user's state.
+     */
+    fun alertCancelRequested(s: AhMea): Step<AhMea> = Step(AhMea.CANCEL_PENDING, mes = false)
+
+    /**
+     * The controlling function's receipt (<adhoc-alert-ind-rcvd> "true" with this client's <mcptt-client-id>): of the
+     * cancellation (§12.1A.1.2), the request without <originated-by>: 1) <adhoc-alert-ind> "false" with "AH-MEA 4": a)
+     * "AH-MEA 1", b) the MCPTT emergency state cleared; 2) "true" with "AH-MEA 4": "AH-MEA 3" (G.20: the state then "is
+     * set"); of the alert (§12.1A.3.1 3) e), as the Linux client): "true" with "AH-MEA 2": "AH-MEA 3".
+     */
+    fun alertReceipt(s: AhMea, alert: Boolean): Step<AhMea> = when {
+        s == AhMea.CANCEL_PENDING && !alert -> Step(AhMea.NO_ALERT, mes = false)
+        s == AhMea.CANCEL_PENDING -> Step(AhMea.INITIATED, mes = true)
+        s == AhMea.CONFIRM_PENDING && alert -> Step(AhMea.INITIATED)
+        else -> Step(s)
+    }
+
+    /**
+     * §12.1A.1.2 (4xx, 5xx or 6xx to the cancellation, the request without <originated-by>): with "AH-MEA 4", 1) the
+     * response's <adhoc-alert-ind> "true" or 2) none: "AH-MEA 3: adhoc-emergency-alert-initiated" (G.20: the MCPTT
+     * emergency state then set again). [alert]: the response's <adhoc-alert-ind> (null: none).
+     */
+    fun alertCancelRefused(s: AhMea, alert: Boolean?): Step<AhMea> =
+        if (s == AhMea.CANCEL_PENDING && alert != false) Step(AhMea.INITIATED, mes = true) else Step(s)
+
+    /**
+     * §12.1A.1.3 2) b): a cancellation notice whose <originated-by> is this user (its alert cancelled by an authorised
+     * user, NOTE 2): "AH-MEA 1: no-adhoc-alert"; G.1 "MCPTT adhoc emergency alert cancelled (by authorised-user)" clears
+     * the MCPTT emergency state.
+     */
+    fun alertCancelledByOther(s: AhMea): Step<AhMea> = Step(AhMea.NO_ALERT, mes = if (s == AhMea.NO_ALERT) null else false)
 }

@@ -216,7 +216,8 @@ class DebugControl(private val context: Context) {
         //   remote-group-call <remote ID> <group> [silent] [priority=<namespace.value>]
         //   transfer <MCPTT ID> [fa] | forward <MCPTT ID> [fa] | call-services
         //   remote-select <MCPTT ID> <group> (the remote change of a selected group, §10.1.4.2.1)
-        //   transfer <MCPTT ID> announced|complete|cancel (the announced transfer, §11.1.8.2.3)
+        //   transfer <MCPTT ID> announced|complete|cancel (the announced transfer, §11.1.8.2.3; to a user this client is
+        //   already in a call with, step 3), by re-INVITE)
         "callback" -> resultJson(mcptt().services.requestCallBack(args[0], args.getOrNull(1) ?: "normal"))
         "callback-cancel" -> resultJson(mcptt().services.cancelCallBack(args.single()))
         "callback-fulfil" -> callJson(mcptt().services.fulfilCallBack(args.single()))
@@ -541,6 +542,8 @@ class DebugControl(private val context: Context) {
         "video-pck-kms" -> { mcvideo().mislabelNextPckKms = args[0]; "next PCK's receiver KMS ${args[0]}" }
         "keys" -> JSONObject().put("kms", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.kms?.kmsUri)
             .put("csk_id", Engine.client?.cskOf(org.openmcx.client.body.McService.MCPTT)?.csbId)
+            // TS 33.180 annex E.6.10: the CSK's Expiry time (Unix seconds, 0: none), for the CSK renewal scenario.
+            .put("csk_expiry", Engine.client?.cskOf(org.openmcx.client.body.McService.MCPTT)?.properties?.expiry ?: 0)
             .put("identity", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.identity)
             .put("group_keys", JSONObject(mcptt().groupKeyIds))
             .put("signed_kms_exchange", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.signedExchange)
@@ -548,6 +551,7 @@ class DebugControl(private val context: Context) {
             .put("xml_protection", xmlProtectionJson())
             .put("mcdata_protection", mcdataProtectionJson())
         "video-keys" -> JSONObject().put("kms", Engine.client?.videoKeys?.kms?.kmsUri).put("csk_id", Engine.client?.videoCsk?.csbId)
+            .put("csk_expiry", Engine.client?.videoCsk?.properties?.expiry ?: 0)
             .put("identity", Engine.client?.videoKeys?.identity).put("group_keys", JSONObject(mcvideo().groupKeyIds))
         "video-push" -> videoJson(mcvideo().push(Engine.mcvideoId(args[0])))
         "video-pull" -> videoJson(mcvideo().pull(Engine.mcvideoId(args[0])))
@@ -608,7 +612,9 @@ class DebugControl(private val context: Context) {
             val document = client.serviceProtection[name]
             services.put(name, JSONObject()
                 .put("confidentiality", document?.first ?: JSONObject.NULL).put("integrity", document?.second ?: JSONObject.NULL)
-                .put("csk_id", client.cskOf(service)?.csbId ?: JSONObject.NULL))
+                .put("csk_id", client.cskOf(service)?.csbId ?: JSONObject.NULL)
+                .put("csk_expiry", client.cskOf(service)?.properties?.expiry ?: 0)
+                .put("replaced_csk_id", client.replacedCskOf(service)?.csbId ?: JSONObject.NULL))
         }
         return JSONObject().put("services", services).put("encrypted", p.xmlEncrypted.get()).put("decrypted", p.xmlDecrypted.get())
             .put("signed", p.xmlSigned.get()).put("verified", p.xmlVerified.get()).put("refused", p.xmlRefused.get())
@@ -1005,6 +1011,9 @@ class DebugControl(private val context: Context) {
                     .mapValues { it.value.states.mea.text }) }))
             .put("emergency_state", JSONObject(Engine.alertHandlers.filter { it.service != org.openmcx.client.location.LocationService.MCVIDEO }
                 .associate { h -> h.service.lower to h.inEmergencyState() }))
+            // TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state ("AH-MEA 3: adhoc-emergency-alert-initiated").
+            .put("adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
             .put("events", JSONArray(Engine.alertHandlers.flatMap { h -> h.events.toList() }))
     }
 
@@ -1066,6 +1075,7 @@ class DebugControl(private val context: Context) {
         val service = Engine.mcptt ?: return JSONObject.NULL
         val group = call.groupId?.takeIf { call.type == org.openmcx.client.mcptt.CallType.PREARRANGED || call.type == org.openmcx.client.mcptt.CallType.CHAT }
         if (call.type == org.openmcx.client.mcptt.CallType.PRIVATE) return JSONObject(call.privateStates.names())
+        if (call.type == org.openmcx.client.mcptt.CallType.ADHOC) return JSONObject(call.adhocStates.names())
         return group?.let { JSONObject(service.groupStore.of(it).names()) } ?: JSONObject.NULL
     }
 
@@ -1074,7 +1084,8 @@ class DebugControl(private val context: Context) {
         .put("peer", call.peer).put("group", call.groupId).put("state", call.state).put("reason", call.releaseReason)
         .put("floor", call.media?.let { if (it.isStarted) it.floor.state.value.name else null })
         .put("floor_control", call.floorControl).put("muted", call.media?.muted == true).put("priority", call.priority)
-        // TS 24.379 annex G: the priority states of the call's group (G.3 to G.8) or of the private call (G.10 to G.12).
+        // TS 24.379 annex G: the priority states of the call's group (G.3 to G.8), of the private call (G.10 to G.12) or
+        // of the ad hoc call (G.15, G.16, G.18, G.19).
         .put("annex_g", annexG(call))
         .put("calling_alias", call.callingAlias).put("called_alias", call.calledAlias)
         .put("talker", call.media?.let { if (it.isStarted) it.floor.talker else null })
@@ -1089,6 +1100,8 @@ class DebugControl(private val context: Context) {
         .put("ambient_type", call.ambientType ?: JSONObject.NULL).put("ambient_role", call.ambientRole ?: JSONObject.NULL)
         .put("hidden", call.hidden).put("may_release", call.mayRelease).put("service", call.service ?: JSONObject.NULL)
         .put("answer_mode", call.answerMode ?: JSONObject.NULL).put("forwarding_sequence", call.forwardingSequence)
+        // RFC 5359 §2.1: put on hold by this user (an announced transfer, TS 24.379 §11.1.8.2.3 1)).
+        .put("held", call.held)
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)
@@ -1114,7 +1127,7 @@ class DebugControl(private val context: Context) {
             .put("alert_cancel_pending", JSONArray(Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
                 ?.alertCancelPending().orEmpty().toList()))
             .put("announced_transfer", st.announced?.let { a -> JSONObject().put("transferred", a.transferred).put("target", a.target)
-                .put("state", a.state).put("replaces", a.replaces ?: JSONObject.NULL) } ?: JSONObject.NULL)
+                .put("state", a.state).put("replaces", a.replaces ?: JSONObject.NULL).put("existing", a.existing) } ?: JSONObject.NULL)
             .put("group_states", JSONObject(Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }?.groupStates?.value?.mapValues { (_, g) ->
                 JSONObject().put("emergency", g.emergency).put("imminent_peril", g.imminentPeril).put("by", g.by ?: JSONObject.NULL)
                     // TS 24.379 annex G.3, G.4, G.7, G.8: the group's states by their names ("MEG 2: in-progress").

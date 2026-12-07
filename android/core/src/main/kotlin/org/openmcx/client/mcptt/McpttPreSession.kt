@@ -331,7 +331,15 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val (type, body) = Multipart.encode(listOf(Part(ResourceLists.CONTENT_TYPE, list.toByteArray(), listOf("Content-ID" to "<$contentId>"))))
         request.headers.add("Content-Type", type)
         event("call ${c.id}: REFER to ${targets.joinToString()} (${info.sessionType})")
-        return refer(c, SipRequest("REFER", request.uri, request.headers, body)).first
+        val (connect, response) = refer(c, SipRequest("REFER", request.uri, request.headers, body))
+        // TS 24.379 §11.1.8.2.3 2) b): the target's dialog, when the answer to a call announcing a transfer names it. Over
+        // the session the client gets no 200 (OK) of the target's: only a <replaces-header-value> in the REFER's 2xx
+        // counts; without one the announced transfer goes on by 2) d).
+        if (info.service["transfer-announced-ind"] == "true")
+            c.transferReplaces = runCatching { Multipart.parse(response.contentType, response.body) }.getOrDefault(emptyList())
+                .firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }
+                ?.let { runCatching { McpttInfo.parse(it.text) }.getOrNull() }?.service?.get("replaces-header-value")
+        return connect
     }
 
     /**
@@ -525,6 +533,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 if (w != null) { pending = null; w.complete(null) }
                 else if (c != null) {
                     call = null
+                    // §17.2.2.2.1 "On call release by interaction with the media plane" (TS 24.380 §9.2.2): an ad hoc group call
+                    // released by the server (G.15, G.18: the release request received), then §6.2.8.1.27.
+                    if (c.type == CallType.ADHOC && c.adhocRelease == AdhocPriorityTransitions.Release.LEFT)
+                        c.adhocRelease = AdhocPriorityTransitions.Release.BY_SERVER
                     // §11.1.6.2.2.5: an ambient listening call the INFO of §11.1.6.2.2.4 announced ends with its reason.
                     svc.release(c, c.terminating?.let { "released by the server (Disconnect): $it" } ?: "released by the server (Disconnect)")
                 }
@@ -612,7 +624,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             // an imminent peril one; the answer is the session's media.
             svc.notePreSessionPriority(c, info)
             if (c.type == CallType.ADHOC && c.priority != "normal") event("call ${c.id}: ${c.priority} ad hoc call granted (§6.2.8.1.26)")
-            tx.respond(200, body = answer(offer, (c.media?.local ?: local!!)).toByteArray(), contentType = "application/sdp",
+            // §11.1.1.2.1.3 5A) (as the Linux client, over the session too): a re-INVITE with <transfer-announced-ind>
+            // "true" (§11.1.8.2.3 3) a)) in this client's private call has the 200 (OK) name the session's dialog.
+            val (type, body) = namedAnswer(answer(offer, (c.media?.local ?: local!!)), info.takeIf { c.type == CallType.PRIVATE }, d)
+            tx.respond(200, body = body, contentType = type,
                 extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
             return true
         }
@@ -658,6 +673,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         c.dialog = dialog
         c.broadcast = info.broadcast == true
         c.incoming = tx
+        // §17.2.2.2.2 with §17.2.2.1.2 4), 5): an ad hoc call's <adhoc-emergency-ind> or <imminentperil-ind> (MEAG, MIAG).
+        svc.notePriority(c, info, quiet = true)
         call = c
         calls++
         svc._calls.value = svc._calls.value + c
@@ -687,7 +704,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         c.media = m
         val waiting = CompletableDeferred<McpcMessage?>()
         pending = waiting
-        tx.respond(200, body = answer(offer, callLocal).toByteArray(), contentType = "application/sdp",
+        // §11.1.1.2.2.2 with §6.2.3.2.1 (manual commencement) and §6.2.3.1.1 7a): a call announcing a transfer
+        // (<transfer-announced-ind>) has the 200 (OK) name the session's dialog, in which it was offered.
+        val (answerType, answerBody) = namedAnswer(answer(offer, callLocal), info.takeIf { type == CallType.PRIVATE }, c.dialog!!)
+        tx.respond(200, body = answerBody, contentType = answerType,
             extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
         // §11.1.5.2.3: the 200 (OK) to a private call from the user this user asked to call back fulfils the request.
         if (type == CallType.PRIVATE && info.sessionType != CallType.AMBIENT) info.callingUserId?.let { svc.services.calledBy(it) }
@@ -696,6 +716,19 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val connect = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { waiting.await() }
         if (connect == null) { free(c); svc.release(c, "no Connect after the answer"); return }
         startCall(c, if (offer.noFloorControl) connect.copy(controlChannel = 0) else connect, implicitOffered = false, media = m)
+    }
+
+    /**
+     * TS 24.379 §6.2.3.1.1 7a), §11.1.1.2.1.3 5A): the 200 (OK) to a request in the session's dialog [d] whose [info]
+     * has <transfer-announced-ind> "true" is multipart, with the <replaces-header-value> naming that dialog: its Call-ID,
+     * the from-tag of the request (the participating function's) and this client's tag (annex F.1.3 ad)); any other
+     * answer is the SDP alone.
+     */
+    private fun namedAnswer(sdp: String, info: McpttInfo?, d: Dialog): Pair<String, ByteArray> {
+        if (info?.service?.get("transfer-announced-ind") != "true") return "application/sdp" to sdp.toByteArray()
+        val named = McpttInfo(service = mapOf("replaces-header-value" to PrivateServiceRules.replacesHeaderValue(d.callId, d.remoteTag, d.localTag)))
+        event("the answer names the session's dialog for an announced transfer")
+        return Multipart.encode(listOf(Part("application/sdp", sdp.toByteArray()), Part(McpttInfo.CONTENT_TYPE, named.encode().toByteArray())))
     }
 
     /**
@@ -853,16 +886,16 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 internal object PreSessionEntries {
     /**
      * TS 24.379 §10.1.2.2.2.1 step 3 a-b (a group call: the two Accept-Contact), §11.1.1.2.2.1 step 8 a-b (a private
-     * call: Answer-Mode, or Priv-Answer-Mode for a forced or a service call), §11.1.6.2.2.1 (ambient listening:
-     * Priv-Answer-Mode "Auto").
+     * call: Answer-Mode, or Priv-Answer-Mode for a forced or a service call; 8) b1) the Replaces of a transferred user's
+     * call naming the target's dialog, [replaces]), §11.1.6.2.2.1 (ambient listening: Priv-Answer-Mode "Auto").
      */
-    fun headers(type: CallType, privAnswerMode: String?, commencement: Commencement?): List<Pair<String, String>> =
+    fun headers(type: CallType, privAnswerMode: String?, commencement: Commencement?, replaces: String? = null): List<Pair<String, String>> =
         if (type == CallType.PRIVATE) listOfNotNull(when {
             privAnswerMode != null -> "Priv-Answer-Mode" to privAnswerMode
             commencement == Commencement.MANUAL -> "Answer-Mode" to "Manual"
             commencement == Commencement.FORCED -> "Priv-Answer-Mode" to "Auto"
             commencement == Commencement.AUTOMATIC -> "Answer-Mode" to "Auto"
             else -> null
-        }) else listOf("Accept-Contact" to "*;+g.3gpp.mcptt;require;explicit",
+        }, replaces?.let { "Replaces" to it }) else listOf("Accept-Contact" to "*;+g.3gpp.mcptt;require;explicit",
             "Accept-Contact" to "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCPTT)}\";require;explicit")
 }

@@ -410,7 +410,7 @@ void Client::mcvideo_result(const std::string &action, const SipResponse &respon
 // 7.2.1: the mcvideo-info (and the CSK upload) in a REGISTER of its own, which the SIP core passes to the MCVideo
 // server in a third-party REGISTER (clause 7.3.2); a REGISTER while authorised renews the authorisation. The test
 // aid stays a PUBLISH.
-void Client::mcvideo_authorize(const std::string &token) {
+void Client::mcvideo_authorize(const std::string &token, std::uint64_t csk_outlive_unix) {
   if (!mcvideo_enabled() || token_.empty() || logged_off_) return;
   const bool by_register = authorise_by_register() && token.empty();
   McpttInfo info;
@@ -425,21 +425,26 @@ void Client::mcvideo_authorize(const std::string &token) {
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
   // TS 24.281 clause 7.2.2 6): the current answer mode and the selected user profile's index (clause 7.2.3 4)).
   if (!by_register) parts.push_back({"application/poc-settings+xml", mcvideo_poc_settings()});
-  // TS 33.180 clause 5.4 (TS 24.281 clause 4.7): the CSK in a new authorisation only, a new one after an ended
-  // authorisation; a renewal carries none, the server holding it.
-  if (!refresh && token.empty() && mcvideo_keys_ && mcvideo_csk_upload_.empty() && mcvideo_csk_) {
-    auto [video_csk, video_upload] = mcvideo_keys_->make_csk(mcvideo_service_uri());
-    mcvideo_protection_.set_floor(video_csk);
+  // TS 24.281 clause 7.2.2 step 3 and clause 7.2.1 (TS 33.180 clauses 5.4 and 9.2.1.2, TS 24.281 clause 4.7): each
+  // service authorisation, a renewal with the renewed access token as well, carries a new CSK (as the MCPTT client's,
+  // new_csk_upload); the one it replaces is still accepted for received XML until the server answers.
+  if (token.empty() && mcvideo_keys_ && mcvideo_csk_upload_.empty() && mcvideo_csk_) {
+    auto [video_csk, video_upload] = mcvideo_keys_->make_csk(mcvideo_service_uri(), csk_outlive_unix);
+    if (refresh) mcvideo_csk_replaced_ = mcvideo_csk_;
+    mcvideo_protection_.set_floor(video_csk, mcvideo_floor_streams());
     mcvideo_csk_upload_ = std::move(video_upload);
     mcvideo_csk_ = video_csk;
     status_["mcvideo_csk_id"] = video_csk.csb_id;
   }
-  const bool uploading = !refresh && !mcvideo_csk_upload_.empty();
+  const bool uploading = !mcvideo_csk_upload_.empty();
   if (uploading) parts.push_back({"application/mikey", mcvideo_csk_upload_});
   if (token.empty()) ++mcvideo_authorization_retry_.generation;
   auto answered = [this, probe = !token.empty(), refresh, uploading, by_register](const SipResponse &response) {
     mcvideo_result("authorize", response);
     if (probe) return; // the real authorisation stays as it was
+    // An upload is answered: the next authorisation makes a new CSK (an I_MESSAGE is accepted once).
+    if (uploading) mcvideo_csk_upload_.clear();
+    mcvideo_csk_replaced_.reset();
     if (response.status_code != 200) {
       // TS 24.281 clause 7.2.2: not authorised, and so not affiliated.
       mcvideo_authorized_ = mcvideo_affiliated_ = false;
@@ -466,7 +471,6 @@ void Client::mcvideo_authorize(const std::string &token) {
     }
     mcvideo_auth_etag_ = get_header(response.headers, "SIP-ETag");
     mcvideo_authorization_retry_.attempts = 0;
-    if (uploading) mcvideo_csk_upload_.clear();
     // A refresh (the renewed access token) changes nothing else: no new log-on, subscriptions or affiliation.
     if (refresh && mcvideo_authorized_) {
       event("mcvideo_service_authorization_renewed");

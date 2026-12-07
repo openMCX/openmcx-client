@@ -28,7 +28,12 @@ import org.openmcx.client.media.AudioSource
 import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
+import org.openmcx.client.mcptt.AdhocPriorityStates
 import org.openmcx.client.mcptt.CallType
+import org.openmcx.client.mcptt.Meag
+import org.openmcx.client.mcptt.Meagc
+import org.openmcx.client.mcptt.Miag
+import org.openmcx.client.mcptt.Miagc
 import org.openmcx.client.mcptt.GroupPriorityStates
 import org.openmcx.client.mcptt.Mea
 import org.openmcx.client.mcptt.Meg
@@ -714,7 +719,97 @@ class McpttCallTypesTest {
         fromCore(lab.core, "INVITE", "ahe1", body, listOf("Answer-Mode" to "Auto"))
         waitFor("answered") { lab.core.answers.any { it.status == 200 } || lab.service.calls.value.isNotEmpty() }
         waitFor("the call") { lab.service.calls.value.any { it.groupId == adhoc } }
-        assertEquals("emergency", lab.service.calls.value.single { it.groupId == adhoc }.priority)
+        val call = lab.service.calls.value.single { it.groupId == adhoc }
+        assertEquals("emergency", call.priority)
+        // §17.2.2.1.2 4) b), c): "MEAG 2: in-progress" ("on behalf of another user", G.15), "MIAGC 1", "MIAG 1".
+        assertEquals(AdhocPriorityStates(meag = Meag.IN_PROGRESS), call.adhocStates)
+        // §17.2.3.1.2 with §6.2.8.1.27 and G.15: the server's release ends the ad hoc group's emergency ("MEAG 1").
+        waitFor("established") { call.state == "established" }
+        fromCore(lab.core, "BYE", "ahe1", null, toTag = lab.core.answers.last { it.status == 200 }.to.tag)
+        waitFor("released") { call.state == "released" }
+        assertEquals(AdhocPriorityStates(), call.adhocStates)
+        lab.client.stop()
+    }
+
+    /** The user profile of the priority ad hoc rights (§6.2.8.1.24): <allow-emergency-adhoc-group-call>, <allow-imminent-peril-adhoc-group-call>. */
+    private fun adhocPriorityProfile(allowed: Boolean) = org.openmcx.client.documents.UserProfile.parse(
+        "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" xmlns:cp=\"urn:ietf:params:xml:ns:common-policy\" " +
+            "XUI-URI=\"$alice\" user-profile-index=\"1\"><Common index=\"1\"/><cp:ruleset><cp:rule id=\"r\"><cp:actions>" +
+            "<allow-emergency-adhoc-group-call>$allowed</allow-emergency-adhoc-group-call><allow-imminent-peril-adhoc-group-call>$allowed" +
+            "</allow-imminent-peril-adhoc-group-call></cp:actions></cp:rule></cp:ruleset></mcptt-user-profile>")
+
+    /**
+     * TS 24.379 annex G.15, G.16 with §6.2.8.1.21, §6.2.8.1.22 and §6.2.8.1.27 (on demand, §17.2.2.1.1 15), 2xx 6),
+     * §17.2.3.1.1): the emergency ad hoc call's INVITE carries <adhoc-emergency-ind> and the emergency Resource-Priority,
+     * sets the MCPTT emergency state, "MEAGC 2" and "MEAG 4"; its 2xx "MEAGC 3", "MEAG 2"; the originator's release for
+     * all "MEAG 3" as the BYE goes, then "MEAG 1", "MEAGC 1" and the MCPTT emergency state cleared (G.1: "MCPTT emergency
+     * adhoc group call cancelled by initiator"). A priority re-INVITE is refused here: §17.2 has none for an ad hoc call.
+     */
+    @Test
+    fun emergencyAdhocCallStates() = runBlocking {
+        val adhoc = "sip:adhoc-2@mcx.test"
+        // The call's states as each request reaches the core.
+        val seen = CopyOnWriteArrayList<Pair<String, AdhocPriorityStates>>()
+        var started: Lab? = null
+        val lab = start(answer = { r -> started?.service?.calls?.value?.firstOrNull()?.let { seen += r.method to it.adhocStates }
+            ok(r, McpttInfo(sessionType = "adhoc", callingGroupId = adhoc)) })
+        started = lab
+        lab.client.serviceResourcePriorities = priorities
+        val call = lab.service.adhocCall(listOf(bob, carol), priority = "emergency")
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        assertEquals(true, info(invite).adhocEmergency)
+        assertNull(info(invite).emergency)
+        assertEquals("mcpttp.15", invite.headers["Resource-Priority"])
+        assertEquals(AdhocPriorityStates(meag = Meag.CONFIRM_PENDING, meagc = Meagc.REQUESTED), seen.first { it.first == "INVITE" }.second)
+        assertEquals(AdhocPriorityStates(meag = Meag.IN_PROGRESS, meagc = Meagc.GRANTED), call.adhocStates)
+        assertTrue(lab.service.groupStore.emergencyState.value)
+        val refused = runCatching { lab.service.setPriority(emergency = true, enabled = false, call = call) }.exceptionOrNull()
+        assertTrue("$refused", refused is CallError)
+        assertEquals(1, lab.core.requests.count { it.method == "INVITE" })
+        lab.service.hangup(call)
+        assertEquals("SIP;cause=200;text=\"User requested release\"", lab.core.requests.last { it.method == "BYE" }.headers["Reason"])
+        assertEquals(AdhocPriorityStates(meag = Meag.CANCEL_PENDING, meagc = Meagc.GRANTED), seen.first { it.first == "BYE" }.second)
+        assertEquals(AdhocPriorityStates(), call.adhocStates)
+        assertFalse(lab.service.groupStore.emergencyState.value)
+        lab.client.stop()
+    }
+
+    /**
+     * §6.2.8.1.25 and §6.2.8.1.23 (§17.2.2.1.1 4xx 2)): a refused imminent peril ad hoc call goes back to "MIAGC 1", "MIAG
+     * 1"; one left after its grant (§17.2.4.1.1, §6.2.8.1.27 4)) too. §17.2.2.1.1 15): in the MCPTT emergency state, with
+     * the right, a normal ad hoc call is an emergency one; without the right it stays normal.
+     */
+    @Test
+    fun imminentPerilAdhocCallStatesAndTheEmergencyState() = runBlocking {
+        val adhoc = "sip:adhoc-3@mcx.test"
+        var refuse = true
+        val lab = start(statusFor = { r -> if (r.method == "INVITE" && r.to.tag == null && refuse) 403 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "adhoc", callingGroupId = adhoc)) })
+        lab.client.serviceResourcePriorities = priorities
+        assertTrue(runCatching { lab.service.adhocCall(listOf(bob), priority = "imminent") }.isFailure)
+        assertEquals(true, info(lab.core.requests.last { it.method == "INVITE" }).imminentPeril)
+        val failed = lab.service.history.last()
+        assertEquals(AdhocPriorityStates(), failed.adhocStates)
+        refuse = false
+        val call = lab.service.adhocCall(listOf(bob), priority = "imminent")
+        assertEquals(AdhocPriorityStates(miag = Miag.IN_PROGRESS, miagc = Miagc.GRANTED), call.adhocStates)
+        assertFalse(lab.service.groupStore.emergencyState.value)
+        lab.service.hangup(call, releaseAll = false)
+        assertEquals(AdhocPriorityStates(), call.adhocStates)
+        // The MCPTT emergency state set (by an alert, say): the next ad hoc call is an emergency one, with the right.
+        lab.service.groupStore.applyEmergencyState(true)
+        lab.client.profile = adhocPriorityProfile(false)
+        val plain = lab.service.adhocCall(listOf(bob))
+        assertNull(info(lab.core.requests.last { it.method == "INVITE" }).adhocEmergency)
+        lab.service.hangup(plain, releaseAll = false)
+        lab.client.profile = adhocPriorityProfile(true)
+        val emergency = lab.service.adhocCall(listOf(bob))
+        assertEquals(true, info(lab.core.requests.last { it.method == "INVITE" }).adhocEmergency)
+        assertEquals("emergency", emergency.priority)
+        assertEquals(Meagc.GRANTED, emergency.adhocStates.meagc)
+        // Left, not released: the MCPTT emergency state stays (G.1 clears it with the initiator's cancellation only).
+        lab.service.hangup(emergency, releaseAll = false)
+        assertTrue(lab.service.groupStore.emergencyState.value)
         lab.client.stop()
     }
 

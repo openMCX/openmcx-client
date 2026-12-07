@@ -234,8 +234,14 @@ def private_services(site: dict, generated: Path) -> None:
                 the answer mode in Priv-Answer-Mode, §11.1.1.2.1.1 14A a)) and may be listened to by its own request
                 (local-init); client-c takes calls from anyone (a transfer target) and is forwarded to client-b when it
                 does not answer in 4 s (§6.3.2.5); "offline", never registered, is forwarded to client-b at once
-                (§11.1.1.3.2 step 6). client-c's immediate forwarding of the fixture is dropped, else no call reaches it."""
+                (§11.1.1.3.2 step 6). client-c's immediate forwarding of the fixture is replaced, else no call reaches it."""
     ids = {r: json.loads((generated / f"{r}.json").read_text())["mcptt"]["user_id"] for r in CLIENTS}
+
+    def no_answer_forwarding(target: str) -> dict:
+        """Forwarding on no answer to target, in the call forwarding settings of the MCPTT user profile (TS 24.484
+        §8.3.2.7) as the server's site file gives them; replaces the fixture's own condition and target."""
+        return dict(allow_forwarding=True, forwarding_on=True, forwarding_condition="no-answer", forwarding_target=target)
+
     offline = next((u["mcptt_id"] for u in site["users"] if u.get("username") == "offline"), None)
     for user in site["users"]:
         policy = user.setdefault("private_call", {})
@@ -247,11 +253,10 @@ def private_services(site: dict, generated: Path) -> None:
         elif user["mcptt_id"] == ids["client-b"]:
             policy.update(forward_manual=True, force_auto_answer=True, ambient_local=True)
         elif user["mcptt_id"] == ids["client-c"]:
-            policy.pop("forward_immediate", None)
             policy.pop("incoming_from", None)
-            policy.update(forward_no_answer=ids["client-b"], forward_no_answer_timeout_ms=4000)
+            policy.update(no_answer_forwarding(ids["client-b"]), forward_no_answer_timeout_ms=4000)
         elif offline and user["mcptt_id"] == offline:
-            policy.update(forward_no_answer=ids["client-b"])
+            policy.update(no_answer_forwarding(ids["client-b"]))
 
 
 def host_ip() -> str:

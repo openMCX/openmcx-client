@@ -29,7 +29,11 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   sends Receive Media Request (unless `mcvideo.auto_receive` is false).
 - **Location** (TS 24.379 clause 13, TS 24.282 clause 17, TS 24.281 clause 18): configurations, triggers, reports and
   requests, for each service.
-- **Key management** (TS 33.180): the KMS, key material and group keys from the GMS.
+- **Key management** (TS 33.180): the KMS, key material and group keys from the GMS. Each MCPTT and MCVideo service
+  authorisation, the renewals with a new access token included, uploads a new CSK (TS 24.379 and TS 24.281 clause
+  7.2.2 step 3); a CSK key download from the server replaces the CSK (TS 33.180 clause 9.2.1.4, the floor control of the
+  calls kept re-keyed), and a CSK the server has not renewed 30 s before its Expiry time is replaced by a renewed
+  service authorisation (integrity protection only, where TS 24.379 clause 7.3.7 lets the server send no key download).
 
 Everything the OpenMCX servers offer, as their [feature list](https://github.com/openMCX/openmcx-server/blob/main/docs/FEATURES.md)
 has it: the lab scenarios run each server feature through this client.
@@ -43,12 +47,21 @@ has it: the lab scenarios run each server feature through this client.
   of the preconfigured group the controlling function names in `<preconfigured-group-id>` (the 2xx, or the
   invitation), whose GMK is subscribed to from the start when listed in `mcptt.adhoc_security_groups`; without the
   element or the GMK the call ends (originator) or is refused (invitee)
+- Each protected group call keyed with its own group's GMK (TS 33.180 clauses 7.3.4, 7.3.5, 7.3.11, 7.3.12 and
+  7.4.2): the selected group's, a monitored group's, a regroup's preconfigured group's, and the broadcast group's of a
+  group-broadcast or user-broadcast hierarchy call. The client learns of a broadcast group only from the hierarchy
+  call's invitation (through its selected group, `<associated-group-id>`): it answers 183 (Session Progress),
+  subscribes to the group's `<GKTPs>` (TS 24.481 clause 6.3.13.2.1), and answers the call once the GMK is installed;
+  a refused subscription, or no GMK within 10 s, refuses the call with 488. The subscription is kept for later calls
+  on the group (status `broadcast_key_groups`)
 - Private calls: automatic, manual and forced commencement, with and without floor control; first-to-answer
 - Ambient listening (locally and remotely initiated); remotely initiated private and group calls
 - Emergency and imminent-peril calls (group and private), emergency alerts and their cancellation by an authorised
   user, ad hoc group emergency alerts
 - Call-back, call transfer and call forwarding
-- Functional aliases (activation, takeover, calls to an alias); regroups and temporary groups
+- Functional aliases (activation, takeover, calls to an alias, the users of an alias followed with `fa follow <alias>
+  [fetch]` and `fa unfollow <alias>`, TS 24.379 clause 9A.2.1.3 step 2a, status `alias_users`); regroups and temporary
+  groups
 - Pre-established sessions (TS 24.379 clause 8, TS 24.380 clause 9): `pre-establish`, `pre-session-modify`,
   `pre-session-release`, with ICE; group, broadcast, chat (emergency, imminent peril, functional alias), private,
   first-to-answer and ambient listening calls over the session by REFER, received by Connect, re-INVITE or INVITE with
@@ -100,7 +113,9 @@ has it: the lab scenarios run each server feature through this client.
 - Subscription to group dynamic data (`gdd-subscribe|resubscribe|unsubscribe <group>`, clause 9.2.1.6)
 - `<gw-mcptt-usage>` in the service authorisation when configured (`mcptt.via_gateway_ue`, clause 5.6)
 - `mc_granted` in the initial offer with an implicit floor request (TS 24.380 clause 14.2.4; `mcptt.offer_granted`,
-  default false): the floor granted in the SIP 200 (OK) is taken as a Floor Granted (clause 6.2.4.4.2)
+  default false): the floor granted in the SIP 200 (OK) is taken as a Floor Granted (clause 6.2.4.4.2), with the
+  answer's `mc_ssrc` and `mc_priority` (fixed: the grant used to be refused as a Floor Granted without its fields,
+  so the call never got the floor; covered by the server lab `implicit-floor-granted`)
 
 ### MCData (TS 24.282, TS 24.582)
 
@@ -132,6 +147,9 @@ has it: the lab scenarios run each server feature through this client.
   (invitee; else 488). The GMKs of `mcvideo.adhoc_security_groups` (absent: `mcptt.adhoc_security_groups`) and of
   every group a `<preconfigured-group-id>` named are subscribed to from the start; status `mcvideo_call_protected`,
   `mcvideo_security_group`, `mcvideo_adhoc_security_groups`
+- Each protected group call keyed with its own group's GMK (TS 24.281 clause 4.7.1, TS 33.180 clause 5.7): one GKTP
+  subscription for each group the client is affiliated to (the selected group, those added with `mcvideo-affiliate`),
+  for each regroup's preconfigured group and each temporary group; status `mcvideo_group_keys`
 - Emergency and imminent-peril calls with pre-emptive transmission, emergency alerts, ad hoc group emergency alerts
   with participant criteria modification (`mcvideo-adhoc-alert modify`); cancelling another user's emergency and
   emergency alert (`mcvideo-emergency off alert=<MCVideo ID>`); cancelling a group's imminent peril state without a
