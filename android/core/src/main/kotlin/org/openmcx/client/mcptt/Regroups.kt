@@ -57,6 +57,16 @@ data class Regroup(val action: String, val uri: String, val preconfigured: Strin
         const val NAMESPACE = "urn:3gpp:ns:preconfiguredRegroup:1.0"
         const val CONTENT_TYPE = "application/vnd.3gpp.mcptt-regroup+xml"
 
+        /**
+         * TS 33.180 §7.3.11 (group regroup) and §7.3.12 (user regroup): "The GMK and the GMK-ID from the identified
+         * preconfigured group shall be used" for the media of a call on a regroup using a preconfigured group. The group
+         * whose GMK keys a call on [group]: the preconfigured group of the regroup [group] is in [regroups], else [group]
+         * itself (as the Linux client's client_rules::key_group). A temporary group (its own preconfigured group) keeps
+         * its own GMK.
+         */
+        fun keyGroup(group: String, regroups: Map<String, Regroup>): String =
+            regroups[group]?.preconfigured?.trim()?.takeIf { it.isNotEmpty() } ?: group
+
         fun parse(text: String): Regroup {
             val root = Xml.parse(text)
             require(root.localName == "mcpttregroup" && root.namespaceURI == NAMESPACE) { "not a regroup document" }
@@ -139,6 +149,12 @@ class Regroups(private val client: McxClient) {
      */
     @Volatile var inEmergency: (String) -> Boolean = { false }
 
+    /**
+     * A regroup notified created (§16.2.1.3, §16.3.1.3): McpttService obtains the GMK of its preconfigured group for its
+     * calls (TS 33.180 §7.3.11, §7.3.12), as the Linux client's regroup notice does.
+     */
+    @Volatile var created: (Regroup) -> Unit = {}
+
     /** §16.2.1.1 (create, groups), §16.3.1.1 (create, users) and §16.2.1.2 (remove: only the identity and the action). */
     suspend fun request(action: String, uri: String, preconfigured: String? = null, groups: List<String> = emptyList(),
                         users: List<String> = emptyList()): ProcedureResult {
@@ -190,11 +206,15 @@ class Regroups(private val client: McxClient) {
         if (regroup.action == "create") regroup.preconfigured?.takeIf { it !in client.groupDocuments }?.let { group ->
             client.scope.launch { runCatching { client.refreshGroupDocument(group) } }
         }
+        if (regroup.action == "create") created(regroup)
         return true
     }
 
     /** The regroup [group] is, if this client was told of it. */
     fun regroupOf(group: String): Regroup? = _state.value.regroups[group]
+
+    /** TS 33.180 §7.3.11, §7.3.12: the group whose GMK keys a call on [group] ([Regroup.keyGroup]). */
+    fun keyGroupOf(group: String): String = Regroup.keyGroup(group, _state.value.regroups)
 
     /** The document whose configuration a call on [group] uses: its preconfigured group's for a regroup (§16.1). */
     fun configurationOf(group: String) = regroupOf(group)?.preconfigured?.let { client.groupDocuments[it] } ?: client.groupDocuments[group]

@@ -15,8 +15,8 @@ tools/regress.py --server-image openmcx-all:<tag> --peer-image openmcx-client:<t
   order. The options are those under which each scenario last passed (TEST_REPORT.md, "Final regression on the server
   fixes", "Regression on merged main"). Each scenario is the home of exactly one unit, or is in `EXCLUDED` with the
   reason (S15: phone mode). A unit may also run scenarios homed elsewhere (`also`), under its configuration: S1 first
-  in every unit but `regroup` (it waits for registration and authorisation), the clear scenarios on the protected
-  lab. `tests/test_regress.py` checks the table against `tests/scenarios.py`.
+  in every unit but `regroup` and `regroup-protected` (it waits for registration and authorisation), the clear
+  scenarios on the protected lab. `tests/test_regress.py` checks the table against `tests/scenarios.py`.
 - **Selection:** `--select` takes unit names and tags, comma separated, `=name` for one unit alone (`mcdata` is a tag
   and a unit); `--all` every unit; `--scenarios S2,V1` narrows the selected units to those scenarios (S1 stays first).
 - **Images:** `--server-image` (required), `--sip-image` (default `openmcx-kamailio:6.1.4-14`, written into each lab's

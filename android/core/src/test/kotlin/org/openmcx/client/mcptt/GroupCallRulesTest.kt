@@ -102,6 +102,24 @@ class GroupCallRulesTest {
         assertThrows(IllegalArgumentException::class.java) { Regroup("merge", "sip:rg@x", null) }
     }
 
+    /**
+     * TS 33.180 §7.3.11 (group regroup) and §7.3.12 (user regroup): a call on a regroup is keyed with the GMK of its
+     * preconfigured group, never the regroup's own; any other group (not notified as a regroup) and a temporary group
+     * (its own preconfigured group) with their own.
+     */
+    @Test
+    fun regroupCallsAreKeyedWithThePreconfiguredGroupsGmk() {
+        val groupRegroup = Regroup("create", "sip:rg@x", "sip:pre@x", groups = listOf("sip:n@x", "sip:s@x"))
+        val userRegroup = Regroup("create", "sip:rg2@x", " sip:pre2@x ", users = listOf("sip:a@x"))
+        val temporary = Regroup("create", "sip:t@x", "sip:t@x", groups = listOf("sip:n@x", "sip:s@x"))
+        val known = listOf(groupRegroup, userRegroup, temporary).associateBy { it.uri }
+        assertEquals("sip:pre@x", Regroup.keyGroup("sip:rg@x", known))
+        assertEquals("sip:pre2@x", Regroup.keyGroup("sip:rg2@x", known))
+        assertEquals("sip:t@x", Regroup.keyGroup("sip:t@x", known))
+        assertEquals("sip:n@x", Regroup.keyGroup("sip:n@x", known))
+        assertEquals("sip:rg@x", Regroup.keyGroup("sip:rg@x", emptyMap()))
+    }
+
     /** TS 24.481 §7.3.4.3: the GMOP group regroup creation request with <on-network-temporary>. */
     @Test
     fun temporaryGroupRequest() {

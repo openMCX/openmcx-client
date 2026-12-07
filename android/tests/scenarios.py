@@ -1819,7 +1819,9 @@ class Lab:
     def s30_regroup(self) -> None:
         # TS 24.379 §16.2.1.1: alice regroups north (alice, bob) and south (client-c) with the preconfigured group;
         # §16.2.1.3: every member is told; a call on the regroup names the caller's constituent group (§10.1.1.2.1.1
-        # step 14 d)) and reaches both groups; north is regrouped (148); §16.2.1.2 the removal frees it.
+        # step 14 d)) and reaches both groups; north is regrouped (148); §16.2.1.2 the removal frees it. On a protected
+        # lab (TS 33.180 §7.3.11): every member holds the preconfigured group's GMK and keys the call with it, never the
+        # regroup's own, and the speech arrives decrypted unchanged.
         if not self.needs("regroup", "S30"):
             return
         for c in self.devices:
@@ -1842,6 +1844,19 @@ class Lab:
         refused = self.cmd(A, "group", self.NORTH, ok=False)
         self.check("a call on north, now regrouped, is refused (148)", not refused.get("ok") and "148" in refused.get("error", ""), result=refused)
         self.idle_everywhere([A, B, C])
+        protected = bool(meta(self.name).get("protected"))
+        gmks = {}
+        if protected:
+            for c in (A, B, C):
+                try:
+                    self.wait(f"{c} holds the GMK of {self.PRECONF}",
+                              lambda c=c: self.PRECONF in self.cmd(c, "keys")["group_keys"], timeout=20)
+                except Failed:
+                    pass
+                held = self.cmd(c, "keys")["group_keys"]
+                gmks[c] = held.get(self.PRECONF)
+                self.check(f"{c} obtained the preconfigured group's GMK on the notice, none of the regroup",
+                           gmks[c] is not None and rg not in held, group_keys=held)
         call = self.cmd(A, "group", rg)
         self.check("alice's call on the regroup is established", call["state"] == "established", call=call)
         invite = self.last_sent(A, "INVITE ") or ""
@@ -1850,6 +1865,13 @@ class Lab:
         for c in (B, C):
             got = self.established(c)
             self.check(f"{c} is in the call on the regroup", got["group"] == rg, call=got)
+        if protected:
+            for c in (A, B, C):
+                got = self.call(c)
+                self.check(f"{c}'s speech on the regroup is protected under the GMK of {self.PRECONF}",
+                           got.get("protected") is True and got.get("security_group") == self.PRECONF
+                           and got.get("gmk_id") is not None and got.get("gmk_id") == gmks.get(c),
+                           call={k: got.get(k) for k in ("protected", "security_group", "gmk_id")}, gmk=gmks.get(c))
         self.talk_and_verify(A, [B, C], seconds=2)
         self.talk_and_verify(C, [A, B], seconds=2)
         self.hangup(A)

@@ -106,12 +106,20 @@ UNITS = [
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85).
     unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85),
          also=["S1"]),
+    # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
+    # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
+    # scenarios are homed in pre-established.
+    unit("pre-established-split", ["mcptt", "pre-established", "split"], PM + ["--fixture-arg=--split"],
+         ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
     # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],
          keys("S", 1, 16, (25, 27), 29, 88), also=["S1"]),
     # Regroups and temporary groups. The regroup fixture affiliates nobody to operations, so S1 and S18 fail here by
     # design: no S1, and S18 is in floor-queue.
     unit("regroup", ["mcptt", "regroup"], ["--regroup", "--floor-queue"], ["S30", "S31"]),
+    # A protected regroup call (TS 33.180 §7.3.11): keyed with the preconfigured group's GMK, the speech decrypted.
+    unit("regroup-protected", ["mcptt"], ["--regroup", "--floor-queue", "--protected"], ["S30"],
+         also=["S30"]),
     unit("floor-queue", ["mcptt"], ["--floor-queue"], ["S1", "S18"], also=["S1"]),
     # Location, location-based functional aliases, rules based affiliation, areas, SEAL location, and the MCVideo
     # signalling scenarios (V1-V4; V6, homed in remote-affiliation, as in every regression).

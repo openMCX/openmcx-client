@@ -266,6 +266,13 @@ class McpttService(
     /** Regroups and temporary groups (TS 24.379 §16, TS 24.481 §6.3.14): their notices and the requests for them. */
     val regroups = Regroups(client).also { r ->
         r.inEmergency = { uri -> current.any { it.groupId == uri && it.priority == "emergency" } }
+        // TS 33.180 §7.3.11, §7.3.12: the users of a regroup "shall have obtained the preconfigured group configuration
+        // and GMK": its GMK is subscribed to on the notice when not held (as the Linux client), so that its calls are
+        // keyed at once.
+        r.created = { regroup ->
+            val keyGroup = Regroup.keyGroup(regroup.uri, mapOf(regroup.uri to regroup))
+            if (protectedMedia) scope.launch { withContext(NonCancellable) { obtainGroupKey(keyGroup) } }
+        }
     }
 
     /** The pre-established session (TS 24.379 §8): calls go over it while it is usable (McpttPreSession.kt). */
@@ -309,18 +316,24 @@ class McpttService(
     }
 
     /**
-     * The GMK of [group], the preconfigured group an ad hoc call names (§17.2.2.1.1 2xx step 3, §17.2.2.1.2 step 7)
-     * or the broadcast group of a hierarchy call (TS 33.180 7.3.4, 7.3.5): subscribed to now unless it is already (TS
-     * 24.481 §6.3.13.2.1), its document read for its members (the senders), then awaited.
+     * The GMK of [group], the preconfigured group an ad hoc call names (§17.2.2.1.1 2xx step 3, §17.2.2.1.2 step 7),
+     * the broadcast group of a hierarchy call (TS 33.180 7.3.4, 7.3.5) or the preconfigured group of a regroup (TS
+     * 33.180 7.3.11, 7.3.12): subscribed to now unless it is already (TS 24.481 §6.3.13.2.1), its document read for its
+     * members (the senders), then awaited.
      */
     private suspend fun adhocGroupKey(group: String): KeyMessage {
+        withContext(NonCancellable) { obtainGroupKey(group) }
+        return awaitGroupKey(group)
+    }
+
+    /** [adhocGroupKey] without the wait: the GKTP subscription for [group] unless its GMK is held or subscribed to. */
+    private suspend fun obtainGroupKey(group: String) {
         if (groupKeys.active(group) == null && group !in keySubscriptions.groupsSubscribed()) {
             val token = client.tokens?.accessToken
             val gms = config.gmsSubscriptionPsi
-            if (token != null && gms != null) withContext(NonCancellable) { subscribeGroupKey(gms, group, token) }
+            if (token != null && gms != null) subscribeGroupKey(gms, group, token)
         }
         if (group !in client.groupDocuments) scope.launch { runCatching { client.refreshGroupDocument(group) } }
-        return awaitGroupKey(group)
     }
 
     /**
@@ -450,9 +463,11 @@ class McpttService(
                 AdhocSecurity.senders(runCatching { call.media?.floor?.talker }.getOrNull(), call.peer.takeIf { !call.outgoing },
                     call.adhocParticipants, call.securityGroup?.let { client.groupDocuments[it]?.members } ?: emptyList(), config.userId)
             }
+            // A regroup has no document of its own: the members of its preconfigured group (TS 33.180 §7.3.11, §7.3.12).
             gmk != null -> CallProtection.Group(csk, gmk, config.userId, mcvideo = false) {
                 listOfNotNull(runCatching { call.media?.floor?.talker }.getOrNull()) +
-                    (call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList())
+                    (call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList()) +
+                    (call.securityGroup?.takeIf { it != call.groupId }?.let { client.groupDocuments[it]?.members } ?: emptyList())
             }
             csk != null -> CallProtection(csk, null, null, mcvideo = false)
             else -> null
@@ -700,11 +715,13 @@ class McpttService(
             val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys for a protected call")
             keys.makePck(peer ?: throw CallError("no one to call"))
         } else null
-        val gmk = if (protectedMedia && groupCall) awaitGroupKey(group ?: throw CallError("no group")) else null
+        // TS 33.180 §7.3.11, §7.3.12: a call on a regroup under its preconfigured group's GMK.
+        val keyGroup = if (protectedMedia && groupCall) regroups.keyGroupOf(group ?: throw CallError("no group")) else null
+        val gmk = keyGroup?.let { if (it != group) adhocGroupKey(it) else awaitGroupKey(it) }
         val adhocProtected = protectedMedia && type == CallType.ADHOC
         val call = Call(ids.incrementAndGet(), type, true, peer, group).also {
             if (type == CallType.ADHOC) it.adhocParticipants = rejoined?.adhocParticipants ?: targets
-            it.securityGroup = rejoined?.securityGroup
+            it.securityGroup = rejoined?.securityGroup ?: keyGroup?.takeIf { k -> k != group }
             it.floorControl = floorControl; it.priority = priority; it.broadcast = broadcast; it.firstToAnswer = firstToAnswer
             it.invitees = if (firstToAnswer) targets else emptyList(); it.criteria = criteria; it.associatedGroup = associated
             it.ambientType = ambientType
@@ -714,6 +731,8 @@ class McpttService(
         }
         val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
         _calls.value = _calls.value + call
+        if (gmk != null && keyGroup != group)
+            event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
         // TS 24.379 §10.1.1.2.2.1, §10.1.2.2.2.1, §11.1.1.2.2.1, §11.1.6.2.2.1: over the pre-established session when
         // there is one to use (not a rejoin or a protected call); §17.2.2.2.1, §17.2.5.2.1: an ad hoc call and its rejoin
         // too, protected or not (its GMK comes with the REFER's 2xx). A call alongside another (the transferred user's,
@@ -1183,11 +1202,17 @@ class McpttService(
             val group = call.groupId
             if (type == CallType.PREARRANGED && group != null) {
                 // TS 33.180 7.3.4, 7.3.5: a broadcast hierarchy call (reaching this user through <associated-group-id>)
-                // is keyed with the broadcast group's own GMK, subscribed to now when not held (as the Linux client).
+                // is keyed with the broadcast group's own GMK, subscribed to now when not held (as the Linux client);
+                // 7.3.11, 7.3.12: a call on a regroup with its preconfigured group's GMK, the regroup's own never.
+                val keyGroup = regroups.keyGroupOf(group)
                 gmk = runCatching {
-                    if (call.broadcast && info.associatedGroupId != null) adhocGroupKey(group) else awaitGroupKey(group)
+                    if (keyGroup != group || (call.broadcast && info.associatedGroupId != null)) adhocGroupKey(keyGroup) else awaitGroupKey(group)
                 }.getOrNull()
-                if (gmk == null) { tx.respond(488); event("protected call on $group without its group key"); return }
+                if (gmk == null) { tx.respond(488); event("protected call on $group without the group key of $keyGroup"); return }
+                if (keyGroup != group) {
+                    call.securityGroup = keyGroup
+                    event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
+                }
             } else if (type == CallType.ADHOC) {
                 // §17.2.2.1.2 step 7: the GMK of the preconfigured group named in <preconfigured-group-id> (TS 33.180
                 // §5.7); a protected ad hoc call without it cannot be keyed (488, as the Linux client).

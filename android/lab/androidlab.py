@@ -540,6 +540,13 @@ def create(args) -> None:
         for group in site["groups"]:
             if isinstance(group.get("mcvideo"), dict):
                 group["mcvideo"].setdefault("floor_priority_caps", {})[video_id] = int(cap or level)
+    if args.regroup and args.protected:
+        # The fixture's --regroup leaves its preconfigured and constituent groups unprotected, after --protected has
+        # protected every group: protect them too, so that a regroup call is end-to-end protected under the GMK of its
+        # preconfigured group (TS 33.180 §7.3.11, §7.3.12).
+        for group in site["groups"]:
+            if group["id"].split("@")[0].endswith(("-preconf", "-north", "-south")):
+                group["protect_media"] = group["protect_floor"] = True
     if args.private_services:
         private_services(site, generated)
     if args.location_rules:

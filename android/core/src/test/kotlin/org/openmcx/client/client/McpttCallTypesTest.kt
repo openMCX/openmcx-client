@@ -393,6 +393,9 @@ class McpttCallTypesTest {
         lab.core.message(Regroup.CONTENT_TYPE, notice.encode(), from = psi)
         assertEquals(200, lab.core.answer().status)
         waitFor("notified") { regroup in lab.service.regroups.state.value.regroups }
+        // TS 33.180 §7.3.11: its calls are keyed with the preconfigured group's GMK; the constituent groups with theirs.
+        assertEquals("sip:operations-preconf@mcx.test", lab.service.regroups.keyGroupOf(regroup))
+        assertEquals(group, lab.service.regroups.keyGroupOf(group))
         val call = lab.service.groupCall(regroup)
         val invite = lab.core.requests.last { it.method == "INVITE" }
         assertEquals(regroup, info(invite).requestUri)
@@ -402,6 +405,7 @@ class McpttCallTypesTest {
         lab.core.message(Regroup.CONTENT_TYPE, Regroup("remove", regroup, null).encode(), from = psi)
         assertEquals(200, lab.core.answer().status)
         waitFor("forgotten") { regroup !in lab.service.regroups.state.value.regroups }
+        assertEquals(regroup, lab.service.regroups.keyGroupOf(regroup))
         lab.client.stop()
     }
 
