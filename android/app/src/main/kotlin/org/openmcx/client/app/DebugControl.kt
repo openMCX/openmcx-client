@@ -257,12 +257,14 @@ class DebugControl(private val context: Context) {
         "answer" -> mcptt().answer()
         "reject" -> mcptt().reject()
         "hangup" -> { mcptt().hangup(); "released" }
-        // floor [release|queue] [wav]: press or release PTT; `queue` requests without holding PTT, so a queued grant waits
-        // for floor-confirm (TS 24.380 §6.2.4.9.12) and lapses after T132 without it (§6.2.4.9.13). A WAV file (a path on
+        // floor [release|queue|preempt] [wav]: press or release PTT; `queue` requests without holding PTT, so a queued grant waits
+        // for floor-confirm (TS 24.380 §6.2.4.9.12) and lapses after T132 without it (§6.2.4.9.13); `preempt`
+        // requests with pre-emptive floor priority (§6.2.4.4.11 7.). A WAV file (a path on
         // the device) is what the burst sends, as for ptt.
         "floor" -> {
             args.firstOrNull { it.endsWith(".wav") }?.let { Engine.fileAudio?.nextSource = java.io.File(it) }
             when (args.firstOrNull()) { "release" -> mcptt().pttRelease(); "queue" -> mcptt().pttPress(hold = false)
+                "preempt" -> mcptt().pttPress(preempt = true)
                 else -> mcptt().pttPress() }
             "ok"
         }

@@ -71,6 +71,8 @@ class FloorParticipant(
     /** T104 (Floor Queue Position Request) or T132 (Queued granted user action), while 'U: queued'. */
     private var queueTimer: Job? = null
     private var lastSequence: Int? = null
+    /** The request in progress is the user's with pre-emptive floor priority (§6.2.4.4.11 7.). */
+    private var preemptive = false
 
     /** The talker's media SSRC while someone else has the floor, or ours while we do. */
     @Volatile var currentMediaSsrc: Long? = null
@@ -120,6 +122,7 @@ class FloorParticipant(
             return@withLock
         }
         _state.value = FloorState.PENDING_REQUEST
+        preemptive = false
         timer?.cancel()
         timer = scope.launch {
             delay(t101Ms)
@@ -133,9 +136,14 @@ class FloorParticipant(
         }
     }
 
-    /** The user pressed PTT. */
-    suspend fun request() = lock.withLock {
+    /**
+     * The user pressed PTT; with [preemptive], to pre-empt whoever talks (a request with pre-emptive floor priority: the
+     * negotiated "mc_priority", which every request carries): the Floor Taken of another then leaves it pending
+     * (§6.2.4.4.11 7.).
+     */
+    suspend fun request(preemptive: Boolean = false) = lock.withLock {
         if (_state.value != FloorState.NO_PERMISSION) return@withLock
+        this.preemptive = preemptive
         _state.value = FloorState.PENDING_REQUEST
         retransmit(FloorMessage.request(serverSsrc, priority, indicator()), t101Ms, c101) {
             // T101 expired C101 times (§6.2.4.4.4).
@@ -328,7 +336,10 @@ class FloorParticipant(
             }
             FloorType.TAKEN -> if (fresh(message)) {
                 when (_state.value) {
-                    FloorState.PENDING_REQUEST, FloorState.PENDING_RELEASE -> { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
+                    // §6.2.4.4.11 7.: requested with pre-emptive floor priority, another took the floor: the request stays
+                    // pending, T101 running; otherwise T101 stops, 'U: has no permission'.
+                    FloorState.PENDING_REQUEST -> if (!preemptive) { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
+                    FloorState.PENDING_RELEASE -> { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
                     FloorState.HAS_PERMISSION -> { listener.stopTalking(); _state.value = FloorState.NO_PERMISSION }
                     // §6.2.4.9.3: someone else talks; the request stays queued.
                     else -> Unit

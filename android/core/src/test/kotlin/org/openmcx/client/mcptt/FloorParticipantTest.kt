@@ -375,4 +375,25 @@ class FloorParticipantTest {
         assertEquals(listOf(FloorType.RELEASE), sent.map { it.type })
         assertFalse("no request given up after the release", "failed" in events || "queue timeout" in events)
     }
+
+    /**
+     * TS 24.380 §6.2.4.4.11 7.: a Floor Taken while a request with pre-emptive floor priority is pending leaves it pending
+     * with T101 running (the talker is heard meanwhile); the next ordinary request is ended by one ("otherwise").
+     */
+    @Test
+    fun takenWhileAPreemptiveRequestIsPending() = runTest {
+        val p = participant()
+        p.start(); p.request(preemptive = true); runCurrent()
+        p.receive(taken(1, "sip:bob.mcptt@mcx.test"))
+        assertEquals(FloorState.PENDING_REQUEST, p.state.value)
+        assertEquals("sip:bob.mcptt@mcx.test", p.talker)
+        advanceTimeBy(1001)
+        assertEquals("T101 runs on", 2, sent.count { it.type == FloorType.REQUEST })
+        p.receive(granted(5))
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+        p.release(); runCurrent(); p.receive(idle(2))
+        p.request(); runCurrent()
+        p.receive(taken(3, "sip:bob.mcptt@mcx.test"))
+        assertEquals(FloorState.NO_PERMISSION, p.state.value)
+    }
 }

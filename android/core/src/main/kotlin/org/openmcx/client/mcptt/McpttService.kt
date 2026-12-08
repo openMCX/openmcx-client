@@ -1852,14 +1852,15 @@ class McpttService(
     /**
      * Push to talk: request the floor. [hold]: the user keeps PTT pressed, so a queued grant is accepted at once
      * (TS 24.380 §6.2.4.9.12); without it a queued grant waits for [confirmFloor] within T132.
+     * [preempt]: with pre-emptive floor priority (§6.2.4.4.11 7.).
      */
-    suspend fun pttPress(call: Call? = active, hold: Boolean = true) {
+    suspend fun pttPress(call: Call? = active, hold: Boolean = true, preempt: Boolean = false) {
         val media = call?.media ?: throw CallError("no call")
         if (media.isStarted && media.duplex) return // no floor: the microphone is already sent
         media.requestedAt = System.currentTimeMillis()
         media.prepareTalk()
         media.floor.autoConfirm = hold
-        media.floor.request()
+        media.floor.request(preempt)
     }
 
     /** Accept a queued grant (TS 24.380 §6.2.4.9.12); false when none awaits acceptance. */
