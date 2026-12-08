@@ -30,7 +30,7 @@ data class McvideoProfile(
     val priority: Int,
     val actions: Set<String> = emptySet(),
     val targets: Map<String, TargetEntry> = emptyMap(),
-    /** The <RemoteGroupSelectionURIList> of <OnNetwork>: whose selected group this user may change (TS 24.281 §9.2.4.2.1). */
+    /** The <RemoteGroupSelectionURIList> of <OnNetwork>: whose selected group this user may change (TS 24.484 §9.3.2.1 item 9 g), TS 24.281 §9.2.4.2.1). */
     val remoteSelectionTargets: List<String> = emptyList(),
 ) {
     /** TS 24.484 §9.3.2.3 EntryType: the "entry-info" of an <entry> and its <uri-entry> (absent for a choice naming no target). */
@@ -93,7 +93,7 @@ data class McvideoProfile(
                 groups = root.kids("OnNetwork").flatMap { it.kids("MCVideoGroupInfo") }.mapNotNull { it.kid("MCVideo-Group-ID")?.uriEntry() },
                 privateCallTargets = callTargets, privateCallKms = kms, priority = priority,
                 actions = rights(root), targets = targets,
-                remoteSelectionTargets = root.kids("OnNetwork").flatMap { it.kids("anyExt") }.flatMap { it.kids("RemoteGroupSelectionURIList") }
+                remoteSelectionTargets = root.kids("OnNetwork").flatMap { it.kids("RemoteGroupSelectionURIList") }
                     .flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() }.distinct())
         }
 

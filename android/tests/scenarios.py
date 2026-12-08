@@ -2293,8 +2293,8 @@ class Lab:
             sent = self.last_sent(B, "MESSAGE sip:mcvideo") or ""
             self.check("the binding MESSAGE goes to the MCVideo PSI" + ("" if self.protected else " with the alias and the group"),
                        bool(sent) and (self.protected or ("fa-group-binding-req" in sent and alias in sent and GROUP in sent)), message=sent[-1200:])
-            r = self.cmd(B, "mcvideo-fa", "bind", other, GROUP)
-            self.check("another alias is refused while one is bound (warning 178)", r["status"] == 403 and "178" in (r["warning"] or ""), result=r)
+            r = self.cmd(B, "mcvideo-fa", "bind", other, GROUP, ok=False)
+            self.check("another alias is refused while one is bound (warning 178)", not r.get("ok") and "403" in r["error"] and "178" in r["error"], reply=r)
             r = self.cmd(B, "mcvideo-fa", "unbind", alias, GROUP)
             self.check("bob unbinds his alias", r["status"] == 200, result=r)
             r = self.cmd(A, "mcvideo-fa", "bind", alias, GROUP, ok=False)
@@ -2391,7 +2391,7 @@ class Lab:
 
     def v10_pre_session_adhoc(self) -> None:
         """TS 24.281 §22.2.2.2: alice's ad hoc group video call over her pre-established session by REFER (§22.2.2.2.1);
-        bob, with a session, is invited by re-INVITE in it (§22.2.2.2.2; mcvideo.pre_session_adhoc_reinvite); alice
+        bob, with a session, is invited to a normal call by re-INVITE in it (§22.2.2.2.2; mcvideo.pre_session_adhoc_reinvite); alice
         releases the call for everyone by REFER (§22.2.3.2.1). With --priority, an emergency one, whose priority the
         server's re-INVITE grants (§6.2.8.1.24). A call the network ends takes bob's session with it."""
         if not self.needs("mcvideo_pre_established", "V10"):
@@ -2404,7 +2404,9 @@ class Lab:
             self.check(f"alice's {level} ad hoc call goes over her session", call["state"] == "established" and call["pre_established"]
                        and (call["group"] or "").startswith("sip:") and call["priority"] == level, call=call)
             b = self.wait("bob is in the ad hoc call", lambda: (v := self.video(B)) and v["state"] == "established" and v)
-            self.check("bob's call came by re-INVITE in his session", b["pre_established"] and b["session_type"] == "adhoc" and b["priority"] == level, call=b)
+            # §6.3.2.2.6.1 1): an emergency call is not offered over the session.
+            self.check("bob's call came by re-INVITE in his session" if level == "normal" else "bob's emergency call came on demand",
+                       b["pre_established"] == (level == "normal") and b["session_type"] == "adhoc" and b["priority"] == level, call=b)
             if level == "emergency":
                 self.wait("the re-INVITE grants the emergency (MVEAGC 3)", lambda: "MVEAGC 3" in json.dumps((self.video(A) or {}).get("states")))
             r = self.cmd(A, "video-transmit", "2", timeout=30)

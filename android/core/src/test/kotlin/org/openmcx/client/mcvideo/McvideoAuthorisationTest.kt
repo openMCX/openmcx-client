@@ -34,7 +34,7 @@ class McvideoAuthorisationTest {
                 ${if (imminent != null) "<ImminentPerilCall><MCVideoGroupInitiation>${entry(imminent, imminentUri)}</MCVideoGroupInitiation></ImminentPerilCall>" else ""}
                 ${if (alert != null) "<EmergencyAlert>${entry(alert, alertUri)}</EmergencyAlert>" else ""}
                 <Priority>3</Priority></MCVideo-group-call></Common>
-                <OnNetwork index="n"><anyExt><RemoteGroupSelectionURIList>${remoteSelection.joinToString("") { "<entry><uri-entry>$it</uri-entry></entry>" }}</RemoteGroupSelectionURIList></anyExt></OnNetwork>
+                <OnNetwork index="n"><RemoteGroupSelectionURIList>${remoteSelection.joinToString("") { "<entry><uri-entry>$it</uri-entry></entry>" }}</RemoteGroupSelectionURIList></OnNetwork>
                 <cp:ruleset><cp:rule id="rights"><cp:actions>${rights.entries.joinToString("") { (k, v) -> "<$k>$v</$k>" }}
                 <anyExt><allow-activate-adhoc-group-emergency-alert>true</allow-activate-adhoc-group-emergency-alert></anyExt>
                 </cp:actions></cp:rule></cp:ruleset></mcvideo-user-profile>"""
