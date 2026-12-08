@@ -20,7 +20,6 @@ import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.FdPolicy
 import org.openmcx.client.mcdata.FdRecord
 import org.openmcx.client.mcdata.FdService
-import org.openmcx.client.mcdata.MessageIds
 import org.openmcx.client.mcptt.Call
 import org.openmcx.client.mcptt.Commencement
 import org.openmcx.client.mcptt.FloorState
@@ -854,7 +853,7 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("granted", true).put("frames", burst?.payloadHashes?.size ?: 0)
     }
 
-    /** `sds <target> <text…> [--disposition none|delivery|read|delivery-read]` */
+    /** `sds [conversation=|reply=|app=|ext-app=] [content=text|hyperlinks] <target> <text…> [--disposition none|delivery|read|delivery-read]` */
     private suspend fun sds(args: List<String>, group: Boolean, toAlias: Boolean = false): Any {
         val service = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
         val words = args.toMutableList()
@@ -867,7 +866,10 @@ class DebugControl(private val context: Context) {
             }
             words.subList(flag, minOf(flag + 2, words.size)).clear()
         }
-        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, toAlias = toAlias)
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
+        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            toAlias = toAlias, payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("plane", sent.plane)
     }
@@ -905,8 +907,11 @@ class DebugControl(private val context: Context) {
         val words = args.toMutableList()
         val flag = words.indexOf("--disposition")
         val disposition = if (flag >= 0) disposition(words.getOrNull(flag + 1)).also { words.subList(flag, minOf(flag + 2, words.size)).clear() } else null
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
         val (target, group) = mediaTarget(words.first())
-        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition)
+        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("plane", sent.plane)
             .put("communication", media().communications.value.lastOrNull()?.let(::mediaJson))
@@ -914,10 +919,12 @@ class DebugControl(private val context: Context) {
 
     private suspend fun sdsSession(args: List<String>): Any = when (args.firstOrNull()) {
         "send" -> {
-            val d = disposition(args.getOrNull(1))
-            val text = args.drop(if (d != null) 2 else 1).joinToString(" ")
-            require(text.isNotBlank()) { "sds-session send [delivery|read|both] <text>" }
-            val sent = media().sessionSend(text, d)
+            val words = args.drop(1).toMutableList()
+            val ids = McdataCommands.messageIds(words)
+            val d = disposition(words.firstOrNull())
+            val text = words.drop(if (d != null) 1 else 0).joinToString(" ")
+            require(text.isNotBlank()) { "sds-session send [conversation=|reply=|app=|ext-app=] [delivery|read|both] <text>" }
+            val sent = media().sessionSend(text, d, ids = ids)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString())
         }
@@ -936,7 +943,7 @@ class DebugControl(private val context: Context) {
 
     private suspend fun fdMedia(words: List<String>): Any {
         val args = words.toMutableList()
-        val ids = messageIds(args)
+        val ids = McdataCommands.messageIds(args)
         val (target, group) = mediaTarget(args[0])
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
@@ -1080,36 +1087,21 @@ class DebugControl(private val context: Context) {
 
     private fun fd(): FdService = Engine.fd ?: throw IllegalStateException("MCData not provisioned")
 
-    /**
-     * The options of a message or file before its target, taken off [words]: `conversation=<id>`, `reply=<message ID>` (and
-     * its conversation, TS 24.282 §6.2.2.1 3)-5), when this phone has the message), `app=<n>`, `ext-app=<id>` (7)).
-     */
-    internal fun messageIds(words: MutableList<String>): MessageIds {
-        var ids = MessageIds()
-        while (words.isNotEmpty()) {
-            val value = words[0].substringAfter('=', "")
-            ids = when (words[0].substringBefore('=', "")) {
-                "conversation" -> ids.copy(conversationId = java.util.UUID.fromString(value))
-                "reply" -> java.util.UUID.fromString(value).let { id -> ids.copy(inReplyTo = id, conversationId = ids.conversationId ?: conversationOf(id)) }
-                "app" -> ids.copy(applicationId = value.toInt())
-                "ext-app" -> ids.copy(extendedApplicationId = org.openmcx.client.mcdata.ExtendedApplicationId.of(value))
-                else -> return ids
-            }
-            words.removeAt(0)
+    /** `content=text|hyperlinks` taken off [words]: the payload content type (TS 24.282 table 15.2.13-2). */
+    private fun contentType(words: MutableList<String>): Int {
+        if (words.firstOrNull()?.startsWith("content=") != true) return org.openmcx.client.mcdata.PayloadType.TEXT
+        return when (words.removeAt(0).removePrefix("content=")) {
+            "text" -> org.openmcx.client.mcdata.PayloadType.TEXT
+            "hyperlinks" -> org.openmcx.client.mcdata.PayloadType.HYPERLINKS
+            else -> throw IllegalArgumentException("content= is text or hyperlinks")
         }
-        return ids
     }
-
-    private fun conversationOf(message: java.util.UUID): java.util.UUID? =
-        Engine.mcdata?.inbox?.value?.firstOrNull { it.messageId == message }?.conversationId
-            ?: Engine.mcdata?.outbox?.value?.firstOrNull { it.messageId == message }?.conversationId
-            ?: Engine.fd?.record(message.toString())?.let { java.util.UUID.fromString(it.conversationId) }
 
     /** `fd-send [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
     private suspend fun fdSend(words: List<String>, group: Boolean): Any {
         val service = fd()
         val args = words.toMutableList()
-        val ids = messageIds(args)
+        val ids = McdataCommands.messageIds(args)
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
         val name = args.getOrNull(2) ?: source.name

@@ -498,7 +498,8 @@ class McdataMediaService(
      * PAYLOAD (§6.1.1.2.4), then on its 200 the BYE with Reason "SIP;cause=200;text=\"transmission succeeded\"".
      */
     suspend fun sendStandalone(target: String, text: String, group: Boolean, disposition: DispositionRequest? = null,
-                               conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false): SentSds {
+                               conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false,
+                               payloadType: Int = PayloadType.TEXT, applicationId: Int? = null, extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // TS 24.282 §9.2.3.2.3 with §11.1: the group document's rules (checked already when the SDS service chose the plane).
         if (group && !checked) peer.transmission("sds", target, true, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
         val c = outgoing("sds", target, group, conversationId)
@@ -508,11 +509,12 @@ class McdataMediaService(
         // TS 24.282 §9.2.5.2.1.1 and §9.2.5.3.1.1: within the pre-established session when there is one to use.
         if (goesOverSession(target)) establishOverSession(c, target, group, info, "sendonly")
         else { val local = protect(c, localMedia("sendonly"), target, group); establish(c, targetParts(target, group, info, local), headers("sds"), local) }
-        val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, disposition = disposition)
+        // TS 24.282 §6.2.2.1 5), 7), TS 24.582 §6.1.1.2.2 1.e, 1.f: as on the signalling plane.
+        val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)
         c.messageId = signalling.messageId
         try {
             c.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
-                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload.text(text))).encode())))))
+                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8)))).encode())))))
         } catch (e: Exception) {
             // TS 24.582 §6.1.1.2.1: the message could not be sent; the SIP session ends.
             hangUp(c)
@@ -596,17 +598,23 @@ class McdataMediaService(
         event("communication ${c.id}: granted over the pre-established session: emergency ${c.emergency}, imminent peril ${c.imminentPeril}")
     }
 
-    /** TS 24.582 §6.1.2.4: an SDS message in the open session; any participant may send, so the Sender IE names this user. */
-    suspend fun sessionSend(text: String, disposition: DispositionRequest? = null, c: MediaCommunication? = session): SentSds {
+    /**
+     * TS 24.582 §6.1.2.4: an SDS message in the open session; any participant may send, so the Sender IE names this user.
+     * [ids]: another conversation than the session's, the message replied to, the application (TS 24.282 §6.2.2.1 3)-7)).
+     */
+    suspend fun sessionSend(text: String, disposition: DispositionRequest? = null, c: MediaCommunication? = session,
+                            ids: MessageIds = MessageIds()): SentSds {
         val s = c?.takeIf { it.open } ?: throw SdsError("no SDS session is open")
-        val signalling = SdsSignalling(clock(), s.conversationId, UUID.randomUUID(), disposition = disposition, sender = peer.userId)
+        val signalling = SdsSignalling(clock(), ids.conversationId ?: s.conversationId, UUID.randomUUID(), ids.inReplyTo, ids.applicationId,
+            disposition, ids.extendedApplicationId, sender = peer.userId)
         s.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
             Part(McdataService.PAYLOAD, payload(s, DataPayload(listOf(Payload.text(text))).encode())))))
         s.messages += "out: $text"
         changed(s)
         event("communication ${s.id}: session SDS ${signalling.messageId} sent")
         val target = s.group ?: s.peer ?: ""
-        return SentSds(signalling.messageId, s.conversationId, target, s.group != null, text, disposition, 200, dppkId = s.key?.csbId,
+        return SentSds(signalling.messageId, signalling.conversationId, target, s.group != null, text, disposition, 200, dppkId = s.key?.csbId,
+            inReplyTo = ids.inReplyTo,
             plane = if (s.preEstablished) "pre-established-session" else "session").also { sds.recordSent(it) }
     }
 

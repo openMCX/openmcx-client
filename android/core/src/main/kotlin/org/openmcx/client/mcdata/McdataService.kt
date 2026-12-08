@@ -139,7 +139,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
                      calledAlias: String? = null, payloadType: Int = PayloadType.TEXT, applicationId: Int? = null,
                      extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // §9.2.2.2.1 step 3A: an ad hoc group, written adhoc=... (Adhoc.kt).
-        AdhocTarget.of(target)?.let { return sendAdhoc(it, text, disposition, conversationId) }
+        AdhocTarget.of(target)?.let { return sendAdhoc(it, text, disposition, conversationId, inReplyTo, payloadType, applicationId, extendedApplicationId) }
         // §15.2.13: the payload content type, TEXT unless another is asked for (ENHANCED STATUS, §14.2.1.1).
         val data = DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8))))
         val limits = client.mcdataTxLimits
@@ -162,7 +162,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             val media = media ?: throw SdsError("payload of ${data.size} octets is above the signalling-plane limit")
             // §22 over the media plane: the INVITE names the alias, a 300 the user to invite (Adhoc.kt, AliasTarget).
             return media.sendStandalone(if (toAlias) AliasTarget.PREFIX + target else target, text, group, disposition, conversationId, inReplyTo,
-                checked = true)
+                checked = true, payloadType = payloadType, applicationId = applicationId, extendedApplicationId = extendedApplicationId)
         }
         // §6.2.2.1 7): the application the message is for, when it is for one.
         val signalling = SdsSignalling(now(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)

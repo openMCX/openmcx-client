@@ -812,4 +812,39 @@ class McdataMediaServiceTest {
         assertEquals(signalling.conversationId, sent.conversationId)
         assertEquals(listOf(signalling.messageId, sent.messageId), sds.threads.all()[signalling.conversationId]!!.map { it.messageId })
     }
+
+    private fun sentSignalling(e: PassiveEndpoint): List<Part> {
+        var m = e.next()
+        while (m.contentType?.startsWith("multipart/") != true) m = e.next()
+        return msrpParts(m)
+    }
+
+    /** TS 24.582 §6.1.2.4 with TS 24.282 §6.2.2.1 3)-7): a session SDS in reply to a message, for an application. */
+    @Test fun aSessionSdsMayReplyAndNameAnApplication() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        val c = media.openSession(bob, group = false)
+        val ids = MessageIds(inReplyTo = UUID.randomUUID(), applicationId = 7, extendedApplicationId = ExtendedApplicationId.of("map"))
+        val sent = media.sessionSend("hello", ids = ids)
+        val s = SdsSignalling.decode(sentSignalling(server.endpoint!!)[0].content)
+        assertEquals(ids.copy(conversationId = c.conversationId), MessageIds(s.conversationId, s.inReplyTo, s.applicationId, s.extendedApplicationId))
+        assertEquals(ids.inReplyTo, sent.inReplyTo)
+    }
+
+    /** TS 24.282 §9.2.1.1 2)b): over the media plane the SDS keeps its content type, reply and application; an ad hoc group's too. */
+    @Test fun anSdsSentOverTheMediaPlaneKeepsWhatItCarries() = runBlocking {
+        val reply = UUID.randomUUID(); val conversation = UUID.randomUUID(); val map = ExtendedApplicationId.of("map")
+        for (target in listOf(bob, AdhocTarget.PREFIX + bob)) {
+            val server = FakeServer()
+            val (sds, _) = services(server)
+            // The service configuration's limit, not the provisioning's (100), for an ad hoc group too.
+            lastClient!!.mcdataTxLimits = McdataTxLimits(maxPayloadSizeSdsCplane = 10)
+            sds.send(target, "https://mcx.test/a", false, conversationId = conversation, inReplyTo = reply, payloadType = PayloadType.HYPERLINKS,
+                applicationId = 7, extendedApplicationId = map)
+            val (signalling, payload) = sentSignalling(server.endpoint!!)
+            val s = SdsSignalling.decode(signalling.content)
+            assertEquals(MessageIds(conversation, reply, 7, map), MessageIds(s.conversationId, s.inReplyTo, s.applicationId, s.extendedApplicationId))
+            assertEquals(PayloadType.HYPERLINKS, DataPayload.decode(payload.content).payloads.single().type)
+        }
+    }
 }
