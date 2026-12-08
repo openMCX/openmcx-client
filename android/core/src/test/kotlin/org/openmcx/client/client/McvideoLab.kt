@@ -66,7 +66,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         FakeSipCore(statusFor = { r -> answerTo(r).status.takeIf { it != 200 } },
             headersFor = { r -> listOfNotNull(("Contact" to "<sip:session@127.0.0.1:5061;transport=tls>").takeIf { r.method == "INVITE" },
                 answerTo(r).warning?.let { "Warning" to "399 mcx.test \"$it\"" }) + answerTo(r).headers },
-            bodyFor = { r -> body(r, answerTo(r)) },
+            bodyFor = { r -> body(r, answerTo(r)) }, refusalBodyFor = { r -> body(r, answerTo(r)) },
             // §8.2.1.3: the affiliation a PUBLISH asks for is confirmed by the next NOTIFY.
             afterOk = { r, core -> affiliation(r)?.let { wanted ->
                 core.notify(core.requests.first { it.method == "SUBSCRIBE" && it.uri == r.uri && it.headers["Event"] == "presence" }, "presence",
