@@ -91,12 +91,12 @@ data class McvideoInfo(
             wrapped("emergency-ind", emergency?.toString(), "mcvideoBoolean")
             wrapped("alert-ind", alert?.toString(), "mcvideoBoolean")
             wrapped("imminentperil-ind", imminentPeril?.toString(), "mcvideoBoolean")
+            // Annex F.1.2 types <associated-group-id> xs:string: the group identity is its text.
+            leaf("associated-group-id", associatedGroupId)
             wrapped("originated-by", originatedBy, "mcvideoURI")
             wrapped("mcvideo-client-id", clientId, "mcvideoString")
             wrapped("alert-ind-rcvd", alertReceived?.toString(), "mcvideoBoolean")
             wrapped("video-pull-url", videoPullUrl, "mcvideoURI")
-            // Annex F.1.2 types <associated-group-id> xs:string: the group identity is its text.
-            leaf("associated-group-id", associatedGroupId)
             if (emergencyAlertArea != null || groupGeoArea != null || ambientViewingType != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null || adhocEmergency != null ||
                 functionalAlias != null || calledFunctionalAlias != null || callToFunctionalAlias != null || reqType != null ||
                 endToEndSecurity != null || preconfiguredGroupId != null || requestType != null || responseType != null || releaseReason != null ||
@@ -113,7 +113,8 @@ data class McvideoInfo(
                 // <mcvideoString>. The reader takes either form (the element's text).
                 wrapped("req-type", reqType, "mcvideoString")
                 leaf("end-to-end-security", endToEndSecurity?.toString())
-                wrapped("preconfigured-group-id", preconfiguredGroupId, "mcvideoURI")
+                // Annex F.1.2: of xs:anyURI, its value the element's text.
+                leaf("preconfigured-group-id", preconfiguredGroupId)
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())
                 leaf("group-geo-area-ind", groupGeoArea?.toString())
                 leaf("release-reason", releaseReason)
