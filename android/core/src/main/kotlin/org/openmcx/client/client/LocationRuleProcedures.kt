@@ -92,7 +92,7 @@ class LocationRuleProcedures(private val client: McxClient) {
                     if (was == after) return@collect
                     // §9.2.1.7.2: rules with a functional alias criterion (TS 24.282 §8.2.6.2 "whenever a functional
                     // alias is activated or deactivated").
-                    val actions = lock.withLock { engines[service]?.takeIf { authorised(service) }?.aliasesChanged(was, after) } ?: return@collect
+                    val actions = lock.withLock { engines[service]?.takeIf { authorised(service) }?.aliasesChanged(was, after, client.aliasesAwaited(service)) } ?: return@collect
                     execute(service, actions)
                 }
             }

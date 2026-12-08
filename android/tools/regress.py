@@ -113,8 +113,10 @@ UNITS = [
     # Linux reference client as client-d (--peer-image).
     unit("mcdata", ["mcdata", "media-plane", "peer"], PM, ["S1", "S6"] + keys("S", (60, 67), (80, 82), 84),
          also=["S1", "S6"]),
-    # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85).
-    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85),
+    # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
+    # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103
+    # are skipped unless the fixture grants client-a the MCData ad hoc alert, "adhoc_alert" and "adhoc_alert_cancel").
+    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85, (100, 104)),
          also=["S1"]),
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its

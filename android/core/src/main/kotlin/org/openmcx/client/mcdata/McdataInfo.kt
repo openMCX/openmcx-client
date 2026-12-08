@@ -62,6 +62,15 @@ data class McdataInfo(
     val storeSpecificGroup: String? = null,
     /** In `<anyExt>`: the participant criteria of an ad hoc group communication (§9.2.2.2.1 step 3A, §24.2.2.1.1). */
     val participantCriteria: String? = null,
+    /**
+     * In `<anyExt>`, the ad hoc group emergency alert (§16.2A.1): raised or cancelled, the server's receipt of the request,
+     * the additional information the user gave with it; and a communication that follows such an alert, on its ad hoc
+     * group (§24.2.2.2.1 10)d)).
+     */
+    val adhocAlert: Boolean? = null,
+    val adhocAlertReceived: Boolean? = null,
+    val adhocInformation: String? = null,
+    val adhocAlertGroup: Boolean? = null,
 ) {
     fun encode(): String = Xml.document("mcdatainfo", NAMESPACE) {
         element("mcdata-Params") {
@@ -79,7 +88,8 @@ data class McdataInfo(
                 emergencyAlertArea != null || groupGeoArea != null || callToFunctionalAlias != null || functionalAlias != null ||
                 calledFunctionalAlias != null || preEstablishedSession != null || communicationState != null ||
                 storeAllPrivate != null || storeAllGroup != null || storeSpecificPrivate != null ||
-                storeSpecificGroup != null || participantCriteria != null) element("anyExt") {
+                storeSpecificGroup != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null ||
+                adhocInformation != null || adhocAlertGroup != null) element("anyExt") {
                 leaf("emergency-ind", emergency?.toString())
                 leaf("imminentperil-ind", imminentPeril?.toString())
                 leaf("alert-ind-rcvd", alertReceived?.toString())
@@ -94,6 +104,10 @@ data class McdataInfo(
                 leaf("pre-established-session-ind", preEstablishedSession?.toString())
                 leaf("mcdata-communication-state", communicationState)
                 leaf("comn-participants-criteria", participantCriteria)
+                leaf("adhoc-grp-emg-alert-grp-ind", adhocAlertGroup?.toString())
+                leaf("adhoc-additional-information", adhocInformation)
+                leaf("adhoc-alert-ind", adhocAlert?.toString())
+                leaf("adhoc-alert-ind-rcvd", adhocAlertReceived?.toString())
                 leaf("store-all-private-comms-in-msgstore", storeAllPrivate?.toString())
                 leaf("store-all-group-comms-in-msgstore", storeAllGroup?.toString())
                 leaf("store-specific-private-comms-in-msgstore", storeSpecificPrivate)
@@ -152,6 +166,10 @@ data class McdataInfo(
                 storeSpecificPrivate = ext("store-specific-private-comms-in-msgstore"),
                 storeSpecificGroup = ext("store-specific-group-comms-in-msgstore"),
                 participantCriteria = ext("comn-participants-criteria"),
+                adhocAlert = flag("adhoc-alert-ind"),
+                adhocAlertReceived = flag("adhoc-alert-ind-rcvd"),
+                adhocInformation = ext("adhoc-additional-information"),
+                adhocAlertGroup = flag("adhoc-grp-emg-alert-grp-ind"),
             )
         }
     }

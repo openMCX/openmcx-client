@@ -147,8 +147,13 @@ class Reporter {
             mbsfsa = radio[Dimension.MBSFSA_5G]?.takeIf { has(Dimension.MBSFSA_5G) && (want == null || want.mbsfsa) })
     }
 
-    /** §13.3.3.1: a request is answered at once, and resets the timer. */
-    @Synchronized fun answer(requestId: String, now: Long): Report = build(now).copy(id = requestId)
+    /**
+     * §13.3.3.1: a request is answered at once, and resets the timer; [withCoordinate] (MCData, TS 24.282 §6.2.5.1 4)c)):
+     * with the <CurrentCoordinate> whatever elements the configuration asks for.
+     */
+    @Synchronized fun answer(requestId: String, now: Long, withCoordinate: Boolean = false): Report = build(now).let { r ->
+        r.copy(id = requestId, location = if (withCoordinate && r.location.coordinate == null) r.location.copy(coordinate = position) else r.location)
+    }
 
     /** §13.3.4.1: a report due now, once the minimumReportInterval timer allows it. */
     @Synchronized fun poll(now: Long): Report? {

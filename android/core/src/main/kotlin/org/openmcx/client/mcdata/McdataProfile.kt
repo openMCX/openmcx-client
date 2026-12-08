@@ -118,6 +118,10 @@ object McdataAuthorisation {
     fun alertCancel(p: McdataProfile?, anyUser: Boolean = false): String? =
         p?.let { right(it, if (anyUser) "allow-cancel-emergency-alert-any-user" else "allow-cancel-emergency-alert") }
 
+    /** TS 24.282 §6.2.8.1.19: an ad hoc group emergency alert, or the [cancel]lation of one (this user's or another's). */
+    fun adhocAlert(p: McdataProfile?, cancel: Boolean): String? =
+        p?.let { right(it, if (cancel) "allow-cancel-adhoc-group-emergency-alert" else "allow-activate-adhoc-group-emergency-alert") }
+
     /** TS 24.282 §6.2.8.3.1.1: an emergency one-to-one communication with [target]. */
     fun privateCommunication(p: McdataProfile?, target: String?): String? = if (p == null) null else
         right(p, "allow-emergency-private-call") ?: entry(p, McdataProfile.EMERGENCY_PRIVATE, target, "UsePreConfigured", "LocallyDetermined")

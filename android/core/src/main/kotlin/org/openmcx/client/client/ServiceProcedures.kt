@@ -368,6 +368,7 @@ class ServiceProcedures(private val client: McxClient, val service: McService) {
     suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
         if (request.method == "MESSAGE") {
+            if (service == McService.MCDATA) return false // of MCData only the group dynamic data is done here
             val asserted = request.headers["P-Asserted-Service"]
             if (asserted != null && !asserted.contains(client.icsi(service))) return false
             val command = Multipart.parse(request.contentType, request.body)

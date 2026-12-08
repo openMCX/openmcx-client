@@ -31,11 +31,13 @@ internal object FdMedia {
      * PAYLOAD without Payload or Metadata IE, §6.2.2.3), the offer with "a=accept-types" of the signalling type only,
      * "a=file-selector", "a=file-transfer-id", "a=file-date" and "a=file-description" (RFC 5547), then the file in one
      * SEND (TS 24.582 §7.1.2.1) and the BYE once it is answered. [priority] "emergency" or "imminent" (§10.2.5.2.3
-     * 8)a0), 9)c)-d)).
+     * 8)a0), 9)c)-d)). An ad hoc group's goes within the pre-established session when there is one to use (§24.2.2.2.1), the
+     * REFER carrying the offer and the FD SIGNALLING PAYLOAD.
      */
-    suspend fun send(service: McdataMediaService, target: String, group: Boolean, name: String, contents: ByteArray, type: String,
+    suspend fun send(service: McdataMediaService, to: String, group: Boolean, name: String, contents: ByteArray, type: String,
                      mandatory: Boolean, completion: Boolean, priority: String, ids: MessageIds = MessageIds()): MediaCommunication {
         val s = service.internals
+        val target = s.sds.adhocTarget(to)
         val emergency = priority == "emergency"; val imminent = priority == "imminent"
         if (priority != "normal" && AdhocTarget.of(target) != null) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
@@ -47,7 +49,10 @@ internal object FdMedia {
         c.applicationId = ids.applicationId; c.extendedApplicationId = ids.extendedApplicationId
         c.emergency = emergency; c.imminentPeril = imminent
         s.add(c)
-        var local = s.protect(c, s.localMedia("sendonly", acceptTypes = listOf(McdataService.SIGNALLING)), target, group)
+        // §24.2.2.2.1 12): within the pre-established session, the session's media with the file's attributes (§10.2.5.2.1).
+        val overSession = c.adhoc && s.goesOverSession(target)
+        var local = s.protect(c, if (overSession) service.preSession.media("actpass", "sendonly").copy(acceptTypes = listOf(McdataService.SIGNALLING))
+            else s.localMedia("sendonly", acceptTypes = listOf(McdataService.SIGNALLING)), target, group)
         // RFC 5547: the selector describes what is transferred, which for a protected file is its protected series.
         var transferred = contents
         fun described(media: MsrpMedia): MsrpMedia {
@@ -66,15 +71,15 @@ internal object FdMedia {
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
         val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent,
             alert = if (emergency) s.alertIndication(target, group) else null)
-        val parts = s.targetParts(target, group, info, local)
-        parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
+        val payload = Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
+        val parts = s.targetParts(target, group, info, local) + payload
         s.event("communication ${c.id}: file $name (${transferred.size} octets) to $target over the media plane")
         // TS 24.282 §10.2.5.2.3 8)d) (§6.2.8.3.3), 9)e)-f) (§6.2.8.1.2, §6.2.8.1.12): the Resource-Priority of the request,
         // or of the group's in-progress state; 8)a0), 9)c)-d): the states a priority request moves (§6.2.8.3.2,
         // §6.2.8.1.1, §6.2.8.1.9), its response granting or returning them (§6.2.8.1.4, §6.2.8.1.5, §6.2.8.3.4, §6.2.8.3.5).
         val level = service.priority.level(group, c.adhoc, target, emergency, imminent)
         if (emergency || imminent) service.priority.requested(group, target, emergency, imminent, false)
-        try { s.establish(c, parts, s.headers("fd", level), local, ::described) }
+        try { if (overSession) s.establishOverSession(c, target, group, info, local, payload) else s.establish(c, parts, s.headers("fd", level), local, ::described) }
         catch (e: SdsError) { if (emergency || imminent) service.priority.answered(e.status ?: 500, null); throw e }
         if (emergency || imminent) service.priority.answered(c.status ?: 200, c.warning)
         s.transmit(c, "file") { it.send(McdataMediaService.FILE, transferred) }
@@ -83,7 +88,7 @@ internal object FdMedia {
         c.msrp?.close()
         // TS 24.282 §10.2.5.2.3: the BYE once the file is transferred (the Reason of §9.2.3.2.3 is a standalone SDS's).
         s.priorityReleased(c)
-        c.dialog?.let { s.peer.bye(it) }
+        s.hangUp(c)
         s.event("communication ${c.id}: file sent, session released")
         return c
     }

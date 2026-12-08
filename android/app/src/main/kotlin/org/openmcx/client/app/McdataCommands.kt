@@ -18,7 +18,7 @@ import org.openmcx.client.mcdata.sendAdhoc
  */
 internal object McdataCommands {
     val NAMES = setOf("ipcon", "ipcon-ping", "ipcon-status", "sds-status", "sds-status-values", "sds-status-received",
-        "msgstore-ctrl", "msgstore", "sds-adhoc")
+        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-gdd-subscribe", "mcdata-gdd-resubscribe", "mcdata-gdd-unsubscribe", "mcdata-gdd")
 
     suspend fun execute(cmd: String, args: List<String>): Any = when (cmd) {
         // TS 24.282 §20.2.1: ipcon <MCData ID> | ipcon fa=<functional alias> | ipcon close
@@ -57,7 +57,7 @@ internal object McdataCommands {
         }
         // TS 24.282 §21.2: msgstore <operation> ..., one message store or notification client procedure per operation
         "msgstore" -> msgstore(args)
-        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>> <text…> [--disposition d]
+        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>|alert[=<ad hoc group>]> <text…> [--disposition d]
         // (the media plane takes the same target as adhoc=<...> in sds-media, sds-session and fd-media; fa=<alias> there
         // names a functional alias, TS 24.282 §22)
         "sds-adhoc" -> {
@@ -72,8 +72,18 @@ internal object McdataCommands {
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("group", sent.target).put("plane", sent.plane)
         }
+        // TS 24.282 §8.2.7: mcdata-gdd-subscribe <group> [fetch], mcdata-gdd-resubscribe <group>, mcdata-gdd-unsubscribe <group>,
+        // mcdata-gdd (the data of each group)
+        "mcdata-gdd-subscribe" -> JSONObject().put("status", procedures().gddSubscribe(args[0], fetch = "fetch" in args.drop(1)).status)
+        "mcdata-gdd-resubscribe" -> JSONObject().put("status", procedures().gddResubscribe(args.single()).status)
+        "mcdata-gdd-unsubscribe" -> JSONObject().put("status", procedures().gddResubscribe(args.single(), end = true).status)
+        "mcdata-gdd" -> JSONObject(procedures().state.value.groupDynamicData.mapValues { (_, g) ->
+            JSONObject().put("subscribed", g.subscribed).put("notifications", g.notifications).put("members", JSONObject(g.data?.members.orEmpty().associate {
+                it.id to JSONObject().put("clients", JSONArray(it.clients)).put("functional_aliases", JSONArray(it.functionalAliases)) })) })
         else -> throw IllegalArgumentException("unknown command $cmd")
     }
+
+    private fun procedures() = Engine.client?.dataProcedures ?: throw IllegalStateException("MCData not provisioned")
 
     /**
      * The options of a message or file before its target, taken off [words]: `conversation=<id>`, `reply=<message ID>` (and

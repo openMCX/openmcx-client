@@ -372,7 +372,8 @@ object Engine {
             config.mcdata?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCDATA, it.psi, it.userId)) }
             config.mcvideo?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCVIDEO, it.psi, it.userId)) }
         }
-        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }) { service -> groupsOf(service) }
+        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }, { service -> groupsOf(service) },
+            mcdataAdhoc = { c.mcdataProfile?.allows("allow-activate-adhoc-group-emergency-alert") == true })
         alerts = center
         alertHandlers.forEach { h ->
             h.listener = alertListener
@@ -392,6 +393,10 @@ object Engine {
             if (h.service == org.openmcx.client.location.LocationService.MCDATA) mcdataMedia?.let { m ->
                 m.priority.alerts = h.groupStore
                 // TS 24.282 §6.2.7.4 3)b)ii): an alert cancelled together with a communication's emergency.
+                // TS 24.282 §24.2.2.1.1 NOTE 1: the ad hoc group of an ad hoc alert, for a communication that follows it.
+                mcdata?.adhocAlertGroup = { h.adhocAlertGroup() }
+                // TS 24.282 §16.2A.1.1, §16.2A.1.5: the ad hoc alert's group comes in a MESSAGE of its own, after the 2xx.
+                c.scope.launch { h.adhoc.collect { alertsChanged() } }
                 m.onAlertCancelled = { group, originator, by -> h.cancelledInCall(group, originator, by); alertsChanged() }
             }
             // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.

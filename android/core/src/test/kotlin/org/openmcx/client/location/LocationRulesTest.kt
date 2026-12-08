@@ -119,6 +119,25 @@ class LocationRulesTest {
         assertTrue(runCatching { GroupAreas.parse(groupDoc("<gi:permitted-geographic-area/>")) }.isFailure)
     }
 
+    /** TS 24.282 §22.2.1.2 p3 (D39): another alias's change before the activation takes effect leaves the lock. */
+    @Test fun theLocationLockWaitsForTheActivation() {
+        val e = LocationRuleEngine().apply { setRules(ProfileRules.parse(mcpttProfile)) }
+        e.at(outArea)
+        assertEquals(listOf("sip:fa1@x"), e.at(inArea).activate)
+        e.aliasesChanged(emptySet(), setOf("sip:other@x"), awaited = setOf("sip:fa1@x"))
+        assertTrue("sip:fa1@x" in e.aliasesByLocation)
+        e.aliasesChanged(setOf("sip:other@x"), setOf("sip:other@x", "sip:fa1@x"))
+        assertTrue("sip:fa1@x" in e.aliasesByLocation)
+        // No longer active, though still listed as asked for: it ends.
+        e.aliasesChanged(setOf("sip:other@x", "sip:fa1@x"), setOf("sip:other@x"), awaited = setOf("sip:fa1@x"))
+        assertFalse("sip:fa1@x" in e.aliasesByLocation)
+        // Neither active nor awaited any more (the activation refused): it ends too.
+        e.at(outArea)
+        e.at(inArea)
+        e.aliasesChanged(setOf("sip:other@x"), emptySet())
+        assertFalse("sip:fa1@x" in e.aliasesByLocation)
+    }
+
     /** §9A.2.1.4: entering the activation area activates, leaving the deactivation area deactivates; the first position only places. */
     @Test fun locationBasedFunctionalAlias() {
         val e = LocationRuleEngine().apply { setRules(ProfileRules.parse(mcpttProfile)) }

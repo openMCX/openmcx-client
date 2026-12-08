@@ -109,6 +109,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     var accept: (suspend (ReceivedSds) -> Boolean)? = null
     /** The media plane (TS 24.282 §9.2.3, §9.2.4): standalone SDS above the signalling-plane limit, SDS sessions. */
     var media: McdataMediaService? = null
+    /** The ad hoc group of the ongoing ad hoc group emergency alert, the user's or another's (EmergencyAlerts.adhocAlertGroup). */
+    @Volatile var adhocAlertGroup: () -> String? = { null }
     /** The applications messages and files may be for (§9.2.1.2 7), 8)). */
     val applications = McdataApplications(config.applications, config.extendedApplications)
     /** The conversations of the messages and files (§9.2.1.2 3), 4)). */

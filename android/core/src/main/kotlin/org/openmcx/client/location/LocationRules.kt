@@ -300,9 +300,11 @@ class LocationRuleEngine(val groupAreasApply: Boolean = true) {
      * §9.2.1.7.2 (TS 24.282 §8.2.6.2: "evaluated ... whenever a functional alias is activated or deactivated"): the
      * active aliases changed from [before] to [after]; a rule one of whose aliases became active is fulfilled when its
      * location criterion is met at the last position (inside an area it enters, outside one it leaves; none: met).
+     * An alias a location criterion activated stays so (TS 24.282 §22.2.1.2) until it is no longer active: one of [awaited],
+     * asked for and not active yet, is not ended by a change of the others.
      */
-    @Synchronized fun aliasesChanged(before: Set<String>, after: Set<String>): RuleActions {
-        aliasesByLocation.retainAll(after)
+    @Synchronized fun aliasesChanged(before: Set<String>, after: Set<String>, awaited: Set<String> = emptySet()): RuleActions {
+        aliasesByLocation.retainAll { it in after || (it in awaited && it !in before) }
         val fulfilled = mutableMapOf<String, Pair<Boolean, Boolean>>()
         for (rule in rules.rules) {
             if (rule.aliases.isEmpty() || rule.aliases.none { it in after && it !in before }) continue

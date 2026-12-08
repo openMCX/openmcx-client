@@ -38,6 +38,8 @@ class AlertCenter(
     private val video: () -> McvideoService?,
     /** The groups of each service, to find the selected group's counterpart. */
     private val groups: (LocationService) -> List<String>,
+    /** Whether the MCData user profile grants the ad hoc group emergency alert. */
+    private val mcdataAdhoc: () -> Boolean = { false },
 ) {
     private fun handler(service: LocationService) = handlers.firstOrNull { it.service == service }
 
@@ -47,8 +49,11 @@ class AlertCenter(
         LocationService.MCDATA.takeIf { handler(it) != null },
         LocationService.MCVIDEO.takeIf { video() != null })
 
-    /** The services an ad hoc group emergency alert can go through. */
-    fun adhocServices(): List<LocationService> = listOf(LocationService.MCPTT, LocationService.MCVIDEO).filter { handler(it) != null }
+    /**
+     * The services an ad hoc group emergency alert can go through; MCData when its user profile grants it (TS 24.282
+     * §6.2.8.1.19; without a profile only when asked for by name, as most servers then refuse it).
+     */
+    fun adhocServices(): List<LocationService> = LocationService.entries.filter { handler(it) != null && (it != LocationService.MCDATA || mcdataAdhoc()) }
 
     /** The MCVideo group selected for MCVideo (TS 24.281 §9.2.4), [selected] if [service] has it, else the service's first group. */
     fun groupFor(service: LocationService, selected: String?): String? {
@@ -104,9 +109,9 @@ class AlertCenter(
         return out
     }
 
-    /** An ad hoc group emergency alert to the users [criteria] select, through [only] or MCPTT and MCVideo. */
+    /** An ad hoc group emergency alert to the users [criteria] select, through [only] or every service that can ([adhocServices]). */
     suspend fun adhoc(criteria: String, only: LocationService?, location: EmergencyLocation?): List<AlertOutcome> =
-        adhocServices().filter { only == null || it == only }.map { service ->
+        (if (only == null) adhocServices() else listOf(only).filter { handler(it) != null }).map { service ->
             AlertOutcome(service, runCatching { handler(service)!!.sendAdhoc(criteria, location) }.exceptionOrNull())
         }
 

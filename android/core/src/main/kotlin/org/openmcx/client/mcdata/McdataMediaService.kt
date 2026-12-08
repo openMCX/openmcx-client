@@ -59,6 +59,8 @@ interface McdataMediaPeer {
     fun aliasInUse(): String? = null
     /** An initial INVITE to the MCData PSI; ACKed and with its dialog when 2xx. */
     suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?>
+    /** The same to [uri], the MCData session identity of an ad hoc group session rejoined (TS 24.282 §24.2.5.1.1). */
+    suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> = invite(parts, headers)
     suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse
     suspend fun bye(dialog: Dialog, headers: List<Pair<String, String>> = emptyList())
     suspend fun info(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse
@@ -109,8 +111,9 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
     override fun resourcePriority(level: String) = client.serviceResourcePriorities["mcdata"]
         ?.get(if (level == "imminent_peril") "imminent" else level)?.takeIf { it.isNotBlank() }
     override fun aliasInUse() = client.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
-    override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
-        val request = ua.newRequest("INVITE", mcdata.psi, NameAddr(mcdata.psi))
+    override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>) = inviteTo(mcdata.psi, parts, headers)
+    override suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
+        val request = ua.newRequest("INVITE", uri, NameAddr(uri))
         headers.forEach { (k, v) -> request.headers.add(k, v) }
         if (headers.none { it.first.equals("Accept", ignoreCase = true) })
             request.headers.add("Accept", InviteAccept.of(McdataInfo.CONTENT_TYPE))
@@ -211,6 +214,8 @@ class MediaCommunication(
     @Volatile var imminentPeril = false
     /** An ad hoc group communication (TS 24.282 §24); its group is the one the server names (§24.2.2.1.1 step 4). */
     @Volatile var adhoc = false
+    /** Its MCData session identity, once established (§24.2.5: what a rejoin names). */
+    @Volatile var sessionIdentity: String? = null
     /** Functional aliases (§22): the alias the sender presented, and the alias this communication was sent to. */
     @Volatile var senderAlias: String? = null
     @Volatile var calledAlias: String? = null
@@ -500,13 +505,14 @@ class McdataMediaService(
 
     /**
      * The INVITE of a communication, its 2xx and the MSRP connection; the communication fails otherwise. [rekeyed]: the
-     * offer again after a KMS Redirect Response changed the communication's key.
+     * offer again after a KMS Redirect Response changed the communication's key. [rejoin]: the MCData session identity to
+     * send it to instead of the PSI.
      */
     private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, offer: MsrpMedia,
-                                  rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
+                                  rejoin: String? = null, rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
         var local = offer
         c.localMedia = local
-        var (response, dialog) = try { peer.invite(parts, headers) } catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+        var (response, dialog) = try { if (rejoin != null) peer.inviteTo(rejoin, parts, headers) else peer.invite(parts, headers) } catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
         val alias = c.peer?.let(AliasTarget::of)
         if (dialog == null && response.status == 300 && alias != null) {
             // §22 with §9.2.2.2.1: the MCData ID the server selected for the alias is invited, naming the alias called.
@@ -533,6 +539,7 @@ class McdataMediaService(
         c.warning = response.headers["Warning"]
         if (dialog == null) { fail(c, failure(response), "refused"); throw SdsError(failure(response), response.status) }
         c.dialog = dialog
+        c.sessionIdentity = dialog.remoteTarget
         val sdp = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == "application/sdp" }
         try {
             val remote = MsrpMedia.parse(sdp?.text ?: throw SdsError("2xx without SDP"))
@@ -595,27 +602,32 @@ class McdataMediaService(
      * pre-established session a REFER "BYE" (§9.2.5.4.1.1), the session staying.
      */
     private suspend fun hangUp(c: MediaCommunication, headers: List<Pair<String, String>> = emptyList()) {
-        if (c.preEstablished) preSession.leave(c) else c.dialog?.let { peer.bye(it, headers) }
+        if (c.preEstablished) preSession.leave(c, headers.filter { it.first == "Reason" }) else c.dialog?.let { peer.bye(it, headers) }
     }
 
     /**
      * Whether a communication with [target] goes over the pre-established session: the REFER of TS 24.282 §9.2.5 names one
-     * user or group by its URI; an ad hoc group (§24.2.2.2.1 is not implemented) and a functional alias go on demand.
+     * user or group by its URI, that of §24.2.2.2.1 an ad hoc group's participants ([AdhocTarget.overSession]); a
+     * functional alias goes on demand.
      */
-    private fun goesOverSession(target: String) = preSession.usable && AdhocTarget.of(target) == null && AliasTarget.of(target) == null
+    private fun goesOverSession(target: String) = preSession.usable && AdhocTarget.of(target)?.overSession != false && AliasTarget.of(target) == null
 
     /**
      * TS 24.282 §9.2.5.2.1.1, §9.2.5.3.1.1: the communication within the pre-established session, its offer the
      * session's media (TS 24.582 §12.1) with the PCK of a one-to-one communication; then this client connects to the
      * session's MSRP URI (TS 24.582 §6.1.1.2.1). Returns the MCData-Info of the "establish-success".
+     * An ad hoc group's (§24.2.2.2.1): [file] the FD SIGNALLING PAYLOAD of a file, [rejoin] the MCData session identity of the
+     * session rejoined (§24.2.5.2.1). [offer]: the media, when protected already.
      */
     private suspend fun establishOverSession(c: MediaCommunication, target: String, group: Boolean, info: McdataInfo, direction: String,
                                              priority: Boolean = false, extraParts: List<Part> = emptyList(),
                                              extraHeaders: List<Pair<String, String>> = emptyList(),
-                                             before: McdataPriority.States? = null, emergencyBefore: Boolean? = null): McdataInfo {
-        val local = protect(c, preSession.media("actpass", direction), target, group)
+                                             before: McdataPriority.States? = null, emergencyBefore: Boolean? = null,
+                                             offer: MsrpMedia? = null, file: Part? = null, rejoin: String? = null): McdataInfo {
+        val local = offer ?: protect(c, preSession.media("actpass", direction), target, group)
         c.localMedia = local
-        val granted = try { preSession.originate(c, target, info, local, extraParts, extraHeaders, priority) }
+        val adhoc = AdhocTarget.of(target)
+        val granted = try { if (adhoc != null) preSession.originateAdhoc(c, adhoc, info, local, file, rejoin) else preSession.originate(c, target, info, local, extraParts, extraHeaders, priority) }
             catch (e: SdsError) {
                 // A communication the user left meanwhile has had its release (§6.2.8.1.17, §6.2.8.1.18) already.
                 if (c.ended) throw e
@@ -643,15 +655,17 @@ class McdataMediaService(
      * ("a=sendonly", "actpass", §9.2.3.2.1), the MSRP connection, one SEND with the SDS SIGNALLING PAYLOAD and DATA
      * PAYLOAD (§6.1.1.2.4), then on its 200 the BYE with Reason "SIP;cause=200;text=\"transmission succeeded\"".
      */
-    suspend fun sendStandalone(target: String, text: String, group: Boolean, disposition: DispositionRequest? = null,
+    suspend fun sendStandalone(to: String, text: String, group: Boolean, disposition: DispositionRequest? = null,
                                conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false,
                                payloadType: Int = PayloadType.TEXT, applicationId: Int? = null, extendedApplicationId: ExtendedApplicationId? = null): SentSds {
+        val target = sds.adhocTarget(to)
         // TS 24.282 §9.2.3.2.3 with §11.1: the group document's rules (checked already when the SDS service chose the plane).
         requireAdhoc(target)
         if (!checked) peer.transmission("sds", target, group, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
         val c = outgoing("sds", target, group, conversationId)
         add(c)
         val info = requestInfo(if (group) "group-sds" else "one-to-one-sds", target, group)
+        // TS 24.282 §24.2.2.2.1 for an ad hoc group.
         event("communication ${c.id}: standalone SDS of ${text.length} characters to $target over the media plane")
         // TS 24.282 §9.2.5.2.1.1 and §9.2.5.3.1.1: within the pre-established session when there is one to use.
         if (goesOverSession(target)) establishOverSession(c, target, group, info, "sendonly")
@@ -676,7 +690,25 @@ class McdataMediaService(
      * TS 24.282 §9.2.4.2.3: an SDS session, one-to-one or group, "a=sendrecv"; [priority] "emergency" (§6.2.8.3.2
      * one-to-one, §6.2.8.1.1 group, either with an emergency alert when [alert]) or "imminent" (§6.2.8.1.9, group only).
      */
-    suspend fun openSession(target: String, group: Boolean, priority: String = "normal", alert: Boolean = false): MediaCommunication {
+    suspend fun openSession(target: String, group: Boolean, priority: String = "normal", alert: Boolean = false): MediaCommunication =
+        openSession(sds.adhocTarget(target), group, priority, alert, null)
+
+    /** The ad hoc group session last taken part in, its own or one invited to ([rejoinAdhoc]). */
+    @Volatile var lastAdhoc: MediaCommunication? = null
+        private set
+
+    /**
+     * TS 24.282 §24.2.5.1.1: rejoin the ad hoc group session left: the INVITE of §24.2.2.1.1 to its MCData session identity,
+     * naming its ad hoc group; §24.2.5.2.1: one that went over the pre-established session by a REFER within it.
+     */
+    suspend fun rejoinAdhoc(): MediaCommunication {
+        val last = lastAdhoc ?: throw SdsError("no ad hoc group session to rejoin")
+        val group = last.group?.takeIf { ':' in it.substringBefore(' ') } ?: throw SdsError("the ad hoc group of the session is not known")
+        if (!last.ended) throw SdsError("still in the ad hoc group session")
+        return openSession(AdhocTarget.PREFIX + AdhocTarget(group = group).spec(), false, "normal", false, last)
+    }
+
+    private suspend fun openSession(target: String, group: Boolean, priority: String, alert: Boolean, rejoin: MediaCommunication?): MediaCommunication {
         val emergency = priority == "emergency"; val imminent = priority == "imminent"
         val adhoc = AdhocTarget.of(target) != null
         if (priority != "normal" && adhoc) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
@@ -702,19 +734,19 @@ class McdataMediaService(
         val emergencyBefore = this.priority.emergencyState
         // TS 24.282 §6.2.8.3.2, §6.2.8.1.1, §6.2.8.1.9: the states the request moves.
         this.priority.requested(group, target, emergency, imminent, alertInd == true)
-        if (goesOverSession(target)) {
+        if (if (rejoin != null) rejoin.preEstablished && preSession.usable else goesOverSession(target)) {
             // TS 24.282 §9.2.5.2.1.1 1a), §9.2.5.3.1.1 3A)-3D): within the pre-established session, a priority one too;
             // the Resource-Priority for a group (§6.2.8.1.2, §6.2.8.1.12), the alert's location in the REFER's body.
             val rp = if (group) level?.let { l -> peer.resourcePriority(l)?.let { listOf("Resource-Priority" to it) } } ?: emptyList() else emptyList()
             val granted = establishOverSession(c, target, group, info, "sendrecv", priority = emergency || imminent,
                 extraParts = listOfNotNull(location), extraHeaders = rp, before = before,
-                emergencyBefore = emergencyBefore)
+                emergencyBefore = emergencyBefore, rejoin = rejoin?.sessionIdentity)
             granted(c, group, granted)
         } else {
             val local = protect(c, localMedia("sendrecv"), target, group)
             val parts = targetParts(target, group, info, local)
             location?.let { parts += it }
-            try { establish(c, parts, headers("sds", level), local) }
+            try { establish(c, parts, headers("sds", level), local, rejoin?.sessionIdentity) }
             catch (e: SdsError) { if (emergency || imminent) this.priority.answered(e.status ?: 500, null); throw e }
             // TS 24.282 §6.2.8.3.4, §6.2.8.1.4: the 2xx grants the request (an imminent peril one waits for the SIP INFO
             // of §6.2.8.1.13 when warned 149).
@@ -722,6 +754,7 @@ class McdataMediaService(
         }
         // A plain session on a group in an in-progress state takes part at that state's level (§6.2.8.1.2, §6.2.8.1.12).
         if (group && !emergency && !imminent && level != null) settle(c, true, this.priority.states)
+        if (c.adhoc) lastAdhoc = c
         c.advance("connecting", "open"); changed(c)
         return c
     }
@@ -1028,6 +1061,8 @@ class McdataMediaService(
         c.localMedia = local
         val request = tx.request
         c.dialog = pre?.dialog ?: Dialog.fromRequest(request, tx.localTag)
+        // TS 24.282 §24.2.5: an ad hoc group session this user may rejoin once it left it.
+        if (c.adhoc && c.kind == "session" && pre == null) { c.sessionIdentity = c.dialog?.remoteTarget; lastAdhoc = c }
         val expires = request.headers["Session-Expires"]?.substringBefore(';')?.trim()
         tx.respond(200, local.encode(clock()).toByteArray(), "application/sdp", listOfNotNull(
             "Contact" to peer.contact(if (file != null) "fd" else "sds"), "Require" to "timer", "Supported" to "timer",
@@ -1160,7 +1195,11 @@ class McdataMediaService(
         suspend fun alertIndication(target: String, group: Boolean) = this@McdataMediaService.alertIndication(target, group, false)
         fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(target, group, info, media)
         suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia,
-                              rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, rekeyed)
+                              rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, null, rekeyed)
+        fun goesOverSession(target: String) = this@McdataMediaService.goesOverSession(target)
+        suspend fun establishOverSession(c: MediaCommunication, target: String, group: Boolean, info: McdataInfo, offer: MsrpMedia, file: Part) =
+            this@McdataMediaService.establishOverSession(c, target, group, info, offer.direction, offer = offer, file = file)
+        suspend fun hangUp(c: MediaCommunication) = this@McdataMediaService.hangUp(c)
         suspend fun offeredOverSession(tx: MediaInvite, parts: List<Part>, info: McdataInfo, sdp: String, pre: McdataPreSession) =
             this@McdataMediaService.offeredOverSession(tx, parts, info, sdp, pre)
         fun priorityFromServer(c: MediaCommunication, info: McdataInfo) = this@McdataMediaService.priorityFromServer(c, info)
