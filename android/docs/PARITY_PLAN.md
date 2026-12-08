@@ -25,11 +25,11 @@ State on `android-final` (2026-11-26), all phases merged; the "Status" section b
 | Groups | regroups, temporary groups | both (phase 2) | none |
 | Emergency, imminent peril, alerts | all three services, ad hoc group alerts | the same; MCData emergency and imminent peril communications over the media plane and the pre-established session (phases 4, 5); the MCPTT annex G states, G.1 to G.20 (the ad hoc ones, G.14 to G.20, since) | ad hoc group MCData emergency; the MCData in-progress emergency cancel by MESSAGE outside a communication (6.2.7.5) (the MDEG/MDEGC/MDEA/MDIG/MDIGC/MDEPC/MDEPP state machines of TS 24.282 6.2.8: done, branch `android-q2-mcdata`) |
 | Functional aliases | all, location based activation | all, location based activation (phase 6), media-plane communications to an alias (phase 4b) | the per-alias user status subscription, FD over HTTP to an alias |
-| Pre-established sessions | MCPTT (TS 24.379 8, ICE), MCData (TS 24.282 18.3, emergency included) | both (phase 5: host candidates only; MCPTT ad hoc calls since) | ICE checks; protected calls over the MCPTT session other than the originated ad hoc call |
+| Pre-established sessions | MCPTT (TS 24.379 8, ICE), MCData (TS 24.282 18.3, emergency included), MCVideo (TS 24.281 8) | all three (phase 5: host candidates only; MCPTT ad hoc calls and the MCVideo session since) | ICE checks; protected calls over the MCPTT session other than the originated ad hoc call |
 | MCData SDS | signalling plane and media plane (MSRP), SDS sessions, ad hoc | the same (phases 4, 4b), MSRP bodies protected | none |
 | MCData FD | HTTP and media plane, deferral, extension, release | the same (phase 4), protected media-plane files | FD by reference to a stored object |
 | MCData other | IP connectivity, enhanced status, communication release, message store, notification channels | all (phases 4, 4b) | IP connectivity to the phone's own IP stack (no `VpnService`), IPv6 in the tunnel; message store upload, retrieve, folder copy/move, notification restart; data streaming |
-| Location | the three services, location rules, group geographic areas, SEAL (TS 24.545) | the same (phase 6) | MCData group configuration rules (as Linux), MCVideo affiliation rules, hysteresis |
+| Location | the three services, location rules, group geographic areas, SEAL (TS 24.545) | the same (phase 6) | MCData group configuration rules (as Linux), hysteresis (the MCVideo affiliation rules: done since, coverage-90) |
 | MCVideo | see FEATURES.md | calls, push and pull, ambient viewing, remote transmission, protected video, XML signalling protection, T100-T104, priority, rejoin, ad hoc emergency, settings and remote affiliation, GDD, KMS redirect (phase 7) | other KMSs' certificates (CertCache), ad hoc participant modification |
 | End-to-end protection | GMK, PCK, XML signalling for the three services | the same: media, XML signalling for the three services, protected MCData payloads, files and MSRP bodies | none (protected MCPTT ad hoc floor control and MCVideo ad hoc transmission control work with the server fix on `android-server-faults`) |
 
@@ -58,7 +58,7 @@ P.3.9, P.4.5, P.5.1's location) are bench or suite faults, listed there with the
 | 4: MCData media plane | partial | the emergency alert with a session sent without a location when the phone has no position; ad hoc group emergency and imminent peril communications (refused locally, as the server does) |
 | 4b: IP connectivity, enhanced status, message store | partial | IP connectivity to the phone's own IP stack (no `VpnService`/TUN), the implicit target by IP information, IPv6 in the tunnel; message store upload, retrieve, folder copy/move and notification restart; FD by reference to a stored object |
 | 5: pre-established sessions | partial | ICE connectivity checks (host candidates only); protected calls over the MCPTT session other than the originated ad hoc call; steps 9 and 13 of §17.2.2.2.1; FD over the MCData session (TS 24.282 has none) |
-| 6: location rules | done, with limits | MCData group configuration rules (§8.2.6.3, as the Linux client), MCVideo affiliation rules and the MCVideo group geographic area notice, hysteresis |
+| 6: location rules | done, with limits | MCData group configuration rules (§8.2.6.3, as the Linux client), hysteresis (the MCVideo affiliation rules and the group geographic area notice: done since) |
 | 7: MCVideo remainder and protection | partial | other KMSs' certificates (KMS CertCache); ad hoc participant modification. The p7 suite failures are fixed on `android-q3-mcvideo` (TEST_REPORT.md, "MCVideo suite fixes") |
 
 Done on branch `android-q2-mcdata` (the MCData suite failures of `android-mcdata-real-p7`): the service configuration's
@@ -100,6 +100,16 @@ all **fixed on openmcx-server branch `android-server-faults`**, not yet on the s
   (Kamailio patch 0010, `openmcx-kamailio:6.1.4-14`).
 - Still open: the MCPTT pre-established session: the server records ICE as failed for a phone that answers no STUN and
   uses the SDP addresses (works on the lab; a NATed phone would need latching).
+
+## Coverage-90, MCPTT and MCVideo (unit-tested, no lab run yet)
+
+What the Linux client's coverage-90 work added ([coverage-90/PLAN.md](coverage-90/PLAN.md)), ported since the phases below:
+- **MCPTT:** 'Releasing' at a hang-up, the pre-emptive request, speech in pending Release, SDP without `mc_floor_ssrc`
+  and with `mc_no_floor_ctrl`, the GMK of a temporary group for its constituents. Also a fault older than the port: floor
+  control under the CSK over a pre-established session used SRTCP indexes twice from one call to the next.
+- **MCVideo:** the transmission control rules, transmission control of server calls under the CSK, busy refusals and
+  ambient viewing rights, affiliation rules and group areas, the emergency and imminent peril states, alias group
+  binding, the remote change of the selected group, and the pre-established session with its calls (V7 to V10).
 
 ## Phases
 
@@ -234,8 +244,9 @@ Rough total: 10 to 14 weeks of work for one developer. Phases 4 and 5 are half o
 
 The same as for the Linux client:
 - off-network;
-- interconnection and migration;
-- MCVideo pre-established sessions.
+- interconnection and migration.
+
+MCVideo pre-established sessions, out of scope here at first, are done since ("Coverage-90").
 
 ## Future work
 
