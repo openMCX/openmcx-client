@@ -109,6 +109,8 @@ class VideoMediaSession(
     @Volatile var protection: CallProtection? = null
     /** The call's transmission events (the UI and the service). */
     var events: TransmissionListener? = null
+    /** This user's MCVideo ID, which names its transmission (TS 24.581 §9.2.21). Set before [start]. */
+    @Volatile var ownUser: String? = null
     /** The decoder of received video, from the first key picture on (the app shows its output). */
     @Volatile var renderer: VideoRenderer? = null
         private set
@@ -138,7 +140,8 @@ class VideoMediaSession(
         this.remote = remote
         videoPt = ownVideoPayloadType
         control = TransmissionParticipant(scope, remote.controlSsrc ?: 0, ::sendControl, this, priority,
-            timers = timers, receptionPriority = receptionPriority)
+            timers = timers, receptionPriority = receptionPriority,
+            ownUser = ownUser, ownAudioSsrc = local.audioSsrc, ownVideoSsrc = local.videoSsrc)
         jobs += scope.launch(Dispatchers.IO) { receiveVideo() }
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         jobs += scope.launch(Dispatchers.IO) {
@@ -359,6 +362,7 @@ class VideoMediaSession(
     override fun queued(position: Int?) { events?.queued(position) }
     override fun timeout(what: String) { events?.timeout(what) }
     override fun ended(byServer: Boolean) { events?.ended(byServer) }
+    override fun endNotified(user: String?) { events?.endNotified(user) }
 
     companion object {
         /** Pictures of more packets than this are paced. */

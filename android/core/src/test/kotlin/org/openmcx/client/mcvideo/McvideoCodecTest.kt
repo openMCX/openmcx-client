@@ -74,8 +74,28 @@ class TransmissionTest {
         assertNull(TransmissionMessage(TxType.MEDIA_TRANSMISSION_NOTIFICATION, 9).automaticReception)
         for (bad in listOf(bytes(0), bytes(0, 2), bytes(1, 0), bytes(0, 0, 0))) {
             val packet = TransmissionMessage(TxType.MEDIA_TRANSMISSION_NOTIFICATION, 9, fields = listOf(TxField.RECEPTION_MODE to bad)).encode()
-            assertTrue(runCatching { TransmissionMessage.decode(packet) }.exceptionOrNull() is TransmissionCodecError)
+            // §9.1.4 step 3: the incorrect field is ignored, not the message.
+            assertNull(TransmissionMessage.decode(packet).field(TxField.RECEPTION_MODE))
         }
+    }
+
+    /** §9.1.4 steps 2 and 3: a syntactically incorrect field is ignored, unknown ones are kept aside, and the rest of the message used. */
+    @Test fun incorrectFieldsAreIgnored() {
+        val name = "MCV1".toByteArray() + byteArrayOf(0, 0)
+        val bad = listOf(TxField.PRIORITY to bytes(5), TxField.PRIORITY to bytes(5, 1), TxField.RECEPTION_PRIORITY to bytes(5, 1),
+            TxField.DURATION to bytes(1), TxField.REJECT_CAUSE to bytes(1), TxField.QUEUE_INFO to bytes(1, 0, 0), TxField.TRANSMITTING_USER_ID to bytes(),
+            TxField.PERMISSION_TO_REQUEST to bytes(0, 2), TxField.MESSAGE_SEQUENCE to bytes(1, 2, 3), TxField.SOURCE to bytes(0), TxField.MESSAGE_TYPE to bytes(0x10, 0),
+            TxField.MESSAGE_TYPE to bytes(1, 1), TxField.AUDIO_SSRC to bytes(1, 2, 3, 4), TxField.VIDEO_SSRC to bytes(1, 2, 3, 4, 0, 1),
+            TxField.RESULT to bytes(2, 0), TxField.RESULT to bytes(1, 1), TxField.RESULT to bytes(1), 16 to name.copyOf(4), 16 to "MCV3".toByteArray() + bytes(0, 0))
+        for (field in bad) {
+            val message = TransmissionMessage.decode(TransmissionMessage(TxType.GRANTED, 9, fields = listOf(field, 99 to bytes(1), TxField.USER_ID to "sip:bob@mcx.test".toByteArray())).encode())
+            assertNull("field ${field.first}", message.field(field.first))
+            assertEquals("sip:bob@mcx.test", message.userId)
+            assertEquals(1, message.field(99)!!.size)
+        }
+        for (good in listOf(TxField.PRIORITY to bytes(5, 0), TxField.REJECT_CAUSE to bytes(0, 7, 'x'.code), TxField.QUEUE_INFO to bytes(255, 0),
+            TxField.RESULT to bytes(1, 0), TxField.MESSAGE_TYPE to bytes(15, 0), 16 to name))
+            assertArrayEquals(good.second, TransmissionMessage.decode(TransmissionMessage(TxType.GRANTED, 9, fields = listOf(good)).encode()).field(good.first))
     }
 
     @Test fun remoteTransmissionRequestAndResult() {
@@ -95,8 +115,7 @@ class TransmissionTest {
         val void1 = TransmissionMessage(TxType.GRANTED, 1).encode().also { it[0] = (0x80 or 9).toByte() }
         val ackAck = TransmissionMessage(TxType.ACK, 1).encode().also { it[0] = (0x80 or 0x14).toByte() }
         val floor = TransmissionMessage.request(1).encode().also { "MCPT".toByteArray().copyInto(it, 8) }
-        val badSsrc = TransmissionMessage(TxType.GRANTED, 1, fields = listOf(TxField.VIDEO_SSRC to bytes(1, 2, 3, 4, 0, 1))).encode()
-        for (bad in listOf(void0, void1, ackAck, floor, badSsrc, bytes(0x80, 204, 0, 9)))
+        for (bad in listOf(void0, void1, ackAck, floor, bytes(0x80, 204, 0, 9)))
             assertTrue(runCatching { TransmissionMessage.decode(bad) }.exceptionOrNull() is TransmissionCodecError)
     }
 }

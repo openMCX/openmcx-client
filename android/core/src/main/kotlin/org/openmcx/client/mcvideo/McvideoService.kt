@@ -459,6 +459,7 @@ class McvideoService(
 
     private fun newMedia(call: VideoCall, ports: VideoPorts, local: LocalVideoMedia) = VideoMediaSession(scope, ports, local, format,
         video, codecs, audio, client.config.media.amrWbMode) { event("call ${call.id}: $it") }.also { media ->
+        media.ownUser = config.userId
         media.events = object : TransmissionListener {
             override fun granted(audioSsrc: Long?, videoSsrc: Long?, durationSeconds: Int?) = note(call, "granted${durationSeconds?.let { " ${it}s" } ?: ""}")
             override suspend fun stopTransmitting() = note(call, "stop transmitting")
@@ -473,6 +474,7 @@ class McvideoService(
             override fun queued(position: Int?) = note(call, "queued${position?.let { " at $it" } ?: ""}")
             override fun timeout(what: String) = note(call, what)
             override fun ended(byServer: Boolean) = note(call, if (byServer) "ended by the server" else "transmission ended")
+            override fun endNotified(user: String?) = note(call, "transmission of $user ended")
         }
     }
 
