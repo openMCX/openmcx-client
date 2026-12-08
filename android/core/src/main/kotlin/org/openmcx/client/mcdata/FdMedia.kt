@@ -137,7 +137,7 @@ internal object FdMedia {
             }
             "cancelled" -> {
                 // TS 24.282 §6.2.8.4.1 2): the MDEG, MDIG and MDEPP the invitation changed are restored.
-                c.priorityBefore?.let(service.priority::restore)
+                c.priorityBefore?.let { service.priority.restore(it) }
                 c.state = "released"; s.changed(c); s.event("communication ${c.id}: FD offer cancelled"); false
             }
             else -> {

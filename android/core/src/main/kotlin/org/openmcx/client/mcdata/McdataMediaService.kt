@@ -593,7 +593,7 @@ class McdataMediaService(
                     this.priority.answered(e.status, null)
                 } else if (priority) {
                     // §9.2.5.2.1.1 2)i): "establish-fail" (or no outcome): the states as they were before the request.
-                    before?.let(this.priority::restore)
+                    before?.let { this.priority.restore(it, request = true) }
                 }
                 fail(c, e.message ?: "refused", if (e.status != null) "refused" else "failed"); throw e
             }

@@ -375,6 +375,8 @@ object Engine {
                 mcdataMedia?.priority?.groupReceived(org.openmcx.client.mcdata.McdataInfo(callingGroupId = group, callingUserId = user,
                     emergency = emergency, imminentPeril = imminent), config.mcdata?.userId)
             }
+            // TS 24.282 annex G.4: one MDEA, of the alerts sent by MESSAGE and those of the communications.
+            if (h.service == org.openmcx.client.location.LocationService.MCDATA) mcdataMedia?.priority?.alerts = h.groupStore
             // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.
             if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onAlertCancelledInCall = { group, originator, by ->
                 h.cancelledInCall(group, originator, by)

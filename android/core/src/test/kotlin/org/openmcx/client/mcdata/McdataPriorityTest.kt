@@ -32,6 +32,34 @@ class McdataPriorityTest {
         assertEquals(2, p.states.mdeg); assertEquals(1, p.states.mdegc)
     }
 
+    /** One MDEA (annex G.4.6): an alert raised in a communication is up in the alerts' store, and one raised by MESSAGE is seen here. */
+    @Test fun theAlertStateIsTheAlertsStore() {
+        val p = McdataPriority()
+        val store = org.openmcx.client.mcptt.GroupPriorityStore()
+        p.alerts = store
+        p.requested(true, group, emergency = true, imminent = false, alert = true); p.answered(200, null)
+        assertEquals(setOf(group), store.alerting.value)
+        assertTrue(store.emergencyState.value)
+        // §16.2.1.2: cancelled by MESSAGE.
+        store.step(group) { org.openmcx.client.mcptt.PriorityTransitions.alertCancelRequested(it) }
+        assertEquals(4, p.states.mdea)
+        store.update(group) { it.copy(mea = org.openmcx.client.mcptt.Mea.NO_ALERT) }
+        assertEquals(1, p.states.mdea)
+        // MDEA is each group's own: a request on another group neither finds nor moves it.
+        store.update(group) { it.copy(mea = org.openmcx.client.mcptt.Mea.INITIATED) }
+        p.requested(true, "sip:other@mcx.test", emergency = true, imminent = false, alert = true)
+        assertEquals(2, p.states.mdea)
+        p.answered(403, null)
+        assertEquals(1, p.states.mdea)
+        assertEquals(setOf(group), store.alerting.value)
+        // A request that comes to nothing (§9.2.5.2.1.1 2)i)) is undone.
+        val before = p.states
+        p.requested(true, "sip:third@mcx.test", emergency = true, imminent = false, alert = true)
+        p.restore(before, request = true)
+        assertEquals(before, p.states)
+        assertEquals(setOf(group), store.all.value.keys)
+    }
+
     @Test fun aRefusedEmergencyRequestReturnsTheStates() {
         val p = McdataPriority()
         p.requested(true, group, emergency = true, imminent = false, alert = true)

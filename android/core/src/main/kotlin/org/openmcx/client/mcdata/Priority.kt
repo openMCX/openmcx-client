@@ -4,6 +4,9 @@
 
 package org.openmcx.client.mcdata
 
+import org.openmcx.client.mcptt.GroupPriorityStore
+import org.openmcx.client.mcptt.Mea
+
 // The MCData emergency and imminent peril state machines of the MCData client (TS 24.282 V19.7.0 §6.2.8, annex G.4), as
 // the Linux client keeps them (linux/src/client/mcdata/priority.cpp, client_rules.hpp McdataPriorityStates):
 //   MDEG  (G.4.4)  the emergency state of the group:          1 no-emergency, 2 in-progress, 3 cancel-pending, 4 confirm-pending
@@ -33,11 +36,38 @@ class McdataPriority {
             "mdig" to mdigName(mdig), "mdigc" to mdigcName(mdigc), "mdepc" to mdepcName(mdepc), "mdepp" to mdeppName(mdepp))
     }
 
-    @Volatile var states = States()
-        private set
+    /**
+     * The one holder of MDEA, by group, and of the MCData emergency state (G.4.2): the MCData EmergencyAlerts' store, which
+     * the app gives it, so that an alert raised or cancelled in a communication is the alert of §16.2 too, and the reverse.
+     */
+    @Volatile var alerts = GroupPriorityStore()
+    @Volatile private var own = States()
 
-    @Synchronized fun restore(before: States) { states = before }
-    @Synchronized private fun update(change: (States) -> States): States { states = change(states); return states }
+    /** The states; its MDEA is that of [States.group] in [alerts]. */
+    val states: States get() = own.let { it.copy(mdea = mdeaOf(it.group)) }
+    private fun mdeaOf(group: String?) = group?.let { alerts.of(it).mea.number } ?: 1
+
+    /**
+     * The states as they were [before]; MDEA, which the alerts of §16.2 move too, only as far as the failed [request] had
+     * moved it (MDEA 2, which a request enters from MDEA 1).
+     */
+    @Synchronized fun restore(before: States, request: Boolean = false) {
+        if (request && states.mdea == 2) update { it.copy(mdea = 1) }
+        own = before
+    }
+    /** The states are from now on those of [group]. */
+    @Synchronized private fun on(group: String) { own = own.copy(group = group) }
+    @Synchronized private fun update(change: (States) -> States): States {
+        val from = states
+        val to = change(from)
+        own = to
+        val group = to.group
+        if (group != null && to.mdea != from.mdea) alerts.update(group) { it.copy(mea = Mea.entries[to.mdea - 1]) }
+        return states
+    }
+
+    /** The MCData emergency state (annex G.4.2), set by the user's emergency request or alert and cleared with its cancellation. */
+    val emergencyState: Boolean get() = alerts.emergencyState.value
 
     /**
      * The Resource-Priority level ("emergency", "imminent" or null) of a new request: its own priority (TS 24.282
@@ -57,13 +87,15 @@ class McdataPriority {
      * 4 unless 2, with an alert MDEA 2) and §6.2.8.1.9 (imminent peril group: MDIGC 2, MDIG 4 unless 2): the states a
      * priority request moves before it is sent.
      */
-    fun requested(group: Boolean, target: String, emergency: Boolean, imminent: Boolean, alert: Boolean) = update { s ->
-        when {
+    fun requested(group: Boolean, target: String, emergency: Boolean, imminent: Boolean, alert: Boolean): States {
+        if (emergency) alerts.applyEmergencyState(true) // §6.2.8.1.1 1), §6.2.8.3.2 1)
+        if (group && (emergency || imminent)) on(target)
+        return update { s -> when {
             emergency && !group -> s.copy(mdepc = 2, mdepp = if (s.mdepp != 2) 3 else 2)
-            emergency -> s.copy(group = target, mdegc = 2, mdeg = if (s.mdeg != 2) 4 else 2, mdea = if (alert) 2 else s.mdea)
-            imminent -> s.copy(group = target, mdigc = 2, mdig = if (s.mdig != 2) 4 else 2)
+            emergency -> s.copy(mdegc = 2, mdeg = if (s.mdeg != 2) 4 else 2, mdea = if (alert) 2 else s.mdea)
+            imminent -> s.copy(mdigc = 2, mdig = if (s.mdig != 2) 4 else 2)
             else -> s
-        }
+        } }
     }
 
     /**
@@ -107,16 +139,20 @@ class McdataPriority {
      * TS 24.282 §9.2.4.2.4 steps 4A and 4B, §6.2.7.4 and §6.3.7.1.2: the in-progress states of the group a received
      * INVITE, re-INVITE or notification carries ([callingUser] another user's alert noted for a cancel, §6.2.7.4 1), 3)).
      */
-    fun groupReceived(info: McdataInfo, self: String?) = update { s0 ->
+    fun groupReceived(info: McdataInfo, self: String?): States {
+        if (info.emergency != null || info.imminentPeril != null) (info.callingGroupId ?: info.requestUri)?.let(::on)
+        return update { s0 -> received(s0, info, self) }
+    }
+
+    private fun received(s0: States, info: McdataInfo, self: String?): States {
         var s = s0
-        if (info.emergency != null || info.imminentPeril != null) s = s.copy(group = info.callingGroupId ?: info.requestUri ?: s.group)
         s = if (info.emergency == true && info.alert == true && info.callingUserId != self) s.copy(groupAlertOriginator = info.callingUserId)
             else if (info.emergency == false || info.alert == false) s.copy(groupAlertOriginator = null) else s
         if (info.emergency == true) s = s.copy(mdeg = 2, mdig = 1, mdigc = 1)
         else if (info.emergency == false) s = s.copy(mdeg = 1, mdegc = 1)
         if (info.imminentPeril == true) s = s.copy(mdig = 2)
         else if (info.imminentPeril == false && info.emergency != true) s = s.copy(mdig = 1, mdigc = 1)
-        s
+        return s
     }
 
     /**
