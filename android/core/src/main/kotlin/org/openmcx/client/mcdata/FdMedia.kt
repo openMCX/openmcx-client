@@ -71,13 +71,7 @@ internal object FdMedia {
         try { s.establish(c, parts, s.headers("fd", level), local) }
         catch (e: SdsError) { if (emergency || imminent) service.priority.answered(e.status ?: 500, null); throw e }
         if (emergency || imminent) service.priority.answered(c.status ?: 200, c.warning)
-        try {
-            c.msrp!!.send(McdataMediaService.FILE, transferred)
-        } catch (e: Exception) {
-            c.dialog?.let { s.peer.bye(it) }
-            s.fail(c, "file not sent: ${e.message}")
-            throw SdsError("file not sent: ${e.message}")
-        }
+        s.transmit(c, "file") { it.send(McdataMediaService.FILE, transferred) }
         s.sds.threads.add(c.conversationId, signalling.messageId, signalling.inReplyTo)
         c.state = "delivered"; s.changed(c)
         c.msrp?.close()

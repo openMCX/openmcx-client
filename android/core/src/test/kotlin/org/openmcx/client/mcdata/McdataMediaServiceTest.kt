@@ -69,6 +69,8 @@ class McdataMediaServiceTest {
         val reinvites = CopyOnWriteArrayList<List<Part>>()
         val byes = CopyOnWriteArrayList<List<Pair<String, String>>>()
         var endpoint: PassiveEndpoint? = null
+        /** The MSRP status of a SEND the server's media side refuses. */
+        var refuse: (MsrpMessage) -> Int? = { null }
         override var protection: McdataProtection? = null
         override val userId = alice
         override val clientId = "urn:uuid:1"
@@ -78,7 +80,7 @@ class McdataMediaServiceTest {
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts to headers
             if (status >= 300) return SipResponse(status, "Refused", Headers().add("Warning", "399 mcdata \"198 no users\"")) to null
-            val e = PassiveEndpoint().also { endpoints += it; endpoint = it }
+            val e = PassiveEndpoint(refuse).also { endpoints += it; endpoint = it }
             val answer = MsrpMedia("127.0.0.1", e.uri.port, e.uri.text(), answerSetup, "recvonly").encode()
             val (type, body) = Multipart.encode(listOf(Part("application/sdp", answer.toByteArray())))
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to dialog()
@@ -846,5 +848,38 @@ class McdataMediaServiceTest {
             assertEquals(MessageIds(conversation, reply, 7, map), MessageIds(s.conversationId, s.inReplyTo, s.applicationId, s.extendedApplicationId))
             assertEquals(PayloadType.HYPERLINKS, DataPayload.decode(payload.content).payloads.single().type)
         }
+    }
+
+    private val transmissionFailed = listOf("Reason" to "SIP;cause=480;text=\"transmission failed\"")
+
+    /** TS 24.282 §9.2.3.2.3, §9.2.4.2.3, §10.2.5.2.3, "not sent successfully": the originator's BYE with the Reason, the user told. */
+    @Test fun aRefusedSendReleasesTheCommunicationOfItsOriginator() = runBlocking {
+        val sends = listOf<suspend (McdataMediaService) -> Unit>(
+            { it.sendStandalone(bob, "hello", group = false) },
+            { it.openSession(group, group = true, priority = "emergency"); it.sessionSend("hello") },
+            { it.sendFile(group, group = true, name = "a.bin", contents = ByteArray(10), priority = "emergency") })
+        for (send in sends) {
+            val server = FakeServer().also { it.refuse = { m -> if (m.body.isEmpty()) null else 413 } }
+            val (sds, media) = services(server)
+            val error = runCatching { send(media) }.exceptionOrNull()
+            assertTrue("$error", error is SdsError && error.message!!.contains("413"))
+            assertEquals(transmissionFailed, server.byes.single())
+            assertEquals("failed", media.communications.value.single().state)
+            assertTrue(sds.outbox.value.isEmpty())
+            // §6.2.8.1.17: released, the emergency communication is over.
+            assertEquals(1, media.priority.states.mdegc)
+        }
+    }
+
+    /** In a session this client was invited to, a refused SEND is only reported: the session stays. */
+    @Test fun aRefusedSendLeavesTheSessionThisClientWasInvitedTo() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        val e = PassiveEndpoint { m -> if (m.body.isEmpty()) null else 413 }.also { endpoints += it }
+        media.handle(Answer(invite(e, "one-to-one-sds-session")))
+        waitFor("open") { media.session != null }
+        assertTrue(runCatching { media.sessionSend("hello") }.exceptionOrNull() is SdsError)
+        assertTrue(media.session!!.open)
+        assertTrue(server.byes.isEmpty())
     }
 }

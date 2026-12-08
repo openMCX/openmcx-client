@@ -444,6 +444,28 @@ class McdataMediaService(
         changed(c)
     }
 
+    /** [send] on the communication's MSRP session; a SEND refused or unanswered is [sendFailed]. */
+    private suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) {
+        try { send(c.msrp ?: throw SdsError("no MSRP session")) }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { throw sendFailed(c, what, e) }
+    }
+
+    /**
+     * The media plane's "not sent successfully" (TS 24.582 §6.1.1.2.1, §6.1.2.5.1, §7.1.2.1: a SEND not answered 200): the
+     * user is told, and a communication this client originated released by a BYE with the Reason of TS 24.282 §9.2.3.2.3,
+     * §9.2.4.2.3, §10.2.5.2.3 1). In a session this client was invited to the session stays (as the Linux client).
+     */
+    private suspend fun sendFailed(c: MediaCommunication, what: String, e: Exception): SdsError {
+        val why = "$what not sent: ${e.message}"
+        if (c.outgoing && !c.ended) {
+            fail(c, why)
+            if (c.kind != "sds") priorityReleased(c)
+            hangUp(c, listOf("Reason" to TRANSMISSION_FAILED))
+        } else event("communication ${c.id}: $why")
+        return SdsError(why)
+    }
+
     /**
      * The SIP side of the end of a communication: a BYE in its dialog (TS 24.282 §6.2.8.1.17), or over the
      * pre-established session a REFER "BYE" (§9.2.5.4.1.1), the session staying.
@@ -512,15 +534,11 @@ class McdataMediaService(
         // TS 24.282 §6.2.2.1 5), 7), TS 24.582 §6.1.1.2.2 1.e, 1.f: as on the signalling plane.
         val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)
         c.messageId = signalling.messageId
-        try {
-            c.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
-                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8)))).encode())))))
-        } catch (e: Exception) {
-            // TS 24.582 §6.1.1.2.1: the message could not be sent; the SIP session ends.
-            hangUp(c)
-            fail(c, "SDS not sent: ${e.message}")
-            throw SdsError("SDS not sent: ${e.message}")
-        }
+        val bodies = try {
+            peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
+                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8)))).encode()))))
+        } catch (e: Exception) { throw sendFailed(c, "SDS", e) }
+        transmit(c, "SDS") { it.sendParts(bodies) }
         c.state = "delivered"; changed(c)
         c.msrp?.close()
         hangUp(c, listOf("Reason" to "SIP;cause=200;text=\"transmission succeeded\""))
@@ -607,8 +625,9 @@ class McdataMediaService(
         val s = c?.takeIf { it.open } ?: throw SdsError("no SDS session is open")
         val signalling = SdsSignalling(clock(), ids.conversationId ?: s.conversationId, UUID.randomUUID(), ids.inReplyTo, ids.applicationId,
             disposition, ids.extendedApplicationId, sender = peer.userId)
-        s.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
-            Part(McdataService.PAYLOAD, payload(s, DataPayload(listOf(Payload.text(text))).encode())))))
+        val bodies = peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
+            Part(McdataService.PAYLOAD, payload(s, DataPayload(listOf(Payload.text(text))).encode()))))
+        transmit(s, "SDS") { it.sendParts(bodies) }
         s.messages += "out: $text"
         changed(s)
         event("communication ${s.id}: session SDS ${signalling.messageId} sent")
@@ -621,8 +640,8 @@ class McdataMediaService(
     /** TS 24.582 §6.1.2.5.3: an SDS NOTIFICATION in the session, a SEND of the signalling body alone. */
     private suspend fun sendNotification(c: MediaCommunication, notification: SdsNotification): Boolean {
         if (!c.open) return false
-        c.msrp?.send(McdataService.SIGNALLING, peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, notification.encode())))[0].content)
-            ?: return false
+        val body = peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, notification.encode())))[0].content
+        transmit(c, "notification") { it.send(McdataService.SIGNALLING, body) }
         return true
     }
 
@@ -976,6 +995,7 @@ class McdataMediaService(
         fun event(text: String) = this@McdataMediaService.event(text)
         fun changed(c: MediaCommunication) = this@McdataMediaService.changed(c)
         fun add(c: MediaCommunication) = this@McdataMediaService.add(c)
+        suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) = this@McdataMediaService.transmit(c, what, send)
         fun nextId() = ids.incrementAndGet()
         fun released(c: MediaCommunication, why: String) = this@McdataMediaService.released(c, why)
         fun fail(c: MediaCommunication, why: String, state: String = "failed") = this@McdataMediaService.fail(c, why, state)
@@ -1010,6 +1030,8 @@ class McdataMediaService(
     companion object {
         /** TS 24.282 §6.2.8.1.13 (RFC 6086): the info package of a priority correction. */
         const val INFO_PACKAGE = "g.3gpp.mcdata-info"
+        /** TS 24.282 §9.2.3.2.3, §9.2.4.2.3, §10.2.5.2.3: the Reason (RFC 3326) of the BYE after a message or file not sent. */
+        const val TRANSMISSION_FAILED = "SIP;cause=480;text=\"transmission failed\""
         /** TS 24.582 §7.1.2.1: the content type of a file in an MSRP SEND. */
         const val FILE = "application/vnd.3gpp.mcdata-file"
     }
