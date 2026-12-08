@@ -47,10 +47,14 @@ internal object FdMedia {
         s.add(c)
         var local = s.protect(c, s.localMedia("sendonly", acceptTypes = listOf(McdataService.SIGNALLING)), target, group)
         // RFC 5547: the selector describes what is transferred, which for a protected file is its protected series.
-        val transferred = c.key?.let { key -> s.peer.protection?.sealFile(contents, key) } ?: contents
-        val sha = FdService.sha256Bytes(transferred)
-        val selector = FileMetadata(name, type, transferred.size.toLong(), sha).encode().removePrefix("file-selector:")
-        local = local.copy(fileSelector = selector, fileTransferId = org.openmcx.client.msrp.MsrpMessage.newIdent(16),
+        var transferred = contents
+        fun described(media: MsrpMedia): MsrpMedia {
+            transferred = c.key?.let { key -> s.peer.protection?.sealFile(contents, key) } ?: contents
+            val sha = FdService.sha256Bytes(transferred)
+            c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha
+            return media.copy(fileSelector = FileMetadata(name, type, transferred.size.toLong(), sha).encode().removePrefix("file-selector:"))
+        }
+        local = described(local).copy(fileTransferId = org.openmcx.client.msrp.MsrpMessage.newIdent(16),
             fileDate = "creation:\"${date.format(Instant.ofEpochSecond(s.clock()))}\"", fileDescription = name)
         // TS 24.282 §6.2.2.3 3), 5), 7): the conversation, the message replied to, the application the file is for.
         val signalling = FdSignalling(s.clock(), c.conversationId, UUID.randomUUID(), "", completionRequested = completion,
@@ -58,7 +62,6 @@ internal object FdMedia {
             extendedApplicationId = ids.extendedApplicationId)
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
-        c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha
         val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent)
         val parts = s.targetParts(target, group, info, local)
         parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
@@ -68,7 +71,7 @@ internal object FdMedia {
         // §6.2.8.1.1, §6.2.8.1.9), its response granting or returning them (§6.2.8.1.4, §6.2.8.1.5, §6.2.8.3.4, §6.2.8.3.5).
         val level = service.priority.level(group, c.adhoc, target, emergency, imminent)
         if (emergency || imminent) service.priority.requested(group, target, emergency, imminent, false)
-        try { s.establish(c, parts, s.headers("fd", level), local) }
+        try { s.establish(c, parts, s.headers("fd", level), local, ::described) }
         catch (e: SdsError) { if (emergency || imminent) service.priority.answered(e.status ?: 500, null); throw e }
         if (emergency || imminent) service.priority.answered(c.status ?: 200, c.warning)
         s.transmit(c, "file") { it.send(McdataMediaService.FILE, transferred) }

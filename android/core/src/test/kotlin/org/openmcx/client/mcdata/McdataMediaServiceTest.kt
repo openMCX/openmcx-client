@@ -72,13 +72,16 @@ class McdataMediaServiceTest {
         /** The MSRP status of a SEND the server's media side refuses. */
         var refuse: (MsrpMessage) -> Int? = { null }
         override var protection: McdataProtection? = null
-        override val userId = alice
+        override var userId = alice
+        /** The responses to the first INVITEs, before [status]. */
+        val refusals = java.util.ArrayDeque<SipResponse>()
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
         override fun contact(feature: String) = "<sip:alice@127.0.0.1;transport=tls>;+g.3gpp.mcdata.$feature"
         override fun resourcePriority(level: String) = "mcpttp.$level"
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts to headers
+            refusals.poll()?.let { return it to null }
             if (status >= 300) return SipResponse(status, "Refused", Headers().add("Warning", "399 mcdata \"198 no users\"")) to null
             val e = PassiveEndpoint(refuse).also { endpoints += it; endpoint = it }
             val answer = MsrpMedia("127.0.0.1", e.uri.port, e.uri.text(), answerSetup, "recvonly").encode()
@@ -881,5 +884,58 @@ class McdataMediaServiceTest {
         assertTrue(runCatching { media.sessionSend("hello") }.exceptionOrNull() is SdsError)
         assertTrue(media.session!!.open)
         assertTrue(server.byes.isEmpty())
+    }
+
+    private fun krr(keys: ProtectionFixture, receivers: String, initiator: String = keys.aliceId) = SipResponse(488, "Not Acceptable Here",
+        Headers().add("Content-Type", "application/vnd.3gpp.kmsredirectresponse+xml"),
+        ("<KmsRedirectResponse xmlns=\"urn:3gpp:ns:mcsecKMSKRR:1.0\" Version=\"1.0.0\"><KRRCreatorUri>sip:mcdata@mcx.test</KRRCreatorUri>" +
+            "<InitiatorUri>$initiator</InitiatorUri><InitiatorKmsUri>${keys.kmsUri}</InitiatorKmsUri><ReceiverUri>${keys.bobId}</ReceiverUri>" +
+            "<ReceiverKmsUri>other.kms</ReceiverKmsUri><InitiatorKmsList><ANY/></InitiatorKmsList>" +
+            "<ReceiverKmsList>$receivers</ReceiverKmsList></KmsRedirectResponse>").toByteArray())
+
+    /** TS 33.180 §5.2.8.2.5 (TS 24.282 §9.2.4.2.4 3)d)): a KMS Redirect Response to the PCK: a new I_MESSAGE under the KMSs selected, once. */
+    @Test fun aKmsRedirectResponseIsFollowedByANewPck() = runBlocking {
+        val keys = ProtectionFixture()
+        val server = FakeServer().also { it.protection = keys.alice; it.userId = keys.aliceId }
+        val (_, media) = services(server)
+        val home = "<KmsUri>${keys.kmsUri}</KmsUri>"
+        server.refusals += krr(keys, "<KmsUri>foreign.kms</KmsUri>$home")
+        media.openSession(keys.bobId, group = false)
+        media.sessionSend("secret")
+        val offers = server.invites.map { sdp(it.first).keyMgmt!! }
+        assertEquals(2, offers.size)
+        assertFalse(offers[0] == offers[1])
+        // The second PCK is the one the session is protected with.
+        keys.bob.acceptPck(offers[1], keys.aliceId)
+        assertEquals("secret", DataPayload.decode(keys.bob.open(sentPayload(server.endpoint!!), keys.aliceId, null)).payloads.single().text)
+        media.close()
+        // A protected file is sealed again, its selector with it.
+        keys.alice.forget(keys.bobId)
+        server.refusals += krr(keys, "<ANY/>")
+        val contents = ByteArray(500) { it.toByte() }
+        media.sendFile(keys.bobId, group = false, name = "a.bin", contents = contents)
+        val offer = sdp(server.invites.last().first)
+        val e = server.endpoint!!
+        e.next()
+        val file = e.next().body
+        assertEquals(FdService.sha256Bytes(file), FileMetadata.parse("file-selector:${offer.fileSelector}").sha256)
+        keys.bob.acceptPck(offer.keyMgmt!!, keys.aliceId)
+        assertEquals(contents.toList(), keys.bob.openFile(file, keys.aliceId, null).toList())
+    }
+
+    /** §5.2.8.2.5 1.d, 2.d: no acceptable KMS, another's MIKEY message, or a second redirect: the communication fails. */
+    @Test fun aKmsRedirectResponseWithoutAnAcceptableKmsFailsTheCommunication() = runBlocking {
+        val keys = ProtectionFixture()
+        val home = "<KmsUri>${keys.kmsUri}</KmsUri>"
+        val unknown = krr(keys, "<KmsUri>foreign.kms</KmsUri>")
+        for ((refusals, invites) in listOf(listOf(unknown) to 1, listOf(krr(keys, home, initiator = bob)) to 1, listOf(krr(keys, home), krr(keys, home)) to 2)) {
+            val server = FakeServer().also { it.protection = keys.alice; it.userId = keys.aliceId; it.refusals += refusals }
+            val (_, media) = services(server)
+            assertEquals(488, (runCatching { media.openSession(keys.bobId, group = false) }.exceptionOrNull() as SdsError).status)
+            assertEquals(invites, server.invites.size)
+            assertEquals("refused", media.communications.value.single().state)
+            // The callee never got the PCK: it is not shared.
+            assertNull(keys.alice.sharedPck(keys.bobId))
+        }
     }
 }

@@ -556,6 +556,8 @@ class DebugControl(private val context: Context) {
         "video-tamper-pck" -> { mcvideo().tamperNextPck = true; "next PCK tampered" }
         // TS 33.180 §5.2.8.2: video-pck-kms <KMS URI>: the next PCK names that receiver KMS (the key still under this
         // client's KMS), to see the server's KMS Redirect Response and the call keyed again.
+        // TS 33.180 §5.2.8.2.5: mcdata-pck-kms <KMS URI>: the next MCData PCK's receiver KMS named so, to see a KMS Redirect Response
+        "mcdata-pck-kms" -> { Engine.client!!.mcdataProtection!!.mislabelNextPckKms = args[0]; "next MCData PCK's receiver KMS ${args[0]}" }
         "video-pck-kms" -> { mcvideo().mislabelNextPckKms = args[0]; "next PCK's receiver KMS ${args[0]}" }
         "keys" -> JSONObject().put("kms", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.kms?.kmsUri)
             .put("csk_id", Engine.client?.cskOf(org.openmcx.client.body.McService.MCPTT)?.csbId)

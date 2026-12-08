@@ -16,6 +16,7 @@ import org.openmcx.client.body.ResourceLists
 import org.openmcx.client.client.Icsi
 import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
+import org.openmcx.client.mcvideo.KmsRedirect
 import org.openmcx.client.msrp.MsrpConnector
 import org.openmcx.client.msrp.MsrpListener
 import org.openmcx.client.msrp.MsrpMessage
@@ -406,8 +407,13 @@ class McdataMediaService(
         return parts
     }
 
-    /** The INVITE of a communication, its 2xx and the MSRP connection; the communication fails otherwise. */
-    private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia) {
+    /**
+     * The INVITE of a communication, its 2xx and the MSRP connection; the communication fails otherwise. [rekeyed]: the
+     * offer again after a KMS Redirect Response changed the communication's key.
+     */
+    private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, offer: MsrpMedia,
+                                  rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
+        var local = offer
         c.localMedia = local
         var (response, dialog) = try { peer.invite(parts, headers) } catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
         val alias = c.peer?.let(AliasTarget::of)
@@ -420,6 +426,16 @@ class McdataMediaService(
                 catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
             response = again.first; dialog = again.second
         }
+        redirected(c, response, local)?.let { (key, message) ->
+            c.key = key
+            local = rekeyed(local.copy(keyMgmt = message))
+            c.localMedia = local
+            val again = try { peer.invite(parts.map { if (it.mediaType == "application/sdp") sdpPart(local) else it }, headers) }
+                catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+            response = again.first; dialog = again.second
+        }
+        // A PCK the callee did not get is not shared with it (TS 24.282 §9.2.3.2.1 2)): the next request brings one again.
+        if (dialog == null && local.keyMgmt != null) c.peer?.let { peer.protection?.forget(it) }
         // §24.2.2.1.1, on the 2xx, step 4: the ad hoc group the server created.
         if (dialog != null && c.adhoc) AdhocTarget.groupOf(response)?.let { c.group = it; event("communication ${c.id}: ad hoc group $it") }
         c.status = response.status
@@ -434,6 +450,23 @@ class McdataMediaService(
             peer.bye(dialog)
             fail(c, e.message ?: "media plane failed")
             throw (e as? SdsError) ?: SdsError(e.message ?: "media plane failed")
+        }
+    }
+
+    /**
+     * TS 33.180 §5.2.8.2.5: the new PCK, and its I_MESSAGE, when [response] is a 488 with a KMS Redirect Response to the PCK
+     * of a one-to-one offer (TS 24.282 §9.2.3.2.4 3)d), §9.2.4.2.4 3)d)) and an acceptable KMS is found; null otherwise.
+     */
+    private suspend fun redirected(c: MediaCommunication, response: SipResponse, offer: MsrpMedia): Pair<org.openmcx.client.security.KeyMessage, String>? {
+        val protection = peer.protection ?: return null
+        val target = c.peer ?: return null
+        if (response.status != 488 || offer.keyMgmt == null) return null
+        val krr = KmsRedirect.of(response.contentType, response.body) ?: return null
+        return try {
+            protection.redirectedPck(krr, peer.userId, target)
+                .also { event("communication ${c.id}: KMS Redirect Response from ${krr.creator}: receiver KMSs ${krr.receiverList}: a new PCK") }
+        } catch (e: org.openmcx.client.security.KeyError) {
+            event("communication ${c.id}: KMS Redirect Response from ${krr.creator}: ${e.message}"); null
         }
     }
 
@@ -1005,8 +1038,8 @@ class McdataMediaService(
         fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false) =
             this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent)
         fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(target, group, info, media)
-        suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia) =
-            this@McdataMediaService.establish(c, parts, headers, local)
+        suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia,
+                              rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, rekeyed)
         suspend fun offeredOverSession(tx: MediaInvite, parts: List<Part>, info: McdataInfo, sdp: String, pre: McdataPreSession) =
             this@McdataMediaService.offeredOverSession(tx, parts, info, sdp, pre)
         fun priorityFromServer(c: MediaCommunication, info: McdataInfo) = this@McdataMediaService.priorityFromServer(c, info)

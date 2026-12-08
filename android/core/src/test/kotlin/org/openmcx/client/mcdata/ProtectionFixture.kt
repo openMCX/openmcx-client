@@ -30,6 +30,7 @@ internal class ProtectionFixture {
             it["key_parameters_iei"]!!.jsonPrimitive.int, it["encrypted_payload_iei"]!!.jsonPrimitive.int)
     }
     private val kms = KmsDocuments.parseInit(s("init_xml"), s("init_user"), s("kms_uri"), s("init_request"), now)
+    val kmsUri get() = kms.kmsUri
     val aliceId = "sip:alice.mcvideo@mcx.test"
     val bobId = "sip:bob.mcvideo@mcx.test"
     private val gmks = GroupKeys()
@@ -44,6 +45,9 @@ internal class ProtectionFixture {
                 val key = Mikey.newKey(1, now)
                 return key to Base64.getEncoder().encodeToString(Mikey.create(kms, own, recipient, key))
             }
+            override val ownKmsUri get() = kms.kmsUri
+            override fun knowsKms(uri: String) = uri == kms.kmsUri
+            override suspend fun makePckAt(recipient: String, recipientKms: String, mislabelled: String?) = makePck(recipient)
             override suspend fun acceptPck(expected: String, encoded: String) = Mikey.open(kms, own, expected, KeyClient.decode(encoded), now, profile)
             override suspend fun authenticate(original: ByteArray) = throw UnsupportedOperationException()
             override suspend fun openAuthenticated(sender: String, message: ByteArray) = throw UnsupportedOperationException()
