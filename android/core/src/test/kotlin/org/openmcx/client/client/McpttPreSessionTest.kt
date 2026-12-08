@@ -1120,7 +1120,7 @@ class McpttPreSessionTest {
         repeat(2) {
             function.send(offer)
             function.acknowledge()
-            waitFor("call") { lab.service.calls.value.isNotEmpty() }
+            waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
             val c = lab.service.calls.value.single()
             function.talk(c)
             val disconnect = McpcMessage(McpcType.DISCONNECT, function.ssrc, ackRequired = true, sessionIdentity = callIdentity).encode()
@@ -1136,6 +1136,7 @@ class McpttPreSessionTest {
         okAfterRinging(lab)
         function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
         function.acknowledge()
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
         function.talk(lab.service.calls.value.single())
     }
 
