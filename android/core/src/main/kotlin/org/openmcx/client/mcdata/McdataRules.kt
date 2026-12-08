@@ -19,21 +19,24 @@ import org.w3c.dom.Element
 /**
  * TS 24.484 §10.4.2.1 item 2: the `<tx-and-rx-control>` of `<on-network>` in the MCData service configuration document:
  * a) `<max-data-size-sds-bytes>`, b) `<max-payload-size-sds-cplane-bytes>` (the signalling-plane limit of TS 24.282
- * §9.2.1.1), c) `<max-data-size-fd-bytes>`, d) `<max-data-size-auto-recv-bytes>`; each null when absent.
+ * §9.2.1.1), c) `<max-data-size-fd-bytes>`, d) `<max-data-size-auto-recv-bytes>`; and the `<default-file-availability>` of its `<file-availability>`
+ * (seconds); each null when absent.
  */
 data class McdataTxLimits(val maxDataSizeSds: Long? = null, val maxPayloadSizeSdsCplane: Long? = null,
-                          val maxDataSizeFd: Long? = null, val maxDataSizeAutoRecv: Long? = null) {
+                          val maxDataSizeFd: Long? = null, val maxDataSizeAutoRecv: Long? = null,
+                          val defaultFileAvailability: Long? = null) {
     companion object {
         fun parse(text: String): McdataTxLimits {
             val root = Xml.parse(text)
             if (root.localName != "service-configuration-info") throw McdataCodecError("not a service configuration document")
-            val control = root.descendants("on-network").firstOrNull()?.descendants("tx-and-rx-control")?.firstOrNull()
-                ?: return McdataTxLimits()
-            fun value(name: String): Long? = control.descendants(name).firstOrNull()?.text()?.let {
+            val network = root.descendants("on-network").firstOrNull() ?: return McdataTxLimits()
+            val control = network.descendants("tx-and-rx-control").firstOrNull()
+            fun value(name: String, within: Element? = control): Long? = within?.descendants(name)?.firstOrNull()?.text()?.let {
                 it.toLongOrNull()?.takeIf { n -> n in 0..0xFFFFFFFFL } ?: throw McdataCodecError("<$name> is not an xs:unsignedInt: $it")
             }
             return McdataTxLimits(value("max-data-size-sds-bytes"), value("max-payload-size-sds-cplane-bytes"),
-                value("max-data-size-fd-bytes"), value("max-data-size-auto-recv-bytes"))
+                value("max-data-size-fd-bytes"), value("max-data-size-auto-recv-bytes"),
+                value("default-file-availability", network))
         }
     }
 }

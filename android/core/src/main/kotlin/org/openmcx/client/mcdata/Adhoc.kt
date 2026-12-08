@@ -87,13 +87,19 @@ internal object AdhocRequest {
  * the clear (the Linux client's choice), signed when payloads are authenticated.
  */
 suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, disposition: DispositionRequest? = null,
-                                    conversationId: UUID = UUID.randomUUID()): SentSds {
-    val data = DataPayload(listOf(Payload.text(text)))
-    if (data.size > clientConfig.maxPayloadSizeSdsCplaneBytes) {
+                                    conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null,
+                                    payloadType: Int = PayloadType.TEXT, applicationId: Int? = null,
+                                    extendedApplicationId: ExtendedApplicationId? = null): SentSds {
+    val data = DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8))))
+    // §9.2.1.1 2)b): above the service configuration's <max-payload-size-sds-cplane-bytes> (the provisioning's until it is
+    // read), over the media plane.
+    if (data.size > (mcxClient.mcdataTxLimits?.maxPayloadSizeSdsCplane ?: clientConfig.maxPayloadSizeSdsCplaneBytes.toLong())) {
         val media = media ?: throw SdsError("payload of ${data.size} octets is above the signalling-plane limit")
-        return media.sendStandalone(AdhocTarget.PREFIX + target.spec(), text, false, disposition, conversationId)
+        return media.sendStandalone(AdhocTarget.PREFIX + target.spec(), text, false, disposition, conversationId, inReplyTo,
+            payloadType = payloadType, applicationId = applicationId, extendedApplicationId = extendedApplicationId)
     }
-    val signalling = SdsSignalling(System.currentTimeMillis() / 1000, conversationId, UUID.randomUUID(), disposition = disposition)
+    val signalling = SdsSignalling(System.currentTimeMillis() / 1000, conversationId, UUID.randomUUID(), inReplyTo, applicationId,
+        disposition, extendedApplicationId)
     val alias = mcxClient.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     val info = target.info(McdataInfo(requestType = "ad-hoc-group-sds", clientId = mcxClient.config.clientId, functionalAlias = alias))
     val parts = mutableListOf(Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()))
@@ -108,7 +114,7 @@ suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, dispositi
     }
     val group = AdhocTarget.groupOf(response)
     val sent = SentSds(signalling.messageId, conversationId, group ?: AdhocTarget.PREFIX + target.spec(), true, text, disposition,
-        response.status, plane = "signalling")
+        response.status, plane = "signalling", inReplyTo = inReplyTo)
     recordSent(sent)
     mcxClient.event("mcdata: sent ad hoc group SDS ${sent.messageId} to ${target.label}${group?.let { " (ad hoc group $it)" } ?: ""}: ${response.status}")
     return sent

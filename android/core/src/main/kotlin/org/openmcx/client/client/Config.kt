@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -190,6 +191,12 @@ data class ClientConfig(
         val msgstore: String? = null,
         val notification: String? = null,
         val msgstoreStore: String = "mcdata",
+        /**
+         * TS 24.282 §9.2.1.2 7), 8), §10.2.1.2: the applications of this phone, known by their Application ID
+         * (`applications`) or Extended application ID (`extended_applications`); a message for any other is discarded.
+         */
+        val applications: List<Int> = emptyList(),
+        val extendedApplications: List<String> = emptyList(),
     )
 
     data class Media(val portRange: IntRange, val amrWbMode: Int)
@@ -304,7 +311,8 @@ data class ClientConfig(
                         it.flag("protect_payload"), it.flag("protect_signalling"), it.flag("authenticate_payload"),
                         it.count("pck_lifetime_s", DEFAULT_PCK_LIFETIME_S, 1),
                         (it["ipconn"] as? JsonObject)?.optStr("address"), it.optStr("msgstore"), it.optStr("notification"),
-                        it.optStr("msgstore_store") ?: "mcdata")
+                        it.optStr("msgstore_store") ?: "mcdata",
+                        (it["applications"] as? JsonArray)?.map { id -> id.jsonPrimitive.int } ?: emptyList(), it.strings("extended_applications"))
                 },
                 media = Media(ports[0]..ports[1], media.int("amr_wb_mode", 2)),
                 mcvideo = (root["mcvideo"] as? JsonObject)?.let {

@@ -148,7 +148,7 @@ class MediaSession(
     fun start(remote: RemoteMedia, priority: Int? = remote.floorPriority, implicit: Boolean = false, grantedSsrc: Long? = null,
               indicator: () -> Int = { FloorIndicator.NORMAL }, speakLater: Boolean = false) {
         this.remote = remote
-        floor = FloorParticipant(scope, remote.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
+        floor = FloorParticipant(scope, remote.floorSsrc ?: local.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         if (!remote.floorControl) {
             if (!speakLater) speakWithoutFloor()
@@ -213,11 +213,7 @@ class MediaSession(
             if (stopped) return
             val received = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue }
             val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, packet.length)) ?: continue
-            if (!duplex) {
-                val expected = floor.currentMediaSsrc
-                if (floor.state.value == FloorState.HAS_PERMISSION) continue // our own floor: ignore stray media
-                if (expected != null && rtp.ssrc != expected) continue
-            }
+            if (!duplex && !floor.renders(rtp.ssrc)) continue
             if (burst == null || burst.ssrc != rtp.ssrc) {
                 burst = TalkBurst("received", rtp.ssrc, System.currentTimeMillis()).also { bursts += it }
                 receivingSsrc = rtp.ssrc
@@ -228,7 +224,23 @@ class MediaSession(
             burst.payloadHashes += hash(rtp.payload)
             val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { continue }
             jitter.push(rtp.timestamp, frames, System.currentTimeMillis())
+            reportRendering()
         }
+    }
+
+    /** The floor participant state the rendering of the current talk burst was last reported in. */
+    @Volatile private var rendering: FloorState? = null
+
+    /**
+     * TS 24.380 §6.2.4.3.4, §6.2.4.4.7, §6.2.4.6.6 ("shall request the MCPTT client to start rendering the received RTP
+     * media packets"): reported once per talk burst and again in each floor participant state it goes on in.
+     */
+    private fun reportRendering() {
+        if (duplex) return
+        val state = floor.state.value
+        if (state == rendering || state == FloorState.START_STOP || state == FloorState.HAS_PERMISSION || state == FloorState.RELEASING) return
+        rendering = state
+        floorEvents?.rendering(state)
     }
 
     private fun startPlayout(burst: TalkBurst) {
@@ -289,6 +301,7 @@ class MediaSession(
     // FloorListener: the participant's decisions drive the media.
 
     override fun granted(mediaSsrc: Long, durationSeconds: Int?) {
+        rendering = null
         floorEvents?.granted(mediaSsrc, durationSeconds)
         val r = remote ?: return
         talking?.cancel()
@@ -335,8 +348,8 @@ class MediaSession(
         if (job != null && job != currentCoroutineContext()[Job]) job.cancelAndJoin()
         floorEvents?.stopTalking()
     }
-    override fun taken(party: String?, mediaSsrc: Long?) { floorEvents?.taken(party, mediaSsrc) }
-    override fun idle() { floorEvents?.idle() }
+    override fun taken(party: String?, mediaSsrc: Long?) { rendering = null; floorEvents?.taken(party, mediaSsrc) }
+    override fun idle() { rendering = null; floorEvents?.idle() }
     override fun denied(cause: Int?, text: String?) { cancelPrepared(); floorEvents?.denied(cause, text) }
     override fun revoked(cause: Int?) { cancelPrepared(); floorEvents?.revoked(cause) }
     override fun requestFailed() { cancelPrepared(); floorEvents?.requestFailed() }
@@ -344,6 +357,9 @@ class MediaSession(
     override fun queuedGrantOffered(seconds: Int) { floorEvents?.queuedGrantOffered(seconds) }
     override fun queuedGrantLapsed() { cancelPrepared(); floorEvents?.queuedGrantLapsed() }
     override fun queueTimeout() { cancelPrepared(); floorEvents?.queueTimeout() }
+
+    /** TS 24.380 §6.2.4.7.2: the call is about to be released (BYE) or left (REFER "BYE"): its floor control ends now. */
+    suspend fun releaseCall() { if (this::floor.isInitialized) floor.releaseCall() }
 
     suspend fun stop() {
         stopped = true

@@ -16,6 +16,7 @@ import org.openmcx.client.body.ResourceLists
 import org.openmcx.client.client.Icsi
 import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
+import org.openmcx.client.mcvideo.KmsRedirect
 import org.openmcx.client.msrp.MsrpConnector
 import org.openmcx.client.msrp.MsrpListener
 import org.openmcx.client.msrp.MsrpMessage
@@ -177,7 +178,8 @@ class MediaCommunication(
     /** The other user (one-to-one), the originator (terminating) or null. */
     @Volatile var peer: String?,
     @Volatile var group: String?,
-    val conversationId: UUID = UUID.randomUUID(),
+    /** Its conversation: this user's own, or, invited, the first message's of the session (TS 24.282 §6.2.2.1 2), 3)). */
+    @Volatile var conversationId: UUID = UUID.randomUUID(),
     val startedAt: Long = System.currentTimeMillis(),
 ) {
     /** inviting, connecting, open, sent, delivered, offered, receiving, received, released, failed, refused. */
@@ -213,12 +215,20 @@ class MediaCommunication(
     @Volatile var sha256: String? = null
     @Volatile var transferredSize: Long? = null
     @Volatile var transferredSha256: String? = null
+    /** An FD: the application it is for (TS 24.282 §6.2.2.3 5)); neither: the user. */
+    @Volatile var applicationId: Int? = null
+    @Volatile var extendedApplicationId: ExtendedApplicationId? = null
+    val forApplication get() = applicationId != null || extendedApplicationId != null
     val messages = java.util.concurrent.CopyOnWriteArrayList<String>()
     internal var dialog: Dialog? = null
     internal var msrp: MsrpSession? = null
     internal var key: org.openmcx.client.security.KeyMessage? = null
+    /** Without end-to-end protection by decision (an ad hoc group, a functional alias): the only case sent in the clear. */
+    @Volatile internal var unprotected = false
     internal var offeredSdp: String? = null
     internal var localMedia: MsrpMedia? = null
+    /** An invited session has the conversation of the first message received in it. */
+    @Volatile internal var conversationKnown = false
     internal var file: FdMediaOffer? = null
     internal var decision: kotlinx.coroutines.CompletableDeferred<String>? = null
     val open get() = state == "open"
@@ -300,16 +310,40 @@ class McdataMediaService(
     private suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean): MsrpMedia {
         val protection = peer.protection?.takeIf { it.protectsPayload } ?: return media
         // An ad hoc group has no group key, and the user an alias stands for is not known yet: in the clear (Linux).
-        if (c.adhoc || AliasTarget.of(target) != null) return media
+        if (c.adhoc || AliasTarget.of(target) != null) { c.unprotected = true; return media }
         return try {
             if (group) { c.key = protection.gmkFor(target); media }
             else { val (key, message) = protection.pckFor(target); c.key = key; if (message != null) media.copy(keyMgmt = message) else media }
         } catch (e: org.openmcx.client.security.KeyError) { throw SdsError("payload protection: ${e.message}") }
     }
 
+    /**
+     * TS 24.282 §9.2.4.2.4 3)e) (NOTE) and TS 33.180 §8.3, §8.4: the key of an invited communication, which what this user
+     * sends in it is protected with: the PCK of the offer ([offered]), or the one shared with the peer already; the
+     * group's GMK.
+     */
+    private fun selectKey(c: MediaCommunication, offered: org.openmcx.client.security.KeyMessage? = null) {
+        val protection = peer.protection?.takeIf { it.protectsPayload } ?: return
+        if (c.adhoc) { c.unprotected = true; return }
+        val group = c.group
+        c.key = if (group != null) try { protection.gmkFor(group) } catch (e: org.openmcx.client.security.KeyError) {
+            event("communication ${c.id}: no key: ${e.message}"); null
+        } else offered ?: c.peer?.let(protection::sharedPck)
+    }
+
+    /**
+     * TS 24.282 §6.2.2.1 (DATA PAYLOAD) 2) with §6.6.3.2: the DATA PAYLOAD protected with the communication's key. While
+     * payload protection is on, a communication without its key sends nothing: never in the clear.
+     */
     private suspend fun payload(c: MediaCommunication, encoded: ByteArray): ByteArray {
         val protection = peer.protection
-        val sealed = c.key?.let { protection?.seal(encoded, it) } ?: encoded
+        if (c.key == null) selectKey(c) // a key that came since the invitation
+        val key = c.key
+        if (key == null && protection?.protectsPayload == true && !c.unprotected) {
+            event("communication ${c.id}: SDS not sent: no key to protect it")
+            throw SdsError("payload protection: no ${if (c.group != null) "group key" else "PCK"} for this communication, not sent in the clear")
+        }
+        val sealed = if (key != null && protection != null) protection.seal(encoded, key) else encoded
         return protection?.sign(sealed) ?: sealed
     }
 
@@ -373,8 +407,13 @@ class McdataMediaService(
         return parts
     }
 
-    /** The INVITE of a communication, its 2xx and the MSRP connection; the communication fails otherwise. */
-    private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia) {
+    /**
+     * The INVITE of a communication, its 2xx and the MSRP connection; the communication fails otherwise. [rekeyed]: the
+     * offer again after a KMS Redirect Response changed the communication's key.
+     */
+    private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, offer: MsrpMedia,
+                                  rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
+        var local = offer
         c.localMedia = local
         var (response, dialog) = try { peer.invite(parts, headers) } catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
         val alias = c.peer?.let(AliasTarget::of)
@@ -387,6 +426,16 @@ class McdataMediaService(
                 catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
             response = again.first; dialog = again.second
         }
+        redirected(c, response, local)?.let { (key, message) ->
+            c.key = key
+            local = rekeyed(local.copy(keyMgmt = message))
+            c.localMedia = local
+            val again = try { peer.invite(parts.map { if (it.mediaType == "application/sdp") sdpPart(local) else it }, headers) }
+                catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+            response = again.first; dialog = again.second
+        }
+        // A PCK the callee did not get is not shared with it (TS 24.282 §9.2.3.2.1 2)): the next request brings one again.
+        if (dialog == null && local.keyMgmt != null) c.peer?.let { peer.protection?.forget(it) }
         // §24.2.2.1.1, on the 2xx, step 4: the ad hoc group the server created.
         if (dialog != null && c.adhoc) AdhocTarget.groupOf(response)?.let { c.group = it; event("communication ${c.id}: ad hoc group $it") }
         c.status = response.status
@@ -404,11 +453,50 @@ class McdataMediaService(
         }
     }
 
+    /**
+     * TS 33.180 §5.2.8.2.5: the new PCK, and its I_MESSAGE, when [response] is a 488 with a KMS Redirect Response to the PCK
+     * of a one-to-one offer (TS 24.282 §9.2.3.2.4 3)d), §9.2.4.2.4 3)d)) and an acceptable KMS is found; null otherwise.
+     */
+    private suspend fun redirected(c: MediaCommunication, response: SipResponse, offer: MsrpMedia): Pair<org.openmcx.client.security.KeyMessage, String>? {
+        val protection = peer.protection ?: return null
+        val target = c.peer ?: return null
+        if (response.status != 488 || offer.keyMgmt == null) return null
+        val krr = KmsRedirect.of(response.contentType, response.body) ?: return null
+        return try {
+            protection.redirectedPck(krr, peer.userId, target)
+                .also { event("communication ${c.id}: KMS Redirect Response from ${krr.creator}: receiver KMSs ${krr.receiverList}: a new PCK") }
+        } catch (e: org.openmcx.client.security.KeyError) {
+            event("communication ${c.id}: KMS Redirect Response from ${krr.creator}: ${e.message}"); null
+        }
+    }
+
     private fun fail(c: MediaCommunication, why: String, state: String = "failed") {
         c.error = why; c.state = state
         c.msrp?.close()
         event("communication ${c.id} ${c.kind}: $state: $why")
         changed(c)
+    }
+
+    /** [send] on the communication's MSRP session; a SEND refused or unanswered is [sendFailed]. */
+    private suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) {
+        try { send(c.msrp ?: throw SdsError("no MSRP session")) }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { throw sendFailed(c, what, e) }
+    }
+
+    /**
+     * The media plane's "not sent successfully" (TS 24.582 §6.1.1.2.1, §6.1.2.5.1, §7.1.2.1: a SEND not answered 200): the
+     * user is told, and a communication this client originated released by a BYE with the Reason of TS 24.282 §9.2.3.2.3,
+     * §9.2.4.2.3, §10.2.5.2.3 1). In a session this client was invited to the session stays (as the Linux client).
+     */
+    private suspend fun sendFailed(c: MediaCommunication, what: String, e: Exception): SdsError {
+        val why = "$what not sent: ${e.message}"
+        if (c.outgoing && !c.ended) {
+            fail(c, why)
+            if (c.kind != "sds") priorityReleased(c)
+            hangUp(c, listOf("Reason" to TRANSMISSION_FAILED))
+        } else event("communication ${c.id}: $why")
+        return SdsError(why)
     }
 
     /**
@@ -418,6 +506,12 @@ class McdataMediaService(
     private suspend fun hangUp(c: MediaCommunication, headers: List<Pair<String, String>> = emptyList()) {
         if (c.preEstablished) preSession.leave(c) else c.dialog?.let { peer.bye(it, headers) }
     }
+
+    /**
+     * Whether a communication with [target] goes over the pre-established session: the REFER of TS 24.282 §9.2.5 names one
+     * user or group by its URI; an ad hoc group (§24.2.2.2.1 is not implemented) and a functional alias go on demand.
+     */
+    private fun goesOverSession(target: String) = preSession.usable && AdhocTarget.of(target) == null && AliasTarget.of(target) == null
 
     /**
      * TS 24.282 §9.2.5.2.1.1, §9.2.5.3.1.1: the communication within the pre-established session, its offer the
@@ -459,7 +553,8 @@ class McdataMediaService(
      * PAYLOAD (§6.1.1.2.4), then on its 200 the BYE with Reason "SIP;cause=200;text=\"transmission succeeded\"".
      */
     suspend fun sendStandalone(target: String, text: String, group: Boolean, disposition: DispositionRequest? = null,
-                               conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false): SentSds {
+                               conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false,
+                               payloadType: Int = PayloadType.TEXT, applicationId: Int? = null, extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // TS 24.282 §9.2.3.2.3 with §11.1: the group document's rules (checked already when the SDS service chose the plane).
         if (group && !checked) peer.transmission("sds", target, true, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
         val c = outgoing("sds", target, group, conversationId)
@@ -467,24 +562,21 @@ class McdataMediaService(
         val info = requestInfo(if (group) "group-sds" else "one-to-one-sds", target, group)
         event("communication ${c.id}: standalone SDS of ${text.length} characters to $target over the media plane")
         // TS 24.282 §9.2.5.2.1.1 and §9.2.5.3.1.1: within the pre-established session when there is one to use.
-        if (preSession.usable) establishOverSession(c, target, group, info, "sendonly")
+        if (goesOverSession(target)) establishOverSession(c, target, group, info, "sendonly")
         else { val local = protect(c, localMedia("sendonly"), target, group); establish(c, targetParts(target, group, info, local), headers("sds"), local) }
-        val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, disposition = disposition)
+        // TS 24.282 §6.2.2.1 5), 7), TS 24.582 §6.1.1.2.2 1.e, 1.f: as on the signalling plane.
+        val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)
         c.messageId = signalling.messageId
-        try {
-            c.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
-                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload.text(text))).encode())))))
-        } catch (e: Exception) {
-            // TS 24.582 §6.1.1.2.1: the message could not be sent; the SIP session ends.
-            hangUp(c)
-            fail(c, "SDS not sent: ${e.message}")
-            throw SdsError("SDS not sent: ${e.message}")
-        }
+        val bodies = try {
+            peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
+                Part(McdataService.PAYLOAD, payload(c, DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8)))).encode()))))
+        } catch (e: Exception) { throw sendFailed(c, "SDS", e) }
+        transmit(c, "SDS") { it.sendParts(bodies) }
         c.state = "delivered"; changed(c)
         c.msrp?.close()
         hangUp(c, listOf("Reason" to "SIP;cause=200;text=\"transmission succeeded\""))
         event("communication ${c.id}: SDS ${signalling.messageId} sent, session released")
-        return SentSds(signalling.messageId, conversationId, target, group, text, disposition, c.status ?: 200, dppkId = c.key?.csbId,
+        return SentSds(signalling.messageId, conversationId, target, group, text, disposition, c.status ?: 200, dppkId = c.key?.csbId, inReplyTo = inReplyTo,
             plane = if (c.preEstablished) "pre-established" else "media").also { sds.recordSent(it) }
     }
 
@@ -516,7 +608,7 @@ class McdataMediaService(
         val before = this.priority.states
         // TS 24.282 §6.2.8.3.2, §6.2.8.1.1, §6.2.8.1.9: the states the request moves.
         this.priority.requested(group, target, emergency, imminent, alert)
-        if (preSession.usable) {
+        if (goesOverSession(target)) {
             // TS 24.282 §9.2.5.2.1.1 1a), §9.2.5.3.1.1 3A)-3D): within the pre-established session, a priority one too;
             // the Resource-Priority for a group (§6.2.8.1.2, §6.2.8.1.12), the alert's location in the REFER's body.
             val rp = if (group) level?.let { l -> peer.resourcePriority(l)?.let { listOf("Resource-Priority" to it) } } ?: emptyList() else emptyList()
@@ -557,25 +649,32 @@ class McdataMediaService(
         event("communication ${c.id}: granted over the pre-established session: emergency ${c.emergency}, imminent peril ${c.imminentPeril}")
     }
 
-    /** TS 24.582 §6.1.2.4: an SDS message in the open session; any participant may send, so the Sender IE names this user. */
-    suspend fun sessionSend(text: String, disposition: DispositionRequest? = null, c: MediaCommunication? = session): SentSds {
+    /**
+     * TS 24.582 §6.1.2.4: an SDS message in the open session; any participant may send, so the Sender IE names this user.
+     * [ids]: another conversation than the session's, the message replied to, the application (TS 24.282 §6.2.2.1 3)-7)).
+     */
+    suspend fun sessionSend(text: String, disposition: DispositionRequest? = null, c: MediaCommunication? = session,
+                            ids: MessageIds = MessageIds()): SentSds {
         val s = c?.takeIf { it.open } ?: throw SdsError("no SDS session is open")
-        val signalling = SdsSignalling(clock(), s.conversationId, UUID.randomUUID(), disposition = disposition, sender = peer.userId)
-        s.msrp!!.sendParts(peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
-            Part(McdataService.PAYLOAD, payload(s, DataPayload(listOf(Payload.text(text))).encode())))))
+        val signalling = SdsSignalling(clock(), ids.conversationId ?: s.conversationId, UUID.randomUUID(), ids.inReplyTo, ids.applicationId,
+            disposition, ids.extendedApplicationId, sender = peer.userId)
+        val bodies = peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, signalling.encode()),
+            Part(McdataService.PAYLOAD, payload(s, DataPayload(listOf(Payload.text(text))).encode()))))
+        transmit(s, "SDS") { it.sendParts(bodies) }
         s.messages += "out: $text"
         changed(s)
         event("communication ${s.id}: session SDS ${signalling.messageId} sent")
         val target = s.group ?: s.peer ?: ""
-        return SentSds(signalling.messageId, s.conversationId, target, s.group != null, text, disposition, 200, dppkId = s.key?.csbId,
+        return SentSds(signalling.messageId, signalling.conversationId, target, s.group != null, text, disposition, 200, dppkId = s.key?.csbId,
+            inReplyTo = ids.inReplyTo,
             plane = if (s.preEstablished) "pre-established-session" else "session").also { sds.recordSent(it) }
     }
 
     /** TS 24.582 §6.1.2.5.3: an SDS NOTIFICATION in the session, a SEND of the signalling body alone. */
     private suspend fun sendNotification(c: MediaCommunication, notification: SdsNotification): Boolean {
         if (!c.open) return false
-        c.msrp?.send(McdataService.SIGNALLING, peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, notification.encode())))[0].content)
-            ?: return false
+        val body = peer.sealMsrp(listOf(Part(McdataService.SIGNALLING, notification.encode())))[0].content
+        transmit(c, "notification") { it.send(McdataService.SIGNALLING, body) }
         return true
     }
 
@@ -705,10 +804,11 @@ class McdataMediaService(
         c.priorityBefore = priority.states
         priorityReceived(c, info)
         // TS 24.282 §9.2.3.2.4 step 3: the PCK of a one-to-one communication; 488 with warning 136 when it fails.
+        var pck: org.openmcx.client.security.KeyMessage? = null
         offer.keyMgmt?.let { key ->
             if (info.callingGroupId != null) { tx.respond(488); return true }
             try {
-                (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
+                pck = (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
                     .acceptPck(key, info.callingUserId)
             } catch (e: Exception) {
                 peer.protection?.failures?.incrementAndGet()
@@ -716,6 +816,7 @@ class McdataMediaService(
                 tx.respond(488, extra = listOf("Warning" to McdataProtection.WARNING_136)); return true
             }
         }
+        selectKey(c, pck)
         if (fd) { if (!fileOffer(c, tx, parts, offer)) return true } else add(c)
         answer(c, tx, offer)
         return true
@@ -737,10 +838,12 @@ class McdataMediaService(
         c.imminentPeril = info.imminentPeril == true
         c.offeredSdp = sdp
         c.preEstablished = true
+        c.adhoc = info.requestType?.startsWith("adhoc-") == true
         priorityReceived(c, info)
+        var pck: org.openmcx.client.security.KeyMessage? = null
         offer.keyMgmt?.let { key ->
             try {
-                (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
+                pck = (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
                     .acceptPck(key, info.callingUserId)
             } catch (e: Exception) {
                 peer.protection?.failures?.incrementAndGet()
@@ -748,6 +851,7 @@ class McdataMediaService(
                 tx.respond(488, extra = listOf("Warning" to McdataProtection.WARNING_136)); return null
             }
         }
+        selectKey(c, pck)
         add(c)
         answer(c, tx, offer, pre)
         return c
@@ -774,9 +878,8 @@ class McdataMediaService(
             info.imminentPeril?.let { c.imminentPeril = it }
             if (info.emergency == true) c.imminentPeril = false
         } else {
-            val emergency = info.emergency == true
-            priority.privateReceived(emergency, info.alert, info.callingUserId)
-            c.emergency = emergency
+            // §6.2.8.4.2 1), 2): <emergency-ind> "true" or "false"; without one the priority stays as it is.
+            info.emergency?.let { priority.privateReceived(it, info.alert, info.callingUserId); c.emergency = it }
         }
         event("communication ${c.id}: priority from the server: emergency ${c.emergency}, imminent peril ${c.imminentPeril}, ${priority.states.names()}")
         changed(c)
@@ -871,6 +974,8 @@ class McdataMediaService(
             }
             MessageType.SDS_SIGNALLING_PAYLOAD -> {
                 val decoded = SdsSignalling.decode(signalling.content)
+                // TS 24.282 §6.2.2.1 2): what this user sends in a session it was invited to goes on in its conversation.
+                if (!c.outgoing && !c.conversationKnown) { c.conversationId = decoded.conversationId; c.conversationKnown = true }
                 // Any participant of a session may send: the Sender IE names them.
                 val info = McdataInfo(callingUserId = decoded.sender ?: c.peer, callingGroupId = c.group,
                     functionalAlias = c.senderAlias, calledFunctionalAlias = c.calledAlias)
@@ -878,7 +983,8 @@ class McdataMediaService(
                 val opened = sds.openPayload(emptyList(), info, payload)
                 if (opened.data == null) { event("communication ${c.id}: payload refused"); return }
                 val data = DataPayload.decode(opened.data)
-                c.messages += "in ${info.callingUserId}: " + data.payloads.filter { it.type == PayloadType.TEXT }.joinToString("\n") { it.text }
+                // TS 24.282 §9.2.1.2 7)b), 8)b): a message for an application is not shown.
+                if (decoded.applicationId == null && decoded.extendedApplicationId == null) c.messages += "in ${info.callingUserId}: " + data.payloads.filter { it.type == PayloadType.TEXT }.joinToString("\n") { it.text }
                 changed(c)
                 sds.received(info, decoded, data, opened.dppkId, opened.authenticated, plane = if (c.kind == "session") "session" else "media",
                     inBand = if (c.kind == "session") { n -> sendNotification(c, n) } else null)
@@ -891,8 +997,9 @@ class McdataMediaService(
 
     /** TS 24.282 §10.2.5.2.3: send [contents] as the file [name] over the media plane. */
     suspend fun sendFile(target: String, group: Boolean, name: String, contents: ByteArray, type: String = "application/octet-stream",
-                         mandatory: Boolean = false, completion: Boolean = false, priority: String = "normal"): MediaCommunication =
-        FdMedia.send(this, target, group, name, contents, type, mandatory, completion, priority)
+                         mandatory: Boolean = false, completion: Boolean = false, priority: String = "normal",
+                         ids: MessageIds = MessageIds()): MediaCommunication =
+        FdMedia.send(this, target, group, name, contents, type, mandatory, completion, priority, ids)
 
     /** TS 24.282 §10.2.5.2.4 7)b)-d): the user's decision ("accept", "decline", "defer") on the offered file [id] (the latest). */
     fun answerFile(decision: String, id: Int? = null): Boolean {
@@ -921,6 +1028,7 @@ class McdataMediaService(
         fun event(text: String) = this@McdataMediaService.event(text)
         fun changed(c: MediaCommunication) = this@McdataMediaService.changed(c)
         fun add(c: MediaCommunication) = this@McdataMediaService.add(c)
+        suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) = this@McdataMediaService.transmit(c, what, send)
         fun nextId() = ids.incrementAndGet()
         fun released(c: MediaCommunication, why: String) = this@McdataMediaService.released(c, why)
         fun fail(c: MediaCommunication, why: String, state: String = "failed") = this@McdataMediaService.fail(c, why, state)
@@ -930,8 +1038,8 @@ class McdataMediaService(
         fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false) =
             this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent)
         fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(target, group, info, media)
-        suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia) =
-            this@McdataMediaService.establish(c, parts, headers, local)
+        suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia,
+                              rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, rekeyed)
         suspend fun offeredOverSession(tx: MediaInvite, parts: List<Part>, info: McdataInfo, sdp: String, pre: McdataPreSession) =
             this@McdataMediaService.offeredOverSession(tx, parts, info, sdp, pre)
         fun priorityFromServer(c: MediaCommunication, info: McdataInfo) = this@McdataMediaService.priorityFromServer(c, info)
@@ -939,6 +1047,7 @@ class McdataMediaService(
         val listener get() = this@McdataMediaService.listener
         val fileDecision get() = this@McdataMediaService.fileDecision
         val scope get() = this@McdataMediaService.scope
+        val sds get() = this@McdataMediaService.sds
     }
 
     override suspend fun flowLost() {
@@ -954,6 +1063,8 @@ class McdataMediaService(
     companion object {
         /** TS 24.282 §6.2.8.1.13 (RFC 6086): the info package of a priority correction. */
         const val INFO_PACKAGE = "g.3gpp.mcdata-info"
+        /** TS 24.282 §9.2.3.2.3, §9.2.4.2.3, §10.2.5.2.3: the Reason (RFC 3326) of the BYE after a message or file not sent. */
+        const val TRANSMISSION_FAILED = "SIP;cause=480;text=\"transmission failed\""
         /** TS 24.582 §7.1.2.1: the content type of a file in an MSRP SEND. */
         const val FILE = "application/vnd.3gpp.mcdata-file"
     }

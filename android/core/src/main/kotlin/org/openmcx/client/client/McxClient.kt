@@ -977,10 +977,19 @@ class McxClient(
         documents.gmsUserRequest(method, config.mcptt?.userId ?: throw IllegalStateException("MCPTT not provisioned"), document,
             tokens?.accessToken ?: throw IllegalStateException("not signed in"), contentType, body)
 
+    /** Told of each group document read (MCPTT: the temporary group formed from the group, TS 24.380 §13.3.3 2. A)). */
+    @Volatile var groupDocumentRead: ((GroupDocument) -> Unit)? = null
+
+    /** The temporary group [uri] is torn down (TS 24.481 §6.3.15): no group document held says so any more. */
+    internal fun temporaryGroupRemoved(uri: String) {
+        groupDocuments = groupDocuments.mapValues { (_, d) -> if (uri in d.regroupedInto) d.copy(regroupedInto = d.regroupedInto - uri) else d }
+    }
+
     private suspend fun readGroupDocument(group: String, token: String) {
         runCatching { documents.group(group, token) }
             .onSuccess {
                 groupDocuments = groupDocuments + (group to it)
+                groupDocumentRead?.invoke(it)
                 event("group $group: services ${it.services.map { s -> s.substringAfterLast('.') }}")
             }
             .onFailure { event("group $group: ${it.message}") }

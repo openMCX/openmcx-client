@@ -403,10 +403,11 @@ class KeyClient(private val http: HttpClient, kmsUri: String, val identity: Stri
      * TS 33.180 clause 5.2.8.3: whether this client holds the certificate of the KMS [uri] (the KMS URI of its
      * documents, `kms_id`, or its address): only its own KMS's here, no KMS CertCache of other KMSs being fetched.
      */
-    fun knowsKms(uri: String): Boolean = uri.trimEnd('/').let { it == kmsId.trimEnd('/') || it == kmsUri || it == kms?.kmsUri?.trimEnd('/') }
+    override fun knowsKms(uri: String): Boolean = uri.trimEnd('/').let { it == kmsId.trimEnd('/') || it == kmsUri || it == kms?.kmsUri?.trimEnd('/') }
 
     /** The KMS URI this client's documents carry (TS 24.281 §6.2.8.3.9 1) b): the initial configuration's <kms>). */
-    val ownKmsUri: String get() = kmsId
+    override val ownKmsUri: String get() = kmsId
+    override suspend fun makePckAt(recipient: String, recipientKms: String, mislabelled: String?) = makePck(recipient, recipientKms, mislabelled)
 
     /**
      * A new PCK for [recipient] keyed to the KMS [recipientKmsUri] (TS 24.281 §10.2.2.2.1 step 8 d), TS 33.180 annex

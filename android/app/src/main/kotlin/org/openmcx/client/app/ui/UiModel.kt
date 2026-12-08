@@ -487,7 +487,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         val state = when (floor?.state?.value) {
             FloorState.HAS_PERMISSION -> "talking"
             FloorState.PENDING_REQUEST -> "requesting"
-            FloorState.PENDING_RELEASE -> "releasing"
+            FloorState.PENDING_RELEASE, FloorState.RELEASING -> "releasing"
             FloorState.QUEUED -> if (floor.offered.value) "offered" else "queued"
             FloorState.NO_PERMISSION -> if (floor.talker != null) "taken" else "idle"
             else -> "idle"
@@ -509,7 +509,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         // The role first when a functional alias is involved (TS 24.379 §9A): "Call to <role>", "<role> (<caller>)", "as <role>".
         val shown = if (call.type == CallType.PRIVATE) CallDisplay.privateCall(call.outgoing, call.peer, call.callingAlias, call.calledAlias)
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
-        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
+        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.lastFloorEvent, limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
             call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating)
     }
@@ -524,7 +524,8 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         "pre-established" -> " · pre-established session"; "pre-established-session" -> " · session (pre-established)"; else -> "" }
     val media = Engine.mcdataMedia?.communications?.value ?: emptyList()
     val messages = buildList {
-        mcdata?.inbox?.value?.forEach {
+        // TS 24.282 §9.2.1.2, §10.2.1.2: what is for an application is not shown to the user.
+        mcdata?.inbox?.value?.filter { !it.forApplication }?.forEach {
             add(MessageItem(it.messageId.toString(), true, it.sender, it.group, org.openmcx.client.app.McdataExtras.displayText(it),
                 (if (it.displayed) "read" else "new") + plane(it.plane), it.at, it.displayed))
         }
@@ -533,11 +534,11 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             add(MessageItem(m.messageId.toString(), false, m.target, if (m.group) m.target else null, m.text, status + plane(m.plane), m.at, true))
         }
         // Files over the media plane (TS 24.282 §10.2.5), shown as a line with their state.
-        media.filter { it.kind == "fd" && it.state != "offered" }.forEach { c ->
+        media.filter { it.kind == "fd" && it.state != "offered" && (it.outgoing || !it.forApplication) }.forEach { c ->
             add(MessageItem("media-${c.id}-${c.startedAt}", !c.outgoing, c.peer ?: c.group ?: "", c.group,
                 "File: ${c.fileName} (${c.fileSize?.let(AttachmentFiles::readableSize) ?: "?"})", "${c.state} · media plane", c.startedAt, true))
         }
-        Engine.fd?.records?.value?.forEach { r ->
+        Engine.fd?.records?.value?.filter { !it.incoming || !it.forApplication }?.forEach { r ->
             add(MessageItem(r.id, r.incoming, r.peer, r.group, r.metadata.name, fileStatus(r), r.at, true, fileItem(r)))
         }
     }.sortedBy { it.at }
@@ -595,7 +596,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             SessionItem(c.id, (if (c.group != null) "Group session: " else "Session with ") + target.short(), target, c.group != null, c.emergency, c.imminentPeril)
         },
         preSessions = Engine.preSessionLine(),
-        fileOffers = media.filter { it.kind == "fd" && it.state == "offered" && !it.outgoing }
+        fileOffers = media.filter { it.kind == "fd" && it.state == "offered" && !it.outgoing && !it.forApplication }
             .map { FileOfferItem(it.id, it.peer ?: "", it.group, it.fileName ?: "file", it.fileSize) },
         history = Engine.history?.recent(50) ?: emptyList(),
         error = status.lastError ?: listOfNotNull(status.mcptt.refused, status.mcdata.refused, status.mcvideo.refused)

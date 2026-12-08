@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.IpconService
 import org.openmcx.client.mcdata.IpconSession
+import org.openmcx.client.mcdata.MessageIds
 import org.openmcx.client.mcdata.sendAdhoc
 
 /**
@@ -63,14 +64,41 @@ internal object McdataCommands {
             val words = args.toMutableList()
             val flag = words.indexOf("--disposition")
             val d = if (flag >= 0) disposition(words.getOrNull(flag + 1)).also { words.subList(flag, minOf(flag + 2, words.size)).clear() } else null
-            require(words.size >= 2) { "usage: sds-adhoc <ID,ID,...|criteria=..|group=..> <text>" }
+            val ids = messageIds(words)
+            require(words.size >= 2) { "usage: sds-adhoc [conversation=|reply=|app=|ext-app=] <ID,ID,...|criteria=..|group=..> <text>" }
             val sds = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
-            val sent = sds.sendAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(words[0]), words.drop(1).joinToString(" "), d)
+            val sent = sds.sendAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(words[0]), words.drop(1).joinToString(" "), d,
+                ids.conversation(), ids.inReplyTo, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("group", sent.target).put("plane", sent.plane)
         }
         else -> throw IllegalArgumentException("unknown command $cmd")
     }
+
+    /**
+     * The options of a message or file before its target, taken off [words]: `conversation=<id>`, `reply=<message ID>` (and
+     * its conversation, TS 24.282 §6.2.2.1 3)-5), when this phone has the message), `app=<n>`, `ext-app=<id>` (7)).
+     */
+    fun messageIds(words: MutableList<String>): MessageIds {
+        var ids = MessageIds()
+        while (words.isNotEmpty()) {
+            val value = words[0].substringAfter('=', "")
+            ids = when (words[0].substringBefore('=', "")) {
+                "conversation" -> ids.copy(conversationId = java.util.UUID.fromString(value))
+                "reply" -> java.util.UUID.fromString(value).let { id -> ids.copy(inReplyTo = id, conversationId = ids.conversationId ?: conversationOf(id)) }
+                "app" -> ids.copy(applicationId = value.toInt())
+                "ext-app" -> ids.copy(extendedApplicationId = org.openmcx.client.mcdata.ExtendedApplicationId.of(value))
+                else -> return ids
+            }
+            words.removeAt(0)
+        }
+        return ids
+    }
+
+    private fun conversationOf(message: java.util.UUID): java.util.UUID? =
+        Engine.mcdata?.inbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.mcdata?.outbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.fd?.record(message.toString())?.let { java.util.UUID.fromString(it.conversationId) }
 
     private fun store() = McdataExtras.store ?: throw IllegalStateException("no MCData message store is configured")
 

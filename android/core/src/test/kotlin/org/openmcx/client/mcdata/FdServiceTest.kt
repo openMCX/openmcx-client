@@ -4,6 +4,7 @@
 
 package org.openmcx.client.mcdata
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -56,6 +57,8 @@ class FdServiceTest {
         override fun event(text: String) {}
         var alias: String? = null
         override fun aliasInUse() = alias
+        var availability: Long? = null
+        override fun defaultFileAvailability() = availability
         var refusal: String? = null
         override suspend fun transmission(target: String, group: Boolean, size: Long) { refusal?.let { throw SdsError(it) } }
     }
@@ -472,5 +475,106 @@ class FdServiceTest {
             fileUrl = "https://x/f")
         assertEquals(m, FdHttpTermination.decode(m.encode()))
         assertEquals(0x0d, m.encode()[0].toInt())
+    }
+
+    @Test fun aNetworkNotificationGoesToTheApplicationItNamesOrToTheUser() = runTest {
+        val fd = service(backgroundScope, FakePeer("sip:bob@mcx.test"), FakeFiles())
+        val got = mutableListOf<String?>()
+        fd.onNetworkNotification = { _, _, application -> got += application }
+        fun notice(app: Int? = null, ext: ExtendedApplicationId? = null) = request(listOf(Part(McdataService.SIGNALLING,
+            FdNetworkNotification(FdNetworkNotificationType.DELETED, 1, UUID.randomUUID(), UUID.randomUUID(), app, ext).encode())))
+        // TS 24.282 §12.4.4 6): an Application ID or an Extended application ID; 7): neither.
+        assertEquals(200, fd.receive(notice(app = 7)))
+        assertEquals(200, fd.receive(notice(ext = ExtendedApplicationId.of("urn:app:map"))))
+        assertEquals(200, fd.receive(notice()))
+        assertEquals(listOf("application 7", "application urn:app:map", null), got)
+    }
+
+    @Test fun aFileForAKnownApplicationIsNotTheUsers() = runTest {
+        val peer = FakePeer("sip:bob@mcx.test"); val fd = service(backgroundScope, peer, FakeFiles())
+        fd.applications.ids = setOf(7); fd.applications.extended = setOf("map")
+        val shown = mutableListOf<FdRecord>()
+        fd.onOffer = { shown += it }
+        fun offer(app: Int?, ext: String?) = UUID.randomUUID().also { id -> runBlocking { fd.receive(request(listOf(
+            Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingUserId = "sip:alice@mcx.test").encode().toByteArray()),
+            Part(McdataService.SIGNALLING, FdSignalling(1, UUID.randomUUID(), id, "$base/mcdata/files/a/x", staged().second.encode(),
+                applicationId = app, extendedApplicationId = ext?.let(ExtendedApplicationId::of)).encode())))) } }.toString()
+        // TS 24.282 §10.2.1.2.3 2)b), 2A)b): unknown ones are discarded.
+        offer(8, null); offer(null, "other")
+        assertTrue(fd.records.value.isEmpty())
+        // 2)c), 2A)c): known ones are offered to the application, not to the user; the record survives a restart.
+        for (id in listOf(offer(7, null), offer(null, "map"))) {
+            val record = fd.record(id)!!
+            assertTrue(record.forApplication)
+            assertEquals(record, FdRecord.fromJson(record.toJson()))
+            fd.reject(id)
+            val notice = FdNotification.decode(signalling(peer.sent.last()))
+            assertEquals(record.applicationId to record.extendedApplicationId, notice.applicationId to notice.extendedApplicationId)
+        }
+        assertTrue(shown.isEmpty())
+    }
+
+    @Test fun anFdRequestCarriesItsConversationReplyAndApplication() = runTest {
+        val peer = FakePeer(); val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        val ids = MessageIds(UUID.randomUUID(), UUID.randomUUID(), 7, ExtendedApplicationId.of("map"))
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata, ids)
+        // TS 24.282 §6.2.2.2 3), 5), 7).
+        val request = FdSignalling.decode(signalling(peer.sent.single()))
+        assertEquals(ids, MessageIds(request.conversationId, request.inReplyTo, request.applicationId, request.extendedApplicationId))
+        assertEquals(sent, FdRecord.fromJson(sent.toJson()))
+        // §6.2.2.4 3): its release names the application too.
+        fd.terminate(sent.id, "cancel")
+        val termination = FdHttpTermination.decode(signalling(peer.sent.last()))
+        assertEquals(ids.conversationId, termination.conversationId)
+        assertEquals(ids.applicationId to ids.extendedApplicationId, termination.applicationId to termination.extendedApplicationId)
+    }
+
+    @Test fun aStoppedTransmissionIsFoundByConversationMessageAndUrlTogether() = runTest {
+        val peer = FakePeer(); val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata)
+        suspend fun stopped(conversation: String, url: String?) = fd.receive(request(listOf(Part(McdataService.SIGNALLING, FdHttpTermination(
+            UUID.fromString(conversation), UUID.fromString(sent.id), TerminationType.TRANSMISSION_STOPPED, fileUrl = url).encode())))
+            .also { it.headers.add("Reason", "SIP;cause=200;text=\"quota\"") })
+        // TS 24.282 §13.2.3.3.2.1 3).
+        stopped(UUID.randomUUID().toString(), sent.url)
+        stopped(sent.conversationId, sent.url + "x")
+        assertNull(fd.record(sent.id)!!.release)
+        stopped(sent.conversationId, sent.url)
+        assertEquals("stopped", fd.record(sent.id)!!.release)
+        assertEquals("SIP;cause=200;text=\"quota\"", fd.record(sent.id)!!.releaseReason)
+    }
+
+    @Test fun filesJoinTheConversationThreads() = runTest {
+        val peer = FakePeer("sip:bob@mcx.test"); val files = FakeFiles()
+        val fd = service(backgroundScope, peer, files)
+        val (file, metadata) = staged()
+        val sent = fd.send("sip:alice@mcx.test", false, file, metadata)
+        val reply = UUID.randomUUID()
+        fd.receive(request(listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingUserId = "sip:alice@mcx.test").encode().toByteArray()),
+            Part(McdataService.SIGNALLING, FdSignalling(1, UUID.fromString(sent.conversationId), reply, sent.url!!, metadata.encode(),
+                inReplyTo = UUID.fromString(sent.id)).encode()))))
+        assertEquals(sent.id, fd.record(reply.toString())!!.inReplyTo)
+        // TS 24.282 §10.2.1.2.3 8)b), c): on acceptance.
+        assertEquals(1, fd.threads.all().values.single().size)
+        fd.download(reply.toString())
+        assertEquals(listOf(UUID.fromString(sent.id), reply), fd.threads.all().values.single().map { it.messageId })
+        assertEquals(sent.id, fd.threads.all().values.single().last().inReplyTo.toString())
+    }
+
+    @Test fun theFdRequestDescribesTheFileAndHowLongItIsAvailable() = runTest {
+        val peer = FakePeer().apply { availability = 600 }
+        val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        // TS 24.282 §6.2.2.2 11), §15.2.17; TS 24.484 §10.4.2.1 <default-file-availability>.
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata.copy(modified = 1_780_000_000))
+        val offered = FileMetadata.parse(FdSignalling.decode(signalling(peer.sent.last())).metadata!!)
+        assertEquals(listOf<Any?>(1_780_000_000L, 1_790_000_600L, "photo.jpg"), listOf(offered.modified, offered.availableUntil, offered.description))
+        assertEquals(sent, FdRecord.fromJson(sent.toJson()))
+        peer.availability = null
+        fd.send("sip:bob@mcx.test", false, file, metadata.copy(description = "the gate"))
+        val plain = FileMetadata.parse(FdSignalling.decode(signalling(peer.sent.last())).metadata!!)
+        assertEquals(listOf<Any?>(null, null, "the gate"), listOf(plain.modified, plain.availableUntil, plain.description))
     }
 }

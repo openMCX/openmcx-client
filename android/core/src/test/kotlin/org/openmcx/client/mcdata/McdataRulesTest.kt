@@ -79,4 +79,14 @@ class McdataRulesTest {
         assertEquals("sip:x@mcx.test", McdataGroupRules.associatedGroup(listOf("sip:x@mcx.test"), null, emptyList()))
         assertNull(McdataGroupRules.associatedGroup(emptyList(), a, listOf(a)))
     }
+
+    @Test fun theDefaultFileAvailabilityOfTheServiceConfiguration() {
+        // TS 24.484 §10.4.2.3: <file-availability> is a child of <on-network>, beside <tx-and-rx-control>.
+        fun parse(network: String) = McdataTxLimits.parse("<service-configuration-info xmlns=\"urn:3gpp:ns:mcdataServiceConfig:1.0\">" +
+            "<service-configuration-params domain=\"mcx.test\"><on-network>$network</on-network></service-configuration-params></service-configuration-info>")
+        assertEquals(3600L, parse("<file-availability><default-file-availability>3600</default-file-availability></file-availability>").defaultFileAvailability)
+        assertEquals(McdataTxLimits(maxDataSizeFd = 5, defaultFileAvailability = 60), parse("<tx-and-rx-control><max-data-size-fd-bytes>5</max-data-size-fd-bytes>" +
+            "</tx-and-rx-control><file-availability><default-file-availability>60</default-file-availability></file-availability>"))
+        assertEquals(McdataTxLimits(), parse(""))
+    }
 }
