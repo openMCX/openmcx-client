@@ -22,6 +22,9 @@ import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
 import org.openmcx.client.body.ResourceLists
 import org.openmcx.client.client.Icsi
+import org.openmcx.client.mcvideo.CallProtection
+import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.SrtpError
 import org.openmcx.client.sip.Dialog
 import org.openmcx.client.sip.NameAddr
 import org.openmcx.client.sip.ServerTransaction
@@ -112,6 +115,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     private val origin = McpttSdp.Origin()
     private val ufrag = newId().take(8)
     private val password = newId() + newId().take(8)
+
+    /** The CSK protection of the session's control channel ([controlKeys]), kept from one session to the next. */
+    private var controlKeys: CallProtection? = null
 
     private val preUri get() = "${svc.config.psi};mcptt-pre-established"
     private fun event(text: String) = svc.event("pre-established session: $text")
@@ -306,6 +312,35 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         event("released: $why")
     }
 
+    // Protection (TS 24.380 §13.3.3): the control channel's messages, call control and floor control, under the CSK.
+
+    /** The session's control protection, under the CSK in use; null without one (nothing is then sent or accepted). */
+    @Synchronized private fun controlKeys(): CallProtection? {
+        val csk = svc.client.cskOf(McService.MCPTT) ?: return controlKeys
+        val keys = controlKeys ?: CallProtection(csk, null, null, mcvideo = false).also { controlKeys = it }
+        cskChanged(csk)
+        return keys
+    }
+
+    /** The CSK changed (TS 24.379 §7.2.5): the session's control goes on under it. */
+    @Synchronized internal fun cskChanged(csk: KeyMessage) {
+        try {
+            if (controlKeys?.rekeyControl(csk, goesOn = call != null) == true) event("control re-keyed to the CSK %08x".format(csk.csbId))
+        } catch (e: Exception) { event("control not re-keyed: ${e.message}") }
+    }
+
+    /**
+     * The protection [keys] of a call on the session's media. The SSRCs of its floor control are the session's, so it
+     * goes on from the session's and the earlier calls' (RFC 3711 §3.4): no SRTCP index is used twice under the CSK.
+     */
+    internal fun continued(keys: CallProtection?): CallProtection? {
+        if (keys?.protectsControl != true) return keys
+        val held = controlKeys() ?: throw CallError("no MCPTT CSK for protected floor control")
+        try { keys.continueControl(held) } catch (e: SrtpError) { throw CallError("floor control: ${e.message}") }
+        controlKeys() // a CSK that changed since [keys] were made
+        return keys
+    }
+
     // Calls over the session (TS 24.379 §10.1.1.2.2.1, §10.1.2.2.2.1, §11.1.1.2.2.1, §11.1.6.2.2.1).
 
     /**
@@ -490,7 +525,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { break }
                 val raw = buffer.copyOf(packet.length)
                 val media = call?.media
-                val clear = media?.protection?.let { it.unprotectControl(raw) } ?: raw
+                // TS 24.380 §13.3.3: protected, a packet that does not authenticate is dropped, never read in the clear.
+                val clear = if (!svc.protectedFloor) raw else controlKeys()?.unprotectControl(raw)
+                if (clear == null) { event("control channel: packet failed authentication, dropped"); continue }
                 runCatching {
                     if (McpcMessage.isMcpc(clear)) McpcMessage.decode(clear)?.let { control(it) }
                     else media?.floorPacket(clear)
@@ -501,10 +538,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     private suspend fun send(message: McpcMessage) {
         val r = remote ?: return
-        val data = message.encode()
-        val media = call?.media
-        if (media != null) media.sendControl(data, r.address, r.floorPort)
-        else withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(data, data.size, InetSocketAddress(r.address, r.floorPort))) }
+        val clear = message.encode()
+        val data = if (!svc.protectedFloor) clear else controlKeys()?.protectControl(clear)
+            ?: return event("control: $message not sent: no usable floor key")
+        withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(data, data.size, InetSocketAddress(r.address, r.floorPort))) }
         event("control → $message")
     }
 
@@ -565,7 +602,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         svc._calls.value = svc._calls.value + c
         svc.event("call ${c.id}: ${type.sessionType} call from ${c.peer}${c.groupId?.let { " on $it" } ?: ""} over the pre-established session (Connect)")
         svc.listener?.incoming(c)
-        startCall(c, connect, implicitOffered = false)
+        try { startCall(c, connect, implicitOffered = false) }
+        catch (e: CallError) { leave(c); event("call ${c.id}: ${e.message}") }
     }
 
     /** The call over the session is established: its media the session's (TS 24.380 §9.2.2.3.2 1 b-d, §4.1.2.2). */
@@ -573,7 +611,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val (sessionPorts, sessionLocal) = media()
         val noControl = connect.controlChannel == 0 || !c.floorControl
         val callLocal = if (noControl) sessionLocal.copy(floorControl = hasControl, noFloorControl = hasControl, audioSsrc = McpttSdp.newFloorSsrc()) else sessionLocal
-        val m = media ?: svc.newMedia(c, sessionPorts, callLocal)
+        val m = media ?: svc.newMedia(c, sessionPorts, callLocal).also { it.protection = continued(svc.clearSpeech(c)) }
         m.keepPorts = true
         m.externalFloor = true
         c.media = m
@@ -702,9 +740,17 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             publish()
             return
         }
+        val keys = try { continued(svc.clearSpeech(c)) } catch (e: CallError) {
+            tx.respond(480)
+            call = null
+            svc.release(c, e.message ?: "no keys")
+            publish()
+            return
+        }
         val (sessionPorts, sessionLocal) = media()
         val callLocal = if (c.floorControl) sessionLocal else sessionLocal.copy(noFloorControl = true, audioSsrc = McpttSdp.newFloorSsrc())
         val m = svc.newMedia(c, sessionPorts, callLocal)
+        m.protection = keys
         m.keepPorts = true
         m.externalFloor = true
         c.media = m

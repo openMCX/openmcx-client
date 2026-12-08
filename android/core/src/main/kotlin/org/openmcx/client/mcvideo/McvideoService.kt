@@ -1229,6 +1229,8 @@ class McvideoService(
         // TS 24.581 §14.3.3: as answerer the offered maxima are returned, and so negotiated.
         call.negotiatedPriority = TransmissionPriority.negotiated(true, null, remote.priority)
         call.negotiatedReceptionPriority = TransmissionPriority.negotiated(true, null, remote.receptionPriority)
+        // The session's media: its transmission control streams go on (RFC 3711 section 3.4).
+        if (replaced != null) preSession.mediaStarts(media)
         startMedia(call, media, remote, remote.videoPayloadType)
         tx.send(response)
         call.state = "established"
@@ -1897,6 +1899,7 @@ class McvideoService(
                 event("call ${call.id}: transmission control not re-keyed: ${e.message}")
             }
         }
+        preSession.cskChanged(csk)
     }
 
     override suspend fun flowLost() { preSession.flowLost(); _calls.value.forEach { release(it, "connection lost") } }

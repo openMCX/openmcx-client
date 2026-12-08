@@ -11,7 +11,7 @@ OpenMCX `mcvideo-server`: private calls (§10.2) and prearranged group calls (§
 | **Push** (one-to-one video push, §13.2.2) | You send your camera to someone without them asking: the video starts on their screen at once, nobody holds Transmit. | No |
 | **Pull** (one-to-one video pull, §12.2.1) | You watch someone's camera: their phone answers and sends at once, nobody holds Transmit. | No |
 | **Record** and **Play** (one-to-server push §13.2.3, one-from-server pull §12.2.2) | **Record my video on the server** sends your camera to the MCVideo server, which saves it and tells the phone where (a recording URL); **Play** under "Video recordings" plays a recording back. | No |
-| **Ambient viewing** (§15) | **View their camera (ambient)**: their phone answers and sends its camera by itself, and shows nothing (no call screen, no notification; Android's own camera indicator still lights). Only you may end it. **Let them view my camera (ambient)**: the reverse, and either side may end it. Needs the provisioned right (`<allow-request-remote-initiated-ambient-viewing>`, `…-locally-initiated-…`); otherwise refused (403). | Yes (the viewed phone's microphone) |
+| **Ambient viewing** (§15) | **View their camera (ambient)**: their phone answers and sends its camera by itself, and shows nothing (no call screen, no notification; Android's own camera indicator still lights). Only you may end it. **Let them view my camera (ambient)**: the reverse, your phone showing nothing either; either side may end it (you with **Stop letting them view**). Needs the provisioned right (`<allow-request-remote-initiated-ambient-viewing>`, `…-locally-initiated-…`); without it the phone places no call. | Yes (the viewed phone's microphone) |
 | **Video chat** (chat group, transmission control) | Nobody is invited: each member joins the chat group's call when they want (**Join video** under "Video chat groups" on the Call tab) and leaves when they want; the call lasts while anyone is in it. A late joiner sees the video from the next key picture. | Yes |
 
 All are started from the Call tab: the camera icon next to a name places a hold-to-transmit call, the one next to a
@@ -408,6 +408,23 @@ CONFORMANCE.md, MCVideo):
 - **Area notices:** the MCVideo emergency alert area notice raises the alert on the selected group (TS 24.281
   §11.2.1.5) and the group geographic area notice changes the affiliation (§11.2.1.4).
 - **Ad hoc alert:** an MCVideo ad hoc group emergency alert is not sent without the phone's location (§12.1A.1.1 5)).
+
+### Since phase 7 (unit tests only, no lab run yet)
+
+Rows in CONFORMANCE.md, "MCVideo" and "Pre-established sessions":
+- **Transmission control:** messages out of state are discarded and incorrect fields ignored; a revoke can queue the
+  transmission; audio and video are discarded outside the permission to receive.
+- **Calls:** busy refusals (486 with the warning, or 480 when the user profile restricts it); Priv-Answer-Mode Manual
+  rings; ambient viewing is placed only with its right.
+- **Emergency and imminent peril:** the states of TS 24.281 annex G, for group, private and ad hoc calls and alerts.
+- **Groups:** the affiliation rules and group areas (§8.2.1.7), a functional alias bound with groups (§20.4,
+  `mcvideo-fa bind|unbind`), the remote change of the selected group (§9.2.4, `video-remote-select`, `video-select`,
+  `video-selection`).
+- **Pre-established session** (§8; off unless `mcvideo.pre_established` is provisioned, labs with `androidlab.py
+  --mcvideo-pre-established`; `video-pre-establish`, `video-pre-release`, `video-pre-session`): ambient viewing and ad
+  hoc group calls go over it. Transmission control under the CSK goes on from one call over it to the next.
+
+The scenarios V7 to V10 of `tests/scenarios.py` cover the alias binding, the group selection and the session's calls.
 
 ## Not yet
 

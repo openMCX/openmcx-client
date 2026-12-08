@@ -50,6 +50,12 @@ import org.openmcx.client.mcptt.Miag
 import org.openmcx.client.mcptt.Miagc
 import org.openmcx.client.mcptt.PreSessionControl
 import org.openmcx.client.mcptt.PreSessionControlState
+import org.openmcx.client.body.McService
+import org.openmcx.client.mcptt.Call
+import org.openmcx.client.mcvideo.CallProtection
+import org.openmcx.client.security.GroupKeys
+import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.Mikey
 import org.openmcx.client.sip.Headers
 import org.openmcx.client.sip.SipRequest
 import java.net.DatagramPacket
@@ -952,6 +958,186 @@ class McpttPreSessionTest {
         assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
         waitFor("released") { lab.service.preSession.status.value!!.state == "released" }
         assertFalse(lab.service.preSession.wanted)
+    }
+
+    // Protected floor and session control (TS 24.380 §13.3.3) over the session.
+
+    private val csk = KeyMessage(ByteArray(16) { (32 + it).toByte() }, ByteArray(16) { (48 + it).toByte() }, 0x20000001, 0)
+    private val nextCsk = KeyMessage(ByteArray(16) { (64 + it).toByte() }, ByteArray(16) { (80 + it).toByte() }, 0x20000002, 0)
+    private val preconfigured = "sip:preconfigured@mcx.test"
+
+    @Suppress("UNCHECKED_CAST")
+    private fun useCsk(lab: Lab, key: KeyMessage) {
+        (McxClient::class.java.getDeclaredField("csks").apply { isAccessible = true }.get(lab.client) as MutableMap<McService, KeyMessage>)[McService.MCPTT] = key
+        lab.service.cskChanged(McService.MCPTT, key)
+    }
+
+    /** `protect_floor` (and, with [media], `protect_media`) on in the running client, with [csk] (the KMS left out). */
+    private fun protect(lab: Lab, media: Boolean = false) {
+        val security = ClientConfig.parse("""{"name": "a", "domain": "mcx.test", "client_id": "urn:uuid:1",
+                "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s", "proxy": "p", "proxy_port": 5061, "transport": "TLS"},
+                "idms": {"issuer": "https://idms", "client_id": "c", "redirect_uri": "http://127.0.0.1/cb"}, "cms": "https://cms", "gms": "https://gms",
+                "media": {"port_range": [22000, 22400], "amr_wb_mode": 2},
+                "security": {"kms_uri": "https://kms", "key_parameter_profile": {}}}""").security!!.copy(protectMedia = media, protectFloor = true)
+        ClientConfig::class.java.getDeclaredField("security").apply { isAccessible = true }.set(lab.client.config, security)
+        useCsk(lab, csk)
+    }
+
+    /** The participating function's side: its SRTCP contexts under the CSK outlive the calls; every packet received is kept. */
+    private inner class Function(val lab: Lab) {
+        val keys = CallProtection(csk, null, null, mcvideo = false)
+        /** SSRC, SRTCP index and MKI of each packet of the client: RFC 7714 §9.1: the IV, under its key. */
+        val ivs = mutableListOf<Triple<Long, Long, Long>>()
+        val ssrc get() = McpttSdp.remote(String(lab.core.requests.last { it.method == "INVITE" && it.uri.endsWith(";mcptt-pre-established") }.body)).floorSsrc!!
+
+        private fun u32(b: ByteArray, at: Int) = java.nio.ByteBuffer.wrap(b).getInt(at).toLong() and 0xffffffffL
+        fun sendRaw(data: ByteArray) {
+            val port = McpttSdp.remote(String(lab.core.requests.last { it.method == "INVITE" && it.uri.endsWith(";mcptt-pre-established") }.body)).floorPort
+            serverFloor.send(DatagramPacket(data, data.size, InetSocketAddress("127.0.0.1", port)))
+        }
+        fun send(clear: ByteArray) = sendRaw(keys.protectControl(clear)!!)
+        fun connect(group: String) = send(this@McpttPreSessionTest.connect(McpcSessionType.PREARRANGED, group = group).copy(ssrc = ssrc).encode())
+        fun receive(): ByteArray {
+            val buffer = ByteArray(1500)
+            val packet = DatagramPacket(buffer, buffer.size)
+            serverFloor.receive(packet)
+            val raw = buffer.copyOf(packet.length)
+            val iv = Triple(u32(raw, 4), u32(raw, raw.size - 8) and 0x7fffffffL, u32(raw, raw.size - 4))
+            assertTrue("an IV used twice: $iv after $ivs", iv !in ivs)
+            ivs += iv
+            return keys.unprotectControl(raw) ?: throw AssertionError("not accepted: clear, replayed or under another key: $iv after $ivs")
+        }
+        fun acknowledge() = assertEquals(McpcReasonCode.ACCEPTED, McpcMessage.decode(receive())!!.reasonCode)
+
+        /** A call [place]d over the session by the client, in which it asks for the floor. */
+        suspend fun call(group: String, during: suspend (Call) -> Unit = {}, place: suspend () -> Call) {
+            val before = lab.core.requests.count { it.method == "REFER" }
+            val placed = CoroutineScope(Dispatchers.Default).async { place() }
+            waitFor("REFER") { lab.core.requests.count { it.method == "REFER" } > before }
+            connect(group)
+            acknowledge()
+            val c = placed.await()
+            assertTrue(c.preEstablished)
+            talk(c, during)
+            lab.service.hangup(c)
+            waitFor("free") { lab.service.preSession.usable }
+            drain()
+        }
+
+        /** The floor asked for, granted and released in [c]: both directions of its floor control. */
+        suspend fun talk(c: Call, during: suspend (Call) -> Unit = {}) {
+            waitFor("established") { c.state == "established" && c.media?.isStarted == true }
+            lab.service.pttPress(c)
+            request()
+            val before = c.floorEvents.size
+            send(FloorMessage(FloorType.GRANTED, ssrc, false, listOf(FloorField.DURATION to FloorMessage.u16(30), FloorField.SSRC to byteArrayOf(0, 0, 0, 9, 0, 0))).encode())
+            waitFor("granted") { c.floorEvents.drop(before).any { it.startsWith("granted") } }
+            during(c)
+        }
+        private fun request() { while (FloorMessage.decode(receive()).type != FloorType.REQUEST) Unit }
+
+        /** What else the client sent (a Floor Release), each packet checked. */
+        private fun drain() {
+            serverFloor.soTimeout = 300
+            try { while (true) receive() } catch (e: java.net.SocketTimeoutException) { } finally { serverFloor.soTimeout = 5000 }
+        }
+    }
+
+    /**
+     * RFC 3711 §3.4, RFC 7714 §8.4, §9.1: the calls over one session have the session's floor control SSRCs, so their
+     * SRTCP indexes go on from one call to the next: no IV is used twice under the CSK, and the function, whose
+     * contexts and replay lists outlive the calls, accepts every packet. The same across a CSK renewed during a call,
+     * between calls, and for a new session with new SSRCs.
+     */
+    @Test fun theFloorControlOfCallsOverOneSessionGoesOn() = runBlocking {
+        val lab = start()
+        protect(lab)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        repeat(2) { function.call(group) { lab.service.groupCall(group) } }
+        val last = function.ivs.last().second
+        // Renewed during the call.
+        function.call(group, during = { useCsk(lab, nextCsk); function.keys.rekeyControl(nextCsk) }) { lab.service.groupCall(group) }
+        function.call(group) { lab.service.groupCall(group) }
+        assertEquals(nextCsk.csbId, function.ivs.last().third)
+        assertTrue(function.ivs.last().second > last)
+        // Renewed between the calls.
+        val third = KeyMessage(ByteArray(16) { 7 }, ByteArray(16) { 8 }, 0x20000003, 0)
+        val highest = function.ivs.maxOf { it.second }
+        useCsk(lab, third); function.keys.rekeyControl(third)
+        function.call(group) { lab.service.groupCall(group) }
+        val renewed = function.ivs.filter { it.third == third.csbId }
+        assertTrue("$renewed", renewed.isNotEmpty() && renewed.all { it.second > highest })
+        // A new session: this function allocates the same SSRC for the client again.
+        val old = function.ssrc
+        lab.service.preSession.release()
+        lab.service.preSession.establish()
+        assertTrue(function.ssrc != old)
+        function.call(group) { lab.service.groupCall(group) }
+    }
+
+    /** The CSK renewed while no call is over the session, at a function that starts its own streams anew under it. */
+    @Test fun aFunctionMayStartAnewUnderACskRenewedBetweenCalls() = runBlocking {
+        val lab = start()
+        protect(lab)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        function.call(group) { lab.service.groupCall(group) }
+        useCsk(lab, nextCsk)
+        val anew = Function(lab).also { it.keys.rekeyControl(nextCsk) } // no context yet: from index 0
+        anew.call(group) { lab.service.groupCall(group) }
+        assertTrue(anew.ivs.all { it.third == nextCsk.csbId })
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1: protected ad hoc calls over the session: the Connect and its Acknowledge go under the CSK
+     * before the REFER's 2xx keys the speech with the GMK; the floor control then goes on.
+     */
+    @Test fun protectedAdhocCallsOverOneSessionGoOn() = runBlocking {
+        val lab = start(referBody = adhocAnswer(preconfigured))
+        lab.client.mcpttAdhocSupported = true
+        protect(lab, media = true)
+        (McpttService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.service) as GroupKeys)
+            .add(preconfigured, KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000007, Mikey.nowNtp() - 10))
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        repeat(2) { function.call(adhocGroup, during = { assertTrue(it.media!!.protection!!.protectsMedia) }) { lab.service.adhocCall(listOf(bob)) } }
+    }
+
+    /**
+     * TS 24.380 §13.3.3: a call offered by Connect, or by re-INVITE, when floor control is protected: the session's
+     * control messages and the call's floor control are under the CSK, and what comes in the clear is dropped.
+     */
+    @Test fun aCallOfferedOverTheSessionIsProtected() = runBlocking {
+        val lab = start()
+        protect(lab)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        val offer = connect(McpcSessionType.PREARRANGED, group = group, from = bob).copy(ssrc = function.ssrc).encode()
+        function.sendRaw(offer)
+        Thread.sleep(300)
+        assertTrue("a Connect in the clear", lab.service.calls.value.isEmpty())
+        repeat(2) {
+            function.send(offer)
+            function.acknowledge()
+            waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+            val c = lab.service.calls.value.single()
+            function.talk(c)
+            val disconnect = McpcMessage(McpcType.DISCONNECT, function.ssrc, ackRequired = true, sessionIdentity = callIdentity).encode()
+            function.sendRaw(disconnect)
+            Thread.sleep(300)
+            assertEquals("a Disconnect in the clear", "established", c.state)
+            function.send(disconnect)
+            function.acknowledge()
+            waitFor("released") { lab.service.preSession.usable && lab.service.calls.value.isEmpty() }
+        }
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice).encode().toByteArray())))
+        okAfterRinging(lab)
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
+        function.acknowledge()
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        function.talk(lab.service.calls.value.single())
     }
 
     @Test fun mcpcMessagesRoundTrip() {
