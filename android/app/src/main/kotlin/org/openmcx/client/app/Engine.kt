@@ -334,6 +334,12 @@ object Engine {
             mcvideo = service
             // Before MCPTT, which would take any INVITE it does not recognise.
             c.handlers.add(0, service)
+            // TS 24.281 §8: the pre-established session the user asked for is made again on each new MCVideo authorisation.
+            scope.launch {
+                c.status.map { it.mcvideo.authorisations }.distinctUntilChanged().collect { n ->
+                    if (n > 0) runCatching { service.preSession.resume() }
+                }
+            }
         }
         // Location reporting for each provisioned service, ahead of the services, which take any MESSAGE in a call.
         val services = buildList {

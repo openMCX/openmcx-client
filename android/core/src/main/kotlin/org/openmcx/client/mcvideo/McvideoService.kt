@@ -182,17 +182,17 @@ data class VideoAlert(val user: String, val group: String?, val active: Boolean,
  * calls' with the MCVideo ICSI, feature tag, PSI and mcvideo-info.
  */
 class McvideoService(
-    private val client: McxClient,
+    internal val client: McxClient,
     private val video: VideoDevices,
     private val codecs: SpeechCodecFactory,
     private val audio: AudioDevices,
 ) : ServiceHandler {
-    private val config = client.config.mcvideo!!
-    private val ua = client.ua
-    private val scope = client.scope
+    internal val config = client.config.mcvideo!!
+    internal val ua = client.ua
+    internal val scope = client.scope
     private val lock = Mutex()
-    private val ids = AtomicInteger()
-    private val _calls = MutableStateFlow<List<VideoCall>>(emptyList())
+    internal val ids = AtomicInteger()
+    internal val _calls = MutableStateFlow<List<VideoCall>>(emptyList())
     val calls: StateFlow<List<VideoCall>> = _calls
     val history: MutableList<VideoCall> = CopyOnWriteArrayList()
     var listener: VideoCallListener? = null
@@ -242,6 +242,9 @@ class McvideoService(
 
     /** The selected group, and its remote change (TS 24.281 §9.2.4). */
     val groupSelection = McvideoGroupSelection(client, this)
+
+    /** The pre-established session (TS 24.281 §8); none unless provisioned and asked for. */
+    val preSession = McvideoPreSession(this)
 
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
@@ -440,10 +443,10 @@ class McvideoService(
             groupKeys.active(group)
         } ?: throw CallError("no group key for $group yet")
 
-    private fun event(text: String) = client.event("mcvideo: $text")
-    private fun changed(call: VideoCall) { _calls.value = _calls.value.toList(); listener?.changed(call) }
+    internal fun event(text: String) = client.event("mcvideo: $text")
+    internal fun changed(call: VideoCall) { _calls.value = _calls.value.toList(); listener?.changed(call) }
 
-    private fun commonHeaders(request: SipRequest, initialInvite: Boolean = false) {
+    internal fun commonHeaders(request: SipRequest, initialInvite: Boolean = false) {
         request.headers.add("Contact", if (initialInvite) client.sessionContact(McService.MCVIDEO) else client.contactFor(McService.MCVIDEO))
             .add("Allow", ALLOW)
             .add("Supported", "timer")
@@ -452,7 +455,7 @@ class McvideoService(
             .add("P-Preferred-Service", Icsi.MCVIDEO)
     }
 
-    private fun bindMedia(transmissionControl: Boolean, implicitRequest: Boolean = false, direction: String = "sendrecv"): Pair<VideoPorts, LocalVideoMedia> {
+    internal fun bindMedia(transmissionControl: Boolean, implicitRequest: Boolean = false, direction: String = "sendrecv"): Pair<VideoPorts, LocalVideoMedia> {
         val flow = ua.flow ?: throw CallError("not connected")
         val address = flow.connection.localHost
         val ports = VideoPorts.bind(InetAddress.getByName(address), client.config.media.portRange)
@@ -475,7 +478,7 @@ class McvideoService(
         return java.util.Base64.getEncoder().encodeToString(bytes)
     }
 
-    private val protectedMedia get() = client.config.security?.protectMedia == true
+    internal val protectedMedia get() = client.config.security?.protectMedia == true
     private val protectedFloor get() = client.config.security?.protectFloor == true
 
     /** The call's packet keys: transmission control under the CSK, a one-to-one call's media under its [pck]. */
@@ -1025,6 +1028,7 @@ class McvideoService(
 
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
+        if (preSession.handle(tx)) return true
         if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || receiveAlert(tx))) return true
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "xcap-diff") {
             val group = keySubscriptions.group(request.callId) ?: return false
@@ -1720,7 +1724,7 @@ class McvideoService(
         changed(call)
     }
 
-    private fun sessionTimerHeaders(request: SipRequest): List<Pair<String, String>> {
+    internal fun sessionTimerHeaders(request: SipRequest): List<Pair<String, String>> {
         val se = request.headers["Session-Expires"] ?: return listOf("Contact" to client.contactFor(McService.MCVIDEO))
         return listOf("Contact" to client.contactFor(McService.MCVIDEO), "Require" to "timer", "Supported" to "timer", "Session-Expires" to se)
     }
@@ -1808,7 +1812,7 @@ class McvideoService(
         }
     }
 
-    private suspend fun release(call: VideoCall, reason: String) = lock.withLock {
+    internal suspend fun release(call: VideoCall, reason: String) = lock.withLock {
         if (call.state == "released") return@withLock
         call.state = "released"
         call.releaseReason = reason
@@ -1859,7 +1863,7 @@ class McvideoService(
         }
     }
 
-    override suspend fun flowLost() { _calls.value.forEach { release(it, "connection lost") } }
+    override suspend fun flowLost() { preSession.flowLost(); _calls.value.forEach { release(it, "connection lost") } }
 
     /**
      * The user logs off: every call is left (BYE, or CANCEL while calling); an ambient viewing call too. Then the GKTP
@@ -1867,6 +1871,7 @@ class McvideoService(
      */
     override suspend fun logOff() {
         _calls.value.forEach { call -> runCatching { hangup(call) }.onFailure { release(call, "logged off") } }
+        preSession.logOff()
         for (group in gddDialogs.keys.toList()) runCatching { refreshGdd(group, resubscribe = false) }
         settingsEtag = null
         endGroupKeySubscriptions()

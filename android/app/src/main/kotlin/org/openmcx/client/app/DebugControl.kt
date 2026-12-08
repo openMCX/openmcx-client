@@ -411,6 +411,10 @@ class DebugControl(private val context: Context) {
             implicitFloor = if ("implicit" in args) true else if ("explicit" in args) false else null, update = "update" in args))
         "pre-session-release" -> mcpttPreJson(mcptt().preSession.release())
         "pre-session" -> mcptt().preSession.status.value?.let(::mcpttPreJson) ?: JSONObject.NULL
+        // TS 24.281 §8: video-pre-establish | video-pre-release | video-pre-session (mcvideo.pre_established provisioned).
+        "video-pre-establish" -> videoPreJson(mcvideo().preSession.establish())
+        "video-pre-release" -> videoPreJson(mcvideo().preSession.release())
+        "video-pre-session" -> mcvideo().preSession.status.value?.let(::videoPreJson) ?: JSONObject.NULL
         "mcdata-pre-establish" -> preJson(media().preSession.establish())
         "mcdata-pre-release" -> preJson(media().preSession.release())
         "mcdata-pre-session" -> media().preSession.status.value?.let(::preJson) ?: JSONObject.NULL
@@ -917,6 +921,12 @@ class DebugControl(private val context: Context) {
         .put("audio_port", p.audioPort ?: JSONObject.NULL).put("floor_port", p.floorPort ?: JSONObject.NULL)
         .put("usable", Engine.mcptt?.preSession?.usable == true).put("wanted", Engine.mcptt?.preSession?.wanted == true)
 
+    private fun videoPreJson(p: org.openmcx.client.mcvideo.McvideoPreSessionStatus): JSONObject = JSONObject().put("state", p.state)
+        .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL).put("call", p.call ?: JSONObject.NULL)
+        .put("calls", p.calls).put("refreshes", p.refreshes).put("modified", p.modified).put("resumed", p.resumed)
+        .put("reestablished", p.reestablished).put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
+        .put("usable", Engine.mcvideo?.preSession?.usable == true).put("wanted", Engine.mcvideo?.preSession?.wanted == true)
+
     private fun preJson(p: org.openmcx.client.mcdata.PreSessionStatus): JSONObject = JSONObject().put("state", p.state)
         .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL)
         .put("communication", p.communication ?: JSONObject.NULL).put("communication_uri", p.communicationUri ?: JSONObject.NULL)
@@ -1293,6 +1303,7 @@ class DebugControl(private val context: Context) {
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
+            .put("mcvideo_pre_session", Engine.mcvideo?.preSession?.status?.value?.let(::videoPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
