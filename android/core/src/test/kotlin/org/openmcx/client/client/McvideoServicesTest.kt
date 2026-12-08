@@ -1,0 +1,87 @@
+//
+// OpenMCX Licence Information : AGPL-3.0-or-later
+//
+
+package org.openmcx.client.client
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.openmcx.client.body.McService
+import org.openmcx.client.body.ResourceLists
+import org.openmcx.client.client.McvideoLab.Companion.A
+import org.openmcx.client.client.McvideoLab.Companion.ALICE
+import org.openmcx.client.mcptt.CallError
+import org.openmcx.client.mcptt.FunctionalAliasPidf
+import org.openmcx.client.mcvideo.McvideoAuthorisation
+import org.openmcx.client.mcvideo.McvideoInfo
+
+/** The MCVideo procedures by MESSAGE: the binding of a functional alias with groups (TS 24.281 §20.4.2.1). */
+class McvideoServicesTest {
+    private val alias = "sip:control-room.alias@mcx.test"
+    private val b = "sip:video-b@mcx.test"
+
+    private fun bindings(lab: McvideoLab) = lab.sent("MESSAGE").filter { lab.info(it)?.requestType == "fa-group-binding-req" }
+
+    /** The server makes [alias] active for alice (§20.2.1.3). */
+    private suspend fun activate(lab: McvideoLab) {
+        lab.client.aliasRequest("activate", listOf(alias), McService.MCVIDEO)
+        val subscribe = lab.sent("SUBSCRIBE").last { lab.info(it)?.reqType != null }
+        lab.core.notify(subscribe, "presence", "active;expires=3600", FunctionalAliasPidf.CONTENT_TYPE,
+            "<?xml version=\"1.0\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" xmlns:fa=\"urn:3gpp:ns:mcvideoPresInfoFA:1.0\" " +
+                "entity=\"$ALICE\"><tuple id=\"urn:uuid:1\"><status><fa:functionalAlias functionalAliasID=\"$alias\" status=\"activated\"/>" +
+                "</status></tuple></presence>")
+        lab.waitFor("active") { alias in lab.client.aliasesOf(McService.MCVIDEO).value.active }
+    }
+
+    /**
+     * §20.4.2.1.2 1) to 6): a MESSAGE to the PSI with the MCVideo ICSI and tags, <request-type> "fa-group-binding-req",
+     * <binding-ind> "true", the alias in <binding-fa-uri> and the groups in the resource list; §20.4.2.1.3: <binding-ind>
+     * "false" and <unbinding-fa-uri>. The answer is the outcome.
+     */
+    @Test
+    fun aliasBoundAndUnbound() = runBlocking {
+        val lab = McvideoLab(mapOf("allow-functional-alias-binding-with-group" to true))
+        activate(lab)
+        assertEquals(200, lab.video.bindAlias(true, alias, listOf(A, b)).status)
+        val request = bindings(lab).single()
+        assertEquals("sip:mcvideo@mcx.test", request.uri)
+        assertEquals(Icsi.MCVIDEO, request.headers["P-Preferred-Service"])
+        assertTrue(request.headers.all("Accept-Contact").any { it == "*;+g.3gpp.mcvideo;require;explicit" })
+        assertTrue(request.headers.all("Accept-Contact").any { "g.3gpp.icsi-ref" in it && it.endsWith(";require;explicit") })
+        val info = lab.info(request)!!
+        assertEquals(true, info.binding)
+        assertEquals(alias, info.bindingAlias)
+        assertNull(info.unbindingAlias)
+        assertEquals("urn:uuid:1", info.clientId)
+        assertEquals(listOf(A, b), ResourceLists.parse(lab.part(request, ResourceLists.CONTENT_TYPE)!!))
+        lab.video.bindAlias(false, alias, listOf(b))
+        val unbind = lab.info(bindings(lab).last())!!
+        assertEquals(false, unbind.binding)
+        assertEquals(alias, unbind.unbindingAlias)
+        assertNull(unbind.bindingAlias)
+        // A 4xx is the refusal, with the server's reason.
+        lab.answer = { if (it.method == "MESSAGE") VideoAnswer(403, "178 functional alias already bound") else VideoAnswer() }
+        val refused = runCatching { lab.video.bindAlias(true, alias, listOf(A)) }.exceptionOrNull() as CallError
+        assertEquals(403, refused.status)
+        assertTrue("178" in refused.message!!)
+        lab.stop()
+    }
+
+    /** §20.4.2.1.2 and §20.4.2.1.3: without <allow-functional-alias-binding-with-group> "true" nothing is sent; nor for an alias not active. */
+    @Test
+    fun aliasBindingNotAllowed() = runBlocking {
+        val lab = McvideoLab()
+        activate(lab)
+        for (bind in listOf(true, false))
+            assertTrue(runCatching { lab.video.bindAlias(bind, alias, listOf(A)) }.exceptionOrNull() is McvideoAuthorisation.NotAuthorised)
+        assertTrue(bindings(lab).isEmpty())
+        lab.stop()
+        val inactive = McvideoLab(mapOf("allow-functional-alias-binding-with-group" to true))
+        assertTrue(runCatching { inactive.video.bindAlias(true, alias, listOf(A)) }.exceptionOrNull() is CallError)
+        assertTrue(bindings(inactive).isEmpty())
+        inactive.stop()
+    }
+}

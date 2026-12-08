@@ -95,7 +95,11 @@ class DebugControl(private val context: Context) {
         "fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCPTT)
         // The same for MCData (TS 24.282 §22) and MCVideo (TS 24.281 §20), as the reference client's mcdata-fa and mcvideo-fa.
         "mcdata-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCDATA)
-        "mcvideo-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
+        // mcvideo-fa bind|unbind <alias> <group>[,<group>...] (TS 24.281 §20.4.2.1, the Linux client's mcvideo-fa-bind)
+        "mcvideo-fa" -> if (args.firstOrNull() in setOf("bind", "unbind")) {
+            require(args.size == 3) { "usage: mcvideo-fa bind|unbind <alias> <group>[,<group>...]" }
+            resultJson(mcvideo().bindAlias(args[0] == "bind", args[1], args[2].split(',').filter { it.isNotEmpty() }))
+        } else functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
         // sds-fa <alias> <text> [--disposition ...]: a one-to-one SDS to a functional alias (TS 24.282 §9.2.2.2.1 step 2b ii A)
         "sds-fa" -> sds(args, group = false, toAlias = true)
         // video-call-fa <alias> [manual] [notc]: a private video call to a functional alias (TS 24.281 §10.2.2.2.1, §20)

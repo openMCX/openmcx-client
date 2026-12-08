@@ -635,6 +635,38 @@ class McvideoService(
     }
 
     /**
+     * TS 24.281 §20.4.2.1.2 (§20.4.2.1.3 with [bind] false): bind [alias], active for this user, with [groups], or end the
+     * binding. Without the user profile's <allow-functional-alias-binding-with-group> "true" the user is told and nothing
+     * is sent. A MESSAGE to the MCVideo PSI: the mcvideo-info with <request-type> "fa-group-binding-req", <binding-ind>, the
+     * alias in <binding-fa-uri> or <unbinding-fa-uri> and the client ID, the groups in a resource list. Its final answer
+     * is the outcome, for the user.
+     */
+    suspend fun bindAlias(bind: Boolean, alias: String, groups: List<String>): org.openmcx.client.client.ProcedureResult {
+        require(groups.isNotEmpty()) { "no group to bind the functional alias with" }
+        val what = "functional alias group ${if (bind) "binding" else "unbinding"}"
+        authorise { requireRight(it, "allow-functional-alias-binding-with-group", what) }
+        if (bind && alias !in client.aliasesOf(McService.MCVIDEO).value.active) throw CallError("$alias is not active for this user")
+        val info = McvideoInfo(clientId = client.config.clientId, requestType = "fa-group-binding-req", binding = bind,
+            bindingAlias = alias.takeIf { bind }, unbindingAlias = alias.takeIf { !bind })
+        val response = sendMessage(listOf(Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()),
+            Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(groups).toByteArray())))
+        val warning = response.headers["Warning"]
+        event("$what of $alias with $groups: ${response.status}${warning?.let { " ($it)" } ?: ""}")
+        if (!response.isSuccess) throw CallError("${response.status} ${response.reason}${warning?.let { " ($it)" } ?: ""}", response.status)
+        return org.openmcx.client.client.ProcedureResult("$what of $alias", response.status, warning)
+    }
+
+    /** A MESSAGE to the MCVideo PSI with the MCVideo ICSI and feature tags. */
+    private suspend fun sendMessage(parts: List<Part>): org.openmcx.client.sip.SipResponse {
+        val request = ua.newRequest("MESSAGE", config.psi, NameAddr(config.psi))
+        request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCVIDEO)}\";require;explicit")
+            .add("Accept-Contact", "*;+g.3gpp.mcvideo;require;explicit").add("P-Preferred-Service", Icsi.MCVIDEO)
+        val (contentType, body) = Multipart.encode(parts)
+        request.headers.add("Content-Type", contentType)
+        return ua.send(SipRequest(request.method, request.uri, request.headers, body))
+    }
+
+    /**
      * §22.2.2.1.1: whether the MCVideo service configuration document allows ad hoc group calls: an
      * <allow-adhoc-group-call-support> "true" in the <adhoc-group-call> of the <anyExt> of <on-network> (absent: not).
      */
