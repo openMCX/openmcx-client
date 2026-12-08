@@ -148,7 +148,7 @@ class MediaSession(
     fun start(remote: RemoteMedia, priority: Int? = remote.floorPriority, implicit: Boolean = false, grantedSsrc: Long? = null,
               indicator: () -> Int = { FloorIndicator.NORMAL }, speakLater: Boolean = false) {
         this.remote = remote
-        floor = FloorParticipant(scope, remote.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
+        floor = FloorParticipant(scope, remote.floorSsrc ?: local.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         if (!remote.floorControl) {
             if (!speakLater) speakWithoutFloor()

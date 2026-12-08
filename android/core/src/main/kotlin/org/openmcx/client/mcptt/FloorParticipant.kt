@@ -47,7 +47,7 @@ interface FloorListener {
  * The floor participant of one MCPTT call (TS 24.380 §6.2.4, on-network): requests, releases, acknowledgements and the
  * T100/T101 retransmissions, and, when the call negotiated queueing (`mc_queueing`, §14.2.2), the queued request
  * (§6.2.4.9): its position (T104/C104) and a queued grant the user accepts within T132.
- * [serverSsrc] is the floor control server's `mc_floor_ssrc`, which our messages carry.
+ * [serverSsrc] is the SSRC our messages carry: the floor control server's `mc_floor_ssrc`, else our own (no multiplexing).
  */
 class FloorParticipant(
     private val scope: CoroutineScope,

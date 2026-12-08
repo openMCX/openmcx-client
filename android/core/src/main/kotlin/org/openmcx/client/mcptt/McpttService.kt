@@ -795,7 +795,10 @@ class McpttService(
             else requestUriOverride == null && pck == null && gmk == null && !protectedMedia && !toAlias
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
-        val floored = if (floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // Over the pre-established session (p2 1), 2); TS 24.380 §14.2.6) the session's control section stays, "mc_no_floor_ctrl".
+        val keepControl = overPre && preSession.hasControl
+        val floored = if (floorControl) bound
+            else bound.copy(floorControl = keepControl, noFloorControl = keepControl, audioSsrc = McpttSdp.newFloorSsrc())
         // TS 24.380 §14.3.3: a group call offers the floor priority asked for ("mc_priority").
         val prioritised = if (groupCall && floorControl) floored.copy(floorPriority = floorPriorityOffer(group)) else floored
         // TS 24.379 §6.2.1 item 2c: an ambient listening call's speech is recvonly for the listening user, sendonly
@@ -1219,16 +1222,18 @@ class McpttService(
         }
         val firstToAnswer = info.sessionType == CallType.FIRST_TO_ANSWER
         val remote = try { McpttSdp.remote(sdp) } catch (e: SdpNegotiationError) { tx.respond(488); return }
+        // §11.1.2.2; "mc_no_floor_ctrl" (TS 24.380 §12.1.2.2) too: the control channel without floor control.
+        val floorControl = remote.floorControl && !remote.noFloorControl
         // §11.1.6.2.1.2: an ambient listening call names one calling user, no group, no emergency, imminent peril,
         // alert or broadcast (488 otherwise), and is answered automatically (Priv-Answer-Mode Auto, else 400).
         if (ambient) PrivateServiceRules.ambientRefusal(info, config.userId, request.headers["Priv-Answer-Mode"])?.let { tx.respond(it); return }
         // §11.1.2: only a private call (a first-to-answer call included, §11.1.2.1) comes without floor control.
-        if (!remote.floorControl && type != CallType.PRIVATE) {
+        if (!floorControl && type != CallType.PRIVATE) {
             tx.respond(488, extra = if (type == CallType.ADHOC) listOf("Warning" to AdhocRules.invalidWarning(ua.sentBy)) else emptyList()); return
         }
         val call = Call(ids.incrementAndGet(), type, false, info.callingUserId,
             if (type == CallType.PRIVATE) null else info.callingGroupId).also {
-            it.floorControl = remote.floorControl
+            it.floorControl = floorControl
             it.callingAlias = info.functionalAlias
             it.calledAlias = info.calledFunctionalAlias
             it.firstToAnswer = firstToAnswer
@@ -1375,7 +1380,9 @@ class McpttService(
         val handed = replaces?.let { preSession.handOver(it) }
         val (ports, bound) = handed ?: try { bindMedia() } catch (e: Exception) { tx.respond(480); release(call, "no media ports"); return false }
         // §11.1.2.3: an offer without floor control is answered without it, announcing our speech SSRC.
-        val floored = if (remote.floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // One with "mc_no_floor_ctrl" keeps its section (TS 24.380 §12.1.2.2).
+        val floored = if (call.floorControl) bound
+            else bound.copy(floorControl = remote.floorControl, noFloorControl = remote.noFloorControl, audioSsrc = McpttSdp.newFloorSsrc())
         // §6.2.1 item 2c: the listened-to user's speech sendonly, the listening user's recvonly.
         val local = floored.copy(protected = remote.protected, direction = when (call.ambientRole) {
             "listened-to" -> "sendonly"; "listening" -> "recvonly"; else -> "sendrecv" })
@@ -1398,7 +1405,7 @@ class McpttService(
         call.dialog = Dialog.fromRequest(tx.request, tx.localTag)
         // RFC 3264 §6.1: ready to receive once the answer is sent, so the media starts first; but speech (a call without
         // floor control speaks at once, §11.1.2) may go out only once the answer has been sent.
-        media.start(remote, indicator = { indicatorOf(call, local, remote) }, speakLater = true)
+        media.start(remote.copy(floorControl = call.floorControl), indicator = { indicatorOf(call, local, remote) }, speakLater = true)
         // §6.4: the INVITE of a remotely initiated ambient listening call asks to grant the floor to this client; the
         // speech then goes out without the user (the microphone, kept by the foreground service, TS 23.379 §10.14.3.2).
         if (call.ambientRole == "listened-to") media.floor.grantExpected = true
