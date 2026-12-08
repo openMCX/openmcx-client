@@ -22,7 +22,7 @@ class McvideoAuthorisationTest {
         fun profile(user: String, rights: Map<String, Boolean>, emergency: String? = "UseCurrentlySelectedGroup", emergencyUri: String? = null,
                     imminent: String? = "UseCurrentlySelectedGroup", imminentUri: String? = null,
                     alert: String? = "UseCurrentlySelectedGroup", alertUri: String? = null,
-                    privateRecipient: String? = null, privateRecipientUri: String? = null): String {
+                    privateRecipient: String? = null, privateRecipientUri: String? = null, remoteSelection: List<String> = emptyList()): String {
             fun entry(info: String?, uri: String?) = if (info == null) "" else
                 "<entry entry-info=\"$info\">${uri?.let { "<uri-entry>$it</uri-entry>" } ?: ""}</entry>"
             return """<?xml version="1.0" encoding="UTF-8"?><mcvideo-user-profile xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0"
@@ -34,6 +34,7 @@ class McvideoAuthorisationTest {
                 ${if (imminent != null) "<ImminentPerilCall><MCVideoGroupInitiation>${entry(imminent, imminentUri)}</MCVideoGroupInitiation></ImminentPerilCall>" else ""}
                 ${if (alert != null) "<EmergencyAlert>${entry(alert, alertUri)}</EmergencyAlert>" else ""}
                 <Priority>3</Priority></MCVideo-group-call></Common>
+                <OnNetwork index="n"><anyExt><RemoteGroupSelectionURIList>${remoteSelection.joinToString("") { "<entry><uri-entry>$it</uri-entry></entry>" }}</RemoteGroupSelectionURIList></anyExt></OnNetwork>
                 <cp:ruleset><cp:rule id="rights"><cp:actions>${rights.entries.joinToString("") { (k, v) -> "<$k>$v</$k>" }}
                 <anyExt><allow-activate-adhoc-group-emergency-alert>true</allow-activate-adhoc-group-emergency-alert></anyExt>
                 </cp:actions></cp:rule></cp:ruleset></mcvideo-user-profile>"""

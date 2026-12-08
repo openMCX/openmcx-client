@@ -391,6 +391,12 @@ class Lab:
             except Exception:
                 pass
             try:
+                vpre = (self.cmd(c, "video-pre-session", ok=False).get("result") or {})
+                if vpre.get("state") in ("established", "suspended", "establishing", "replaced"):
+                    self.cmd(c, "video-pre-release", ok=False)
+            except Exception:
+                pass
+            try:
                 if self.cmd(c, "video-status", ok=False).get("result", {}).get("active"):
                     self.cmd(c, "video-hangup", ok=False)
             except Exception:
@@ -2267,6 +2273,148 @@ class Lab:
         self.check("alice and bob are affiliated to the MCVideo group at the end",
                    video_groups(A).get(GROUP) == "affiliated" and video_groups(B).get(GROUP) == "affiliated")
 
+    # MCVideo functional alias binding and remote group selection (the rights of the fixture's --mcvideo), and the MCVideo
+    # pre-established session (a lab made with --mcvideo-pre-established).
+
+    def v7_alias_binding(self) -> None:
+        """TS 24.281 §20.4.2.1: bob, with <allow-functional-alias-binding-with-group>, binds his MCVideo alias to the group
+        (§20.4.2.1.2) and unbinds it (§20.4.2.1.3), as the server's MV-FA-07; another alias while one is bound is refused
+        (warning 178); alice, without the right, sends nothing."""
+        alias, other = "sip:control-room.alias@mcx.test", "sip:patrol-car-12-camera.alias@mcx.test"
+        active = lambda c, a: a in (self.cmd(c, "mcvideo-fa", "use", "none")["active"] or [])
+        try:
+            for a in (alias, other):
+                self.cmd(B, "mcvideo-fa", "activate", a)
+                self.wait(f"bob's {a} is active", lambda a=a: active(B, a))
+            r = self.cmd(B, "mcvideo-fa", "bind", alias, GROUP)
+            self.check("bob binds his alias to the group", r["status"] == 200, result=r)
+            sent = self.last_sent(B, "MESSAGE sip:mcvideo") or ""
+            self.check("the binding MESSAGE goes to the MCVideo PSI" + ("" if self.protected else " with the alias and the group"),
+                       bool(sent) and (self.protected or ("fa-group-binding-req" in sent and alias in sent and GROUP in sent)), message=sent[-1200:])
+            r = self.cmd(B, "mcvideo-fa", "bind", other, GROUP)
+            self.check("another alias is refused while one is bound (warning 178)", r["status"] == 403 and "178" in (r["warning"] or ""), result=r)
+            r = self.cmd(B, "mcvideo-fa", "unbind", alias, GROUP)
+            self.check("bob unbinds his alias", r["status"] == 200, result=r)
+            r = self.cmd(A, "mcvideo-fa", "bind", alias, GROUP, ok=False)
+            self.check("alice, without the right, sends no binding", not r.get("ok") and not self.last_sent(A, "MESSAGE sip:mcvideo", "fa-group-binding"), reply=r)
+        finally:
+            for a in (alias, other):
+                self.cmd(B, "mcvideo-fa", "deactivate", a, ok=False)
+
+    def v8_remote_group_selection(self) -> None:
+        """TS 24.281 §9.2.4, as the server's MV-SG-01 to MV-SG-03: alice changes bob's selected group to one he is not
+        affiliated to: he affiliates, selects it and reports success; his next call is on it; she changes it back. bob,
+        without a <RemoteGroupSelectionURIList>, sends no request."""
+        field = "sip:video-field@mcx.test"
+        bob = "sip:bob.mcvideo@mcx.test"
+        selection = lambda c: self.cmd(c, "video-selection")
+        outcome = lambda c, key, group: (o := selection(c)[key]) and o["outcome"] == "success" and o["target"] in (group, None) and o
+        if selection(B)["selected_group"] != GROUP:
+            self.cmd(B, "video-select", GROUP)
+        try:
+            r = self.cmd(A, "video-remote-select", bob, field, timeout=30)
+            self.check("alice's request for bob is accepted", r["status"] == 200, result=r)
+            self.wait("bob's selected group is changed", lambda: selection(B)["selected_group"] == field, timeout=20)
+            self.check("bob handled the request with success", bool(outcome(B, "handled", field)), selection=selection(B))
+            self.check("bob is affiliated to the new group", self.status(B)["mcvideo"]["affiliations"].get(field) == "affiliated",
+                       groups=self.status(B)["mcvideo"]["affiliations"])
+            first = self.wait("alice is told of the success", lambda: outcome(A, "outcome", field))
+            self.cmd(A, "video-affiliate", field, timeout=30)
+            call = self.cmd(B, "video-group", timeout=30)
+            self.check("bob's next group call is on it", call["state"] == "established" and call["group"] == field, call=call)
+            self.wait("alice is in bob's call", lambda: (v := self.video(A)) and v["state"] == "established" and v["group"] == field)
+            self.cmd(B, "video-hangup")
+            self.video_hangup(A)
+            self.video_idle([A, B])
+            self.cmd(A, "video-remote-select", bob, GROUP, timeout=30)
+            self.wait("bob's selected group is changed back", lambda: selection(B)["selected_group"] == GROUP, timeout=20)
+            self.wait("alice is told again", lambda: (o := selection(A)["outcome"]) and o["at"] != first["at"] and o["outcome"] == "success")
+            self.check("the change back succeeds", True)
+            r = self.cmd(B, "video-remote-select", "sip:alice.mcvideo@mcx.test", field, ok=False)
+            self.check("bob, without the right, sends no request", not r.get("ok") and selection(A)["selected_group"] != field, reply=r)
+        finally:
+            for c in (A, B):
+                self.cmd(c, "video-deaffiliate", field, ok=False, timeout=30)
+
+    def video_pre(self, client: str) -> dict:
+        return self.cmd(client, "video-pre-session") or {}
+
+    def video_pre_establish(self, client: str) -> dict:
+        p = self.video_pre(client)
+        if p.get("state") != "established":
+            p = self.cmd(client, "video-pre-establish", timeout=30)
+        self.check(f"{client}'s MCVideo pre-established session is established", p["state"] == "established" and p["usable"], pre=p)
+        return p
+
+    def video_pre_free(self, client: str, what: str) -> dict:
+        return self.wait(what, lambda: (p := self.video_pre(client)) and p.get("usable") and p, timeout=20)
+
+    def v9_pre_session_ambient(self) -> None:
+        """TS 24.281 §8 and §15.2.2: alice's ambient viewing calls over her pre-established session by REFER (§15.2.2.1),
+        left by REFER "BYE" (§15.2.2.3), the session kept; bob, with a session of his own, gets an INVITE with Replaces
+        naming it (RFC 3891), which is made again after the call; a private call stays on demand."""
+        if not self.needs("mcvideo_pre_established", "V9"):
+            return
+        bob = "sip:bob.mcvideo@mcx.test"
+        p = self.video_pre_establish(A)
+        for kind in ("remote", "local"):
+            call = self.cmd(A, "video-ambient", bob, *(["local"] if kind == "local" else []), timeout=30)
+            self.check(f"alice's {kind}-init ambient viewing call goes over her session",
+                       call["state"] == "established" and call["pre_established"] and call["ambient_type"] == f"{kind}-init", call=call)
+            b = self.wait("bob is in it", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+            self.check("bob's call is on demand", not b["pre_established"] and b["ambient_type"] == f"{kind}-init", call=b)
+            talker = B if kind == "remote" else A
+            self.wait(f"{talker} transmits by the implicit request", lambda: (self.video(talker) or {}).get("transmission") == "HAS_PERMISSION")
+            # local-init: the viewing user has the release capability or alice has (annex D.3), as the server says.
+            self.cmd(A if call["may_release"] else B, "video-hangup")
+            self.video_idle([A, B])
+            q = self.video_pre_free(A, "alice's session free again")
+            self.check("alice's session stays after the call", q["call_id"] == p["call_id"], pre=q)
+        call = self.cmd(A, "video-call", bob, timeout=30)
+        self.check("a private call is on demand", call["state"] == "established" and not call["pre_established"], call=call)
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        before = self.video_pre_establish(B)
+        self.cmd(A, "video-ambient", bob, timeout=30)
+        b = self.wait("bob is in alice's call", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+        self.wait("the call replaced bob's session", lambda: self.video_pre(B)["state"] == "replaced")
+        self.check("bob's call came by an INVITE, not over his session", not b["pre_established"], call=b)
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        after = self.video_pre_free(B, "bob's session made again")
+        self.check("bob's session is a new one", after["call_id"] != before["call_id"] and after["reestablished"] >= 1, pre=after)
+        for c in (A, B):
+            r = self.cmd(c, "video-pre-release", timeout=30)
+            self.check(f"{c} releases the session", r["state"] == "released", pre=r)
+
+    def v10_pre_session_adhoc(self) -> None:
+        """TS 24.281 §22.2.2.2: alice's ad hoc group video call over her pre-established session by REFER (§22.2.2.2.1);
+        bob, with a session, is invited by re-INVITE in it (§22.2.2.2.2; mcvideo.pre_session_adhoc_reinvite); alice
+        releases the call for everyone by REFER (§22.2.3.2.1). With --priority, an emergency one, whose priority the
+        server's re-INVITE grants (§6.2.8.1.24). A call the network ends takes bob's session with it."""
+        if not self.needs("mcvideo_pre_established", "V10"):
+            return
+        others = ["sip:bob.mcvideo@mcx.test", "sip:client-c.mcvideo@mcx.test"]
+        for level in ["normal"] + (["emergency"] if self.meta.get("priority") else []):
+            self.video_pre_establish(A)
+            self.video_pre_establish(B)
+            call = self.cmd(A, "video-adhoc", *others, *([level] if level != "normal" else []), timeout=30)
+            self.check(f"alice's {level} ad hoc call goes over her session", call["state"] == "established" and call["pre_established"]
+                       and (call["group"] or "").startswith("sip:") and call["priority"] == level, call=call)
+            b = self.wait("bob is in the ad hoc call", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+            self.check("bob's call came by re-INVITE in his session", b["pre_established"] and b["session_type"] == "adhoc" and b["priority"] == level, call=b)
+            if level == "emergency":
+                self.wait("the re-INVITE grants the emergency (MVEAGC 3)", lambda: "MVEAGC 3" in json.dumps((self.video(A) or {}).get("states")))
+            r = self.cmd(A, "video-transmit", "2", timeout=30)
+            self.check("alice transmits on the session's ports", r.get("granted") is True, result=r)
+            self.wait("bob is told alice transmits", lambda: "taken by sip:alice.mcvideo@mcx.test" in self.video_events(B))
+            self.cmd(A, "video-adhoc-release")
+            self.video_idle([A, B])
+            self.video_pre_free(A, "alice's session free again")
+            self.check("alice's session stays after the call", True)
+        for c in (A, B):
+            self.cmd(c, "video-pre-release", ok=False, timeout=30)
+
     # Phase 6: location rules, group geographic areas and SEAL location reporting, on a lab made with
     # --location --functional-alias --location-rules (androidlab.location_rules: the areas below).
     HOME = ("48.0", "2.0")              # where every client starts (the fixture's positions)
@@ -3657,7 +3805,8 @@ class Lab:
                  "S20": s20_implicit_floor, "S21": s21_service_settings, "S22": s22_monitor,
                  "S23": s23_remote_affiliation, "S24": s24_group_dynamic_data,
                  "V1": v1_transmission_control, "V2": v2_adhoc, "V3": v3_priority_extras, "V4": v4_settings_and_gdd, "V5": v5_kms,
-                 "V6": v6_affiliation,
+                 "V6": v6_affiliation, "V7": v7_alias_binding, "V8": v8_remote_group_selection,
+                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc,
                  "S40": s40_location_aliases, "S41": s41_rules_affiliation, "S42": s42_group_mandatory_area,
                  "S43": s43_group_geographic_area, "S44": s44_emergency_alert_area, "S45": s45_seal_location,
                  "S25": s25_first_to_answer, "S26": s26_chat, "S27": s27_broadcast, "S28": s28_adhoc_criteria,

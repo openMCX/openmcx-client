@@ -74,6 +74,21 @@ class CallProtectionTest {
         assertNull(CallProtection(null, null, null).csk)
     }
 
+    /** RFC 3711 section 3.4: the next call over a pre-established session has the same SSRCs: its SRTCP indexes go on, under a new CSK too. */
+    @Test fun controlGoesOnInTheNextCallOfASession() {
+        val next = KeyMessage(ByteArray(16) { (64 + it).toByte() }, ByteArray(16) { (80 + it).toByte() }, 0x20000002, 0)
+        val first = CallProtection(csk, null, null)
+        repeat(3) { first.protectControl(rtcp) }
+        val second = CallProtection(csk, null, null).also { it.continueControl(first) }
+        val wire = second.protectControl(rtcp)!!
+        assertEquals(3, wire[wire.size - 5].toInt())
+        val third = CallProtection(next, null, null).also { it.continueControl(second) }
+        val rekeyed = third.protectControl(rtcp)!!
+        assertEquals(4, rekeyed[rekeyed.size - 5].toInt())
+        assertArrayEquals(byteArrayOf(0x20, 0, 0, 2), rekeyed.copyOfRange(rekeyed.size - 4, rekeyed.size))
+        CallProtection(null, null, null).continueControl(first) // in the clear: nothing
+    }
+
     @Test fun protectedSdp() {
         val local = LocalVideoMedia("10.0.0.2", 20000, 20004, 20002, 111, 222, 333, protected = true, keyMgmt = "AAEC")
         val offer = McvideoSdp.offer(local)

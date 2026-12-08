@@ -557,6 +557,16 @@ def create(args) -> None:
             sys.exit("--location-rules needs --location and --functional-alias")
         location_rules(site, generated)
     (generated / "site.json").write_text(json.dumps(site, indent=2) + "\n")
+    if args.mcvideo_pre_established:
+        # MCVideo pre-established sessions (TS 24.281 clause 8): allowed by the MCVideo server, resource sharing left to the
+        # PCC deployment; an ad hoc group call reaches a member over the session by re-INVITE (clause 22.2.2.2.2).
+        if not args.mcvideo:
+            sys.exit("--mcvideo-pre-established needs --mcvideo")
+        for path in generated.glob("mcvideo-*.json"):
+            video = json.loads(path.read_text())
+            if isinstance(video.get("mcvideo"), dict):
+                video["mcvideo"].update(resource_sharing="rx", pre_session_adhoc_reinvite=True)
+                path.write_text(json.dumps(video, indent=2) + "\n")
     template = compose["services"]["client-a"]
     for role in ["client-a", "client-b", "client-c", "client-d"]:
         # A reference client stays: the C++ mcx-client of the fixture, as a third party beside the phones.
@@ -576,6 +586,8 @@ def create(args) -> None:
         bundle = lab / "provisioning" / role
         bundle.mkdir(parents=True)
         config = provisioning(ref, site, role, args.debug_sip, fd if role in phones else None)
+        if args.mcvideo_pre_established:
+            config["mcvideo"]["pre_established"] = True
         if args.kms_via_proxy and "security" in config:
             config["security"]["kms_via_proxy"] = True
         if role in phones:
@@ -701,6 +713,7 @@ def create(args) -> None:
                 "priority": args.priority, "floor_queue": args.floor_queue, "mcvideo_priority": args.mcvideo_priority or [],
                 "chat": args.chat, "broadcast": args.broadcast, "regroup": args.regroup, "private_services": args.private_services,
                 "pre_established": args.pre_established, "mcdata_pre_established": args.mcdata_pre_established,
+                "mcvideo_pre_established": args.mcvideo_pre_established,
                 "reference_clients": args.reference_client or [], "client_image": args.client_image,
                 "admin": args.admin, "admin_image": args.admin_image, "keycloak": args.keycloak,
                 "mcptt_server": mcptt_server_name(compose["services"]), "fixture_args": args.fixture_arg or [],
@@ -1099,6 +1112,9 @@ def main() -> None:
                    help="the MCPTT server allows pre-established sessions (TS 24.379 clause 8; mcptt.resource_sharing rx)")
     c.add_argument("--mcdata-pre-established", action="store_true",
                    help="the MCData server allows pre-established sessions (TS 24.282 clause 18.3; mcdata.resource_sharing rx)")
+    c.add_argument("--mcvideo-pre-established", action="store_true",
+                   help="with --mcvideo: MCVideo pre-established sessions (TS 24.281 clause 8; mcvideo.resource_sharing rx, ad hoc "
+                        "group calls offered by re-INVITE in them), and the clients provisioned for them")
     c.add_argument("--broadcast", action="store_true", help="broadcast group calls by client-a and client-b (TS 24.379 clause 6.2.8.2)")
     c.add_argument("--regroup", action="store_true",
                    help="regroups and temporary groups (TS 24.379 clause 16, TS 24.481 clause 6.3.14): constituent groups "

@@ -95,7 +95,11 @@ class DebugControl(private val context: Context) {
         "fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCPTT)
         // The same for MCData (TS 24.282 §22) and MCVideo (TS 24.281 §20), as the reference client's mcdata-fa and mcvideo-fa.
         "mcdata-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCDATA)
-        "mcvideo-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
+        // mcvideo-fa bind|unbind <alias> <group>[,<group>...] (TS 24.281 §20.4.2.1, the Linux client's mcvideo-fa-bind)
+        "mcvideo-fa" -> if (args.firstOrNull() in setOf("bind", "unbind")) {
+            require(args.size == 3) { "usage: mcvideo-fa bind|unbind <alias> <group>[,<group>...]" }
+            resultJson(mcvideo().bindAlias(args[0] == "bind", args[1], args[2].split(',').filter { it.isNotEmpty() }))
+        } else functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
         // sds-fa <alias> <text> [--disposition ...]: a one-to-one SDS to a functional alias (TS 24.282 §9.2.2.2.1 step 2b ii A)
         "sds-fa" -> sds(args, group = false, toAlias = true)
         // video-call-fa <alias> [manual] [notc]: a private video call to a functional alias (TS 24.281 §10.2.2.2.1, §20)
@@ -409,6 +413,10 @@ class DebugControl(private val context: Context) {
             implicitFloor = if ("implicit" in args) true else if ("explicit" in args) false else null, update = "update" in args))
         "pre-session-release" -> mcpttPreJson(mcptt().preSession.release())
         "pre-session" -> mcptt().preSession.status.value?.let(::mcpttPreJson) ?: JSONObject.NULL
+        // TS 24.281 §8: video-pre-establish | video-pre-release | video-pre-session (mcvideo.pre_established provisioned).
+        "video-pre-establish" -> videoPreJson(mcvideo().preSession.establish())
+        "video-pre-release" -> videoPreJson(mcvideo().preSession.release())
+        "video-pre-session" -> mcvideo().preSession.status.value?.let(::videoPreJson) ?: JSONObject.NULL
         "mcdata-pre-establish" -> preJson(media().preSession.establish())
         "mcdata-pre-release" -> preJson(media().preSession.release())
         "mcdata-pre-session" -> media().preSession.status.value?.let(::preJson) ?: JSONObject.NULL
@@ -488,7 +496,7 @@ class DebugControl(private val context: Context) {
         "video-rejoinable" -> JSONObject().put("session", mcvideo().rejoinable?.first).put("group", mcvideo().rejoinable?.second)
             .put("type", mcvideo().rejoinable?.third)
         // §9.2.5.2.1: video-imminent-cancel [group]
-        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.groups.first()))
+        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: videoGroup()))
         "video-imminent" -> { mcvideo().setPriority(emergency = false, enabled = args.firstOrNull() != "off"); mcvideo().active?.priority ?: "none" }
         // video-chat [group] [emergency [alert] | imminent]
         "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.chatGroups.first(),
@@ -498,7 +506,7 @@ class DebugControl(private val context: Context) {
         "video-alert" -> {
             val on = args.firstOrNull() != "off"
             val numbers = args.drop(1).mapNotNull { it.toDoubleOrNull() }
-            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: Engine.client!!.config.mcvideo!!.groups.first()
+            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: videoGroup()
             // "for <MCVideo ID>": cancel that user's alert (an authorised user).
             val of = args.indexOf("for").takeIf { it >= 0 }?.let { args[it + 1] }
             val location = if (!on) null else if (numbers.size == 2) org.openmcx.client.mcvideo.EmergencyLocation(numbers[0], numbers[1])
@@ -589,7 +597,7 @@ class DebugControl(private val context: Context) {
         "video-pull-server" -> videoJson(mcvideo().pullFromServer(args[0]))
         "video-remote" -> { mcvideo().remoteTransmission(args[0], args.getOrNull(1) != "stop"); "requested" }
         "video-recordings" -> JSONArray(mcvideo().recordings.value)
-        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.groups.first(),
+        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: videoGroup(),
             when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args,
             alert = "alert" in args))
         // TS 24.581 §6.2.4.9.3 and §6.2.5.5.3: the queue position while queued; stop receiving the current transmission.
@@ -609,6 +617,13 @@ class DebugControl(private val context: Context) {
             if ((args.firstOrNull() == "front") != video.useFrontCamera) video.flip()
             JSONObject().put("selected", if (video.useFrontCamera) "front" else "back").put("active", video.activeCamera)
         }
+        // TS 24.281 §9.2.4: video-remote-select <MCVideo ID> <group>; the user's own choice: video-select <group>
+        "video-remote-select" -> {
+            require(args.size == 2) { "usage: video-remote-select <MCVideo ID> <group>" }
+            resultJson(mcvideo().groupSelection.changeSelectedGroup(Engine.mcvideoId(args[0]), args[1]))
+        }
+        "video-select" -> { mcvideo().groupSelection.select(args.single()); args.single() }
+        "video-selection" -> videoSelectionJson()
         "video-status" -> JSONObject().put("active", mcvideo().active?.let(::videoJson)).put("alerting", JSONArray(mcvideo().alerting.value)).put("decoded", Engine.video?.decoded?.get())
             .put("camera", Engine.video?.activeCamera).put("camera_frames", Engine.video?.activeCameraFrames).put("camera_switches", Engine.video?.switches?.get())
             .put("sending", Engine.video?.sending).put("device_orientation", Engine.video?.deviceOrientation)
@@ -888,6 +903,17 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("plane", sent.plane)
     }
 
+    /** The MCVideo group calls and alerts go to unless another is named. */
+    private fun videoGroup(): String = mcvideo().groupSelection.selected ?: throw IllegalStateException("no MCVideo group")
+
+    private fun videoSelectionJson(): JSONObject {
+        val s = mcvideo().groupSelection.state.value
+        fun record(r: org.openmcx.client.mcptt.ServiceRecord?): Any = r?.let { JSONObject().put("type", it.type).put("peer", it.peer)
+            .put("target", it.target ?: JSONObject.NULL).put("outcome", it.outcome ?: JSONObject.NULL).put("at", it.at) } ?: JSONObject.NULL
+        return JSONObject().put("selected_group", mcvideo().groupSelection.selected ?: JSONObject.NULL).put("handled", record(s.handled))
+            .put("outcome", record(s.outcome)).put("last_request", s.lastRequest?.let(::resultJson) ?: JSONObject.NULL)
+    }
+
     private fun mcpttPreJson(p: org.openmcx.client.mcptt.McpttPreSessionStatus): JSONObject = JSONObject().put("state", p.state)
         .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL).put("control", p.control)
         .put("implicit", p.implicit).put("call", p.callIdOver ?: JSONObject.NULL).put("calls", p.calls)
@@ -896,6 +922,12 @@ class DebugControl(private val context: Context) {
         .put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
         .put("audio_port", p.audioPort ?: JSONObject.NULL).put("floor_port", p.floorPort ?: JSONObject.NULL)
         .put("usable", Engine.mcptt?.preSession?.usable == true).put("wanted", Engine.mcptt?.preSession?.wanted == true)
+
+    private fun videoPreJson(p: org.openmcx.client.mcvideo.McvideoPreSessionStatus): JSONObject = JSONObject().put("state", p.state)
+        .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL).put("call", p.call ?: JSONObject.NULL)
+        .put("calls", p.calls).put("refreshes", p.refreshes).put("modified", p.modified).put("resumed", p.resumed)
+        .put("reestablished", p.reestablished).put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
+        .put("usable", Engine.mcvideo?.preSession?.usable == true).put("wanted", Engine.mcvideo?.preSession?.wanted == true)
 
     private fun preJson(p: org.openmcx.client.mcdata.PreSessionStatus): JSONObject = JSONObject().put("state", p.state)
         .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL)
@@ -1083,7 +1115,8 @@ class DebugControl(private val context: Context) {
         val media = call.media
         return JSONObject().put("id", call.id).put("peer", call.peer).put("group", call.groupId).put("session_type", call.sessionType)
             .put("calling_alias", call.callingAlias).put("called_alias", call.calledAlias)
-            .put("outgoing", call.outgoing).put("state", call.state).put("priority", call.priority).put("push_url", call.pushUrl)
+            .put("outgoing", call.outgoing).put("state", call.state).put("pre_established", call.preEstablished)
+            .put("priority", call.priority).put("push_url", call.pushUrl)
             .put("protected", call.media?.local?.protected == true).put("pck_id", call.pckId)
             .put("control_protected", call.media?.protection?.protectsControl == true)
             .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId)
@@ -1274,6 +1307,7 @@ class DebugControl(private val context: Context) {
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
+            .put("mcvideo_pre_session", Engine.mcvideo?.preSession?.status?.value?.let(::videoPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)

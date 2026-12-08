@@ -148,6 +148,9 @@ class VideoCall internal constructor(
     @Volatile internal var conference: Dialog? = null
     @Volatile var state: String = "setup" // setup, ringing, established, released
     @Volatile var dialog: Dialog? = null
+    /** The call is over the pre-established session (§15.2.2, §22.2.2.2): it has no dialog of its own. */
+    @Volatile var preEstablished: Boolean = false
+        internal set
     @Volatile var media: VideoMediaSession? = null
     @Volatile var releaseReason: String? = null
     @Volatile var invite: SipRequest? = null
@@ -182,17 +185,17 @@ data class VideoAlert(val user: String, val group: String?, val active: Boolean,
  * calls' with the MCVideo ICSI, feature tag, PSI and mcvideo-info.
  */
 class McvideoService(
-    private val client: McxClient,
+    internal val client: McxClient,
     private val video: VideoDevices,
     private val codecs: SpeechCodecFactory,
     private val audio: AudioDevices,
 ) : ServiceHandler {
-    private val config = client.config.mcvideo!!
-    private val ua = client.ua
-    private val scope = client.scope
+    internal val config = client.config.mcvideo!!
+    internal val ua = client.ua
+    internal val scope = client.scope
     private val lock = Mutex()
-    private val ids = AtomicInteger()
-    private val _calls = MutableStateFlow<List<VideoCall>>(emptyList())
+    internal val ids = AtomicInteger()
+    internal val _calls = MutableStateFlow<List<VideoCall>>(emptyList())
     val calls: StateFlow<List<VideoCall>> = _calls
     val history: MutableList<VideoCall> = CopyOnWriteArrayList()
     var listener: VideoCallListener? = null
@@ -239,6 +242,12 @@ class McvideoService(
      * else the MCVideo user profile's <Priority> (TS 24.484 §9.3.2.1 item 8 e) v)); 0 is the default priority.
      */
     val configuredPriority: Int get() = config.priority ?: profile?.priority ?: 0
+
+    /** The selected group, and its remote change (TS 24.281 §9.2.4). */
+    val groupSelection = McvideoGroupSelection(client, this)
+
+    /** The pre-established session (TS 24.281 §8); none unless provisioned and asked for. */
+    val preSession = McvideoPreSession(this)
 
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
@@ -332,7 +341,7 @@ class McvideoService(
      * The GMK of [group], the preconfigured group an ad hoc call names (§22.2.2.1.1 2xx step 3, §22.2.2.1.2 step 8):
      * subscribed to now unless it is already (TS 24.481 §6.3.13.2.1), then awaited.
      */
-    private suspend fun adhocGroupKey(group: String): KeyMessage {
+    internal suspend fun adhocGroupKey(group: String): KeyMessage {
         if (groupKeys.active(group) == null && group !in keySubscriptions.groupsSubscribed())
             client.tokens?.accessToken?.let { token -> kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { subscribeGroupKey(group, token) } }
         return awaitGroupKey(group)
@@ -437,10 +446,10 @@ class McvideoService(
             groupKeys.active(group)
         } ?: throw CallError("no group key for $group yet")
 
-    private fun event(text: String) = client.event("mcvideo: $text")
-    private fun changed(call: VideoCall) { _calls.value = _calls.value.toList(); listener?.changed(call) }
+    internal fun event(text: String) = client.event("mcvideo: $text")
+    internal fun changed(call: VideoCall) { _calls.value = _calls.value.toList(); listener?.changed(call) }
 
-    private fun commonHeaders(request: SipRequest, initialInvite: Boolean = false) {
+    internal fun commonHeaders(request: SipRequest, initialInvite: Boolean = false) {
         request.headers.add("Contact", if (initialInvite) client.sessionContact(McService.MCVIDEO) else client.contactFor(McService.MCVIDEO))
             .add("Allow", ALLOW)
             .add("Supported", "timer")
@@ -449,7 +458,7 @@ class McvideoService(
             .add("P-Preferred-Service", Icsi.MCVIDEO)
     }
 
-    private fun bindMedia(transmissionControl: Boolean, implicitRequest: Boolean = false, direction: String = "sendrecv"): Pair<VideoPorts, LocalVideoMedia> {
+    internal fun bindMedia(transmissionControl: Boolean, implicitRequest: Boolean = false, direction: String = "sendrecv"): Pair<VideoPorts, LocalVideoMedia> {
         val flow = ua.flow ?: throw CallError("not connected")
         val address = flow.connection.localHost
         val ports = VideoPorts.bind(InetAddress.getByName(address), client.config.media.portRange)
@@ -472,11 +481,11 @@ class McvideoService(
         return java.util.Base64.getEncoder().encodeToString(bytes)
     }
 
-    private val protectedMedia get() = client.config.security?.protectMedia == true
+    internal val protectedMedia get() = client.config.security?.protectMedia == true
     private val protectedFloor get() = client.config.security?.protectFloor == true
 
     /** The call's packet keys: transmission control under the CSK, a one-to-one call's media under its [pck]. */
-    private fun protection(pck: KeyMessage?, localInitiator: Boolean, gmk: KeyMessage? = null, call: VideoCall? = null): CallProtection? {
+    internal fun protection(pck: KeyMessage?, localInitiator: Boolean, gmk: KeyMessage? = null, call: VideoCall? = null): CallProtection? {
         val csk = client.videoCsk.takeIf { protectedFloor }
         if (protectedFloor && csk == null) throw CallError("no MCVideo CSK for protected transmission control")
         return when {
@@ -495,7 +504,7 @@ class McvideoService(
         }
     }
 
-    private fun newMedia(call: VideoCall, ports: VideoPorts, local: LocalVideoMedia) = VideoMediaSession(scope, ports, local, format,
+    internal fun newMedia(call: VideoCall, ports: VideoPorts, local: LocalVideoMedia) = VideoMediaSession(scope, ports, local, format,
         video, codecs, audio, client.config.media.amrWbMode) { event("call ${call.id}: $it") }.also { media ->
         media.ownUser = config.userId
         media.events = object : TransmissionListener {
@@ -554,7 +563,7 @@ class McvideoService(
      * [priority] `emergency` or `imminent`, an emergency or imminent peril group call (§6.2.8.1); with [alert], the
      * emergency call raises the user's emergency alert too (§6.2.8.1.1 2)).
      */
-    suspend fun groupCall(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), priority: String = "normal",
+    suspend fun groupCall(group: String = groupSelection.selected ?: throw CallError("no MCVideo group"), priority: String = "normal",
                           implicit: Boolean = false, alert: Boolean = false): VideoCall {
         if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
         val used = priorityOf(group, priority, adhoc = false)
@@ -613,7 +622,7 @@ class McvideoService(
      * state "MVIG 3: cancel-pending" (step 7) until a 2xx ("MVIG 1: no-imminent-peril") or a failure ("MVIG 2: in-progress").
      * With a call on the group, the cancellation is that call's re-INVITE (§9.2.1.2.1.5).
      */
-    suspend fun cancelImminent(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group")): String {
+    suspend fun cancelImminent(group: String = groupSelection.selected ?: throw CallError("no MCVideo group")): String {
         active?.takeIf { it.groupId == group && it.state == "established" }?.let { setPriority(emergency = false, enabled = false, call = it); return "MVIG 1: no-imminent-peril" }
         // Step 1 (§6.2.8.1.10): unauthorised, nothing is sent.
         authorise { requireRight(it, "allow-cancel-imminent-peril", "in-progress imminent peril group state cancellation") }
@@ -632,6 +641,38 @@ class McvideoService(
         event("imminent peril of $group cancelled without a call: ${response.status}")
         if (!response.isSuccess) throw CallError("${response.status} ${response.reason}${response.headers["Warning"]?.let { " ($it)" } ?: ""}", response.status)
         return McvideoPriority.names(groupStore.of(group).mig.text)
+    }
+
+    /**
+     * TS 24.281 §20.4.2.1.2 (§20.4.2.1.3 with [bind] false): bind [alias], active for this user, with [groups], or end the
+     * binding. Without the user profile's <allow-functional-alias-binding-with-group> "true" the user is told and nothing
+     * is sent. A MESSAGE to the MCVideo PSI: the mcvideo-info with <request-type> "fa-group-binding-req", <binding-ind>, the
+     * alias in <binding-fa-uri> or <unbinding-fa-uri> and the client ID, the groups in a resource list. Its final answer
+     * is the outcome, for the user.
+     */
+    suspend fun bindAlias(bind: Boolean, alias: String, groups: List<String>): org.openmcx.client.client.ProcedureResult {
+        require(groups.isNotEmpty()) { "no group to bind the functional alias with" }
+        val what = "functional alias group ${if (bind) "binding" else "unbinding"}"
+        authorise { requireRight(it, "allow-functional-alias-binding-with-group", what) }
+        if (bind && alias !in client.aliasesOf(McService.MCVIDEO).value.active) throw CallError("$alias is not active for this user")
+        val info = McvideoInfo(clientId = client.config.clientId, requestType = "fa-group-binding-req", binding = bind,
+            bindingAlias = alias.takeIf { bind }, unbindingAlias = alias.takeIf { !bind })
+        val response = sendMessage(listOf(Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()),
+            Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(groups).toByteArray())))
+        val warning = response.headers["Warning"]
+        event("$what of $alias with $groups: ${response.status}${warning?.let { " ($it)" } ?: ""}")
+        if (!response.isSuccess) throw CallError("${response.status} ${response.reason}${warning?.let { " ($it)" } ?: ""}", response.status)
+        return org.openmcx.client.client.ProcedureResult("$what of $alias", response.status, warning)
+    }
+
+    /** A MESSAGE to the MCVideo PSI with the MCVideo ICSI and feature tags. */
+    internal suspend fun sendMessage(parts: List<Part>): org.openmcx.client.sip.SipResponse {
+        val request = ua.newRequest("MESSAGE", config.psi, NameAddr(config.psi))
+        request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCVIDEO)}\";require;explicit")
+            .add("Accept-Contact", "*;+g.3gpp.mcvideo;require;explicit").add("P-Preferred-Service", Icsi.MCVIDEO)
+        val (contentType, body) = Multipart.encode(parts)
+        request.headers.add("Content-Type", contentType)
+        return ua.send(SipRequest(request.method, request.uri, request.headers, body))
     }
 
     /**
@@ -834,23 +875,28 @@ class McvideoService(
         val gmk = if (protectedMedia && call.isGroup && !call.isAdhoc) awaitGroupKey(call.groupId ?: throw CallError("no group")) else null
         val adhocProtected = protectedMedia && call.isAdhoc
         val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
+        // §15.2.2.1, §22.2.2.2.1, §22.2.5.2.1: an ambient viewing or ad hoc group call goes over a free pre-established session.
+        val over = preSession.usable && (call.ambientType != null || call.isAdhoc)
+        if (over) preSession.begin(call)
         _calls.value = _calls.value + call
-        val (ports, bound) = bindMedia(transmissionControl,
+        val (ports, bound) = (if (over) preSession.media() else bindMedia(transmissionControl)).let { (p, l) -> p to l.copy(
             // §15.2.1.1 steps 12 and 13 with §6.4: an ambient viewing offer carries "mc_implicit_request" either way: this
             // client's own request (local-init) or one to grant the viewed-to user (remote-init).
-            implicitRequest = call.sessionType == PUSH || call.sessionType == PUSH_TO_SERVER || call.ambientType != null || call.implicitAsked,
-            direction = when (call.ambientRole) { "viewing" -> "recvonly"; "viewed-to" -> "sendonly"; else -> "sendrecv" })
+            implicitRequest = (call.sessionType == PUSH || call.sessionType == PUSH_TO_SERVER || call.ambientType != null || call.implicitAsked).let { it && transmissionControl },
+            direction = when (call.ambientRole) { "viewing" -> "recvonly"; "viewed-to" -> "sendonly"; else -> "sendrecv" }) }
             .let { (p, l) -> p to l.copy(implicitForPeer = call.ambientType == "remote-init" && l.implicitRequest) }
         // A test of the called side's check (debug builds): one flipped bit in the I_MESSAGE's signature.
         val offered = pck?.second?.let { if (tamperNextPck) { tamperNextPck = false; tamper(it) } else it }
         val keyed = if (pck != null) bound.copy(protected = true, keyMgmt = offered) else if (gmk != null || adhocProtected) bound.copy(protected = true) else bound
         // TS 24.581 §14.2.4: "mc_granted" in the initial offer only, with this client's own implicit request
         // (mcvideo.offer_granted); §14.5: never in a later offer (the media keep the offer without it).
-        val local = keyed.copy(granted = config.offerGranted && keyed.ownImplicitRequest)
+        val local = keyed.copy(granted = config.offerGranted && keyed.ownImplicitRequest && !over)
         val media = newMedia(call, ports, keyed)
+        media.keepPorts = over
         media.protection = protection
         pck?.let { call.pckId = it.first.csbId; event("call ${call.id}: PCK %08x for $target".format(it.first.csbId)) }
         call.media = media
+        var referred = false
         try {
             // §22.2.5.1.1 and §9.2.1.2.4.1: a re-join goes to the session identity; otherwise to the MCVideo PSI.
             val requestUri = call.rejoinUri ?: config.psi
@@ -899,17 +945,18 @@ class McvideoService(
             request.headers.add("Content-Type", contentType)
             if (call.priority != "normal") requested(call, emergency = call.priority == "emergency", alert = alertInd == true)
             val invite = SipRequest(request.method, request.uri, request.headers, body)
-            call.invite = invite
+            if (!over) call.invite = invite
             event("call ${call.id}: " + if (call.isAdhoc) "ad hoc group video call${call.rejoinUri?.let { " re-joining $it" } ?: ""} to ${call.adhocTargets.ifEmpty { listOfNotNull(call.adhocCriteria) }}"
                 else if (call.isGroup) "${call.sessionType} group video call on ${call.groupId}"
                 else if (call.ambientType != null) "${call.ambientType} ambient viewing call to $target"
                 else "private video call to $target${if (transmissionControl) "" else " without transmission control"}")
-            val response = ua.send(invite, provisional = { r ->
+            val response = if (over) preSession.refer(call, info, local, resource) else ua.send(invite, provisional = { r ->
                 if (r.status == 180 || r.status == 183) { call.state = "ringing"; changed(call) }
             })
             val sent = ua.lastSent[invite.callId] ?: invite
-            call.invite = sent
-            answered(call, response.status, response.headers["Warning"], alertInd == true)
+            if (!over) call.invite = sent
+            // §22.2.2.2.1, §6.2.8.1.24: over the session the server's re-INVITE grants an ad hoc call's priority, not the REFER's 2xx.
+            if (!over || !response.isSuccess) answered(call, response.status, response.headers["Warning"], alertInd == true)
             if (call.toAlias && response.status == 300) {
                 val redirect = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }
                     ?.let { McvideoInfo.parse(it.text) }
@@ -931,11 +978,19 @@ class McvideoService(
                 throw CallError("${response.status} ${response.reason}$warning${if (unanswered) " (not answered)" else ""}",
                     if (unanswered) 408 else response.status)
             }
-            val dialog = Dialog.fromResponse(sent, response)
-            call.dialog = dialog
-            ua.ack(dialog, sent)
-            val sdp = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == "application/sdp" }
-                ?: throw CallError("200 without SDP")
+            call.sessionUri = response.headers["Contact"]?.let { runCatching { NameAddr.parse(it).uri }.getOrNull() }
+            if (over) {
+                referred = true
+                if (call.state == "released") throw CallError("released")
+            } else {
+                val dialog = Dialog.fromResponse(sent, response)
+                call.dialog = dialog
+                ua.ack(dialog, sent)
+            }
+            // A call over the session has the session's media (TS 24.281 §6.3.2.1.4).
+            val remote = if (over) preSession.remote ?: throw CallError("the pre-established session ended")
+                else McvideoSdp.remote(Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == "application/sdp" }?.text
+                    ?: throw CallError("200 without SDP"))
             // §22.2.2.1.1, on the 2xx: the ad hoc group's identity in <mcvideo-calling-group-id>; and the priority state
             // the server confirms (§6.2.8.1.20).
             val answeredInfo = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }
@@ -943,7 +998,6 @@ class McvideoService(
             answeredInfo?.let { answered ->
                     if (call.isAdhoc) answered.callingGroupId?.let { call.groupId = it }
                 }
-            val remote = McvideoSdp.remote(sdp.text)
             // §22.2.2.1.1 2xx step 3: a protected ad hoc call's media under the GMK of the <preconfigured-group-id>;
             // without it, or without that GMK, the call cannot be keyed and ends.
             if (adhocProtected) when (val keying = org.openmcx.client.mcptt.AdhocSecurity.keying(remote.protected, answeredInfo?.preconfiguredGroupId)) {
@@ -965,7 +1019,6 @@ class McvideoService(
             call.negotiatedReceptionPriority = TransmissionPriority.negotiated(false, local.receptionPriority, remote.receptionPriority)
             startMedia(call, media, remote, McvideoSdp.VIDEO_PT)
             if (call.grantedBySdp) note(call, "granted in the 200 (OK)")
-            call.sessionUri = response.headers["Contact"]?.let { runCatching { NameAddr.parse(it).uri }.getOrNull() }
             if (call.ambientType != null) call.mayRelease = releaseCapability(response.headers.values("Feature-Caps"))
             call.state = "established"
             call.sessionExpires = response.headers["Session-Expires"]?.substringBefore(';')?.trim()?.toIntOrNull() ?: 0
@@ -976,6 +1029,8 @@ class McvideoService(
             if (call.isGroup) scope.launch { subscribeConference(call) }
             return call
         } catch (e: Exception) {
+            // The server has the call over the session, this client not: it is left (§6.2.5.2).
+            if (referred) scope.launch { preSession.leave(call) }
             release(call, e.message ?: "failed")
             throw e
         }
@@ -990,7 +1045,8 @@ class McvideoService(
 
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
-        if (request.method == "MESSAGE" && isMcvideo(request) && receiveAlert(tx)) return true
+        if (preSession.handle(tx)) return true
+        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || receiveAlert(tx))) return true
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "xcap-diff") {
             val group = keySubscriptions.group(request.callId) ?: return false
             keyNotify(group, tx)
@@ -1141,8 +1197,13 @@ class McvideoService(
         }
         // A pulled user transmits at once: its answer requests the transmission implicitly (§12.2.2.2 step 1); so does
         // the viewed-to user of a remotely initiated ambient viewing call (§15.2.1.1 step 13).
+        // RFC 3891 with §6.2.3.1.1 6): an INVITE replacing the pre-established session is answered with the session's media.
+        val replaces = request.headers["Replaces"]
+        val replaced = replaces?.let { preSession.handOver(it) }
         val (ports, local) = try {
-            bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
+            replaced?.let { (p, l) -> p to l.copy(implicitRequest = (sessionType == PULL || call.concealed) && remote.transmissionControl,
+                direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH), protected = remote.protected) }
+                ?: bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
                 direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH)).let { (p, l) -> p to l.copy(protected = remote.protected) }
         } catch (e: Exception) {
             tx.respond(480); release(call, "no media ports"); return
@@ -1152,7 +1213,9 @@ class McvideoService(
             // An ad hoc group call: the preconfigured group's GMK when protected, transmission control under the CSK.
             protection(pck, localInitiator = false, gmk = gmk, call = call)
         } catch (e: CallError) {
-            tx.respond(480); release(call, e.message ?: "no keys"); return
+            tx.respond(480); ports.close(); release(call, e.message ?: "no keys")
+            if (replaced != null) preSession.replacedBy(replaces)
+            return
         }
         pck?.let { call.pckId = it.csbId; event("call ${call.id}: PCK %08x from ${info.callingUserId}".format(it.csbId)) }
         call.media = media
@@ -1172,6 +1235,8 @@ class McvideoService(
         startRefresh(call)
         event("call ${call.id}: answered")
         changed(call)
+        // §6.2.3.1.1 9): the session replaced is released.
+        if (replaced != null) scope.launch { preSession.replacedBy(replaces) }
         if (call.isGroup) scope.launch { subscribeConference(call) }
     }
 
@@ -1257,7 +1322,7 @@ class McvideoService(
      * to the MCVideo PSI (§11.2.1.1); the server tells the group's other affiliated members. A cancellation ends with the
      * server's receipt (§11.2.1.2); with [cancelEmergency] it asks for the group's emergency state to end too (5)).
      */
-    suspend fun sendAlert(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), on: Boolean,
+    suspend fun sendAlert(group: String = groupSelection.selected ?: throw CallError("no MCVideo group"), on: Boolean,
                           location: EmergencyLocation? = null, originatedBy: String? = null, cancelEmergency: Boolean = false) {
         require(!cancelEmergency || !on) { "only a cancellation cancels the group's emergency state" }
         require(originatedBy == null || !on) { "only a cancellation names another user's alert" }
@@ -1415,7 +1480,7 @@ class McvideoService(
     }
 
     /** Move an ad hoc group call's annex G states (none for another call), the MCVideo emergency state with them. */
-    private fun moveAdhoc(call: VideoCall, why: String, change: (AdhocPriorityStates) -> Step<AdhocPriorityStates>) {
+    internal fun moveAdhoc(call: VideoCall, why: String, change: (AdhocPriorityStates) -> Step<AdhocPriorityStates>) {
         if (!call.isAdhoc) return
         val (before, step) = synchronized(call) { call.adhocStates.let { it to change(it) }.also { call.adhocStates = it.second.states } }
         step.mes?.let { groupStore.applyEmergencyState(it) }
@@ -1516,7 +1581,7 @@ class McvideoService(
      * leaves the list; without <originated-by>, the canceller's own does. The server sends no separate MESSAGE to a joined
      * member then (TS 24.379 clause 12.1.3.2 2) d)).
      */
-    private fun noteAlert(call: VideoCall, info: McvideoInfo) {
+    internal fun noteAlert(call: VideoCall, info: McvideoInfo) {
         val user = info.originatedBy ?: info.callingUserId ?: return
         val group = info.callingGroupId ?: call.groupId
         if (info.emergency == true && info.alert == true && user != config.userId && user !in _alerts.value) {
@@ -1537,7 +1602,7 @@ class McvideoService(
     }
 
     /** Follow the call state in a request from the server: its emergency and imminent peril indications, and the annex G states they set. */
-    private fun notePriority(call: VideoCall, info: McvideoInfo) {
+    internal fun notePriority(call: VideoCall, info: McvideoInfo) {
         // §9.2.1.2.1.2, §9.2.1.2.1.6 and §9.2.2.2.1.2, .6: a prearranged or chat group call's indications; this user's alert
         // cancelled with the emergency is [noteAlert]'s.
         if (info.emergency != null || info.imminentPeril != null) moveCallGroup(call, "indicated (§9.2.1.2.1.6)", info.callingUserId) {
@@ -1576,6 +1641,7 @@ class McvideoService(
         require(!alert || (emergency && cancelAlertOf == null && !call.isAdhoc)) { "only a group or private call's emergency goes with this user's alert" }
         require(cancelAlertOf == null || (emergency && !enabled)) { "only an emergency cancellation cancels another user's alert" }
         require(cancelAlertOf != config.userId) { "the alert to cancel is another user's" }
+        if (call.preEstablished) throw CallError("the priority of a call over the pre-established session is set when it is originated")
         val dialog = call.dialog ?: throw CallError("the call is not established")
         val media = call.media ?: throw CallError("no media")
         val wanted = if (!enabled) "normal" else if (emergency) "emergency" else "imminent"
@@ -1685,7 +1751,7 @@ class McvideoService(
         changed(call)
     }
 
-    private fun sessionTimerHeaders(request: SipRequest): List<Pair<String, String>> {
+    internal fun sessionTimerHeaders(request: SipRequest): List<Pair<String, String>> {
         val se = request.headers["Session-Expires"] ?: return listOf("Contact" to client.contactFor(McService.MCVIDEO))
         return listOf("Contact" to client.contactFor(McService.MCVIDEO), "Require" to "timer", "Supported" to "timer", "Session-Expires" to se)
     }
@@ -1712,9 +1778,11 @@ class McvideoService(
      * Start [call]'s media: the request priorities (TS 24.581 §6.2.4.3.2 step 2a, §6.2.5.3.3 step 1a) from the configured
      * priority capped by the negotiated ones, the timers of §11.1.1 and §11.2.1, and the grant of the 200 (OK).
      */
-    private fun startMedia(call: VideoCall, media: VideoMediaSession, remote: RemoteVideoMedia, payloadType: Int) =
+    internal fun startMedia(call: VideoCall, media: VideoMediaSession, remote: RemoteVideoMedia, payloadType: Int) {
+        if (call.preEstablished) preSession.mediaStarts(media)
         media.start(remote, payloadType, TransmissionPriority.request(configuredPriority, call.negotiatedPriority),
             TransmissionPriority.request(configuredPriority, call.negotiatedReceptionPriority), config.timers, call.grantedBySdp)
+    }
 
     // User actions.
 
@@ -1749,15 +1817,20 @@ class McvideoService(
         if (!call.mayRelease && call.state == "established") throw CallError("this ambient viewing call may not be released here")
         val dialog = call.dialog
         when {
-            dialog != null -> {
+            dialog != null || call.preEstablished && call.state == "established" -> {
                 call.media?.takeIf { it.isStarted }?.let { m -> if (m.control.state.value == TxState.HAS_PERMISSION) m.control.release() }
-                val bye = ua.inDialog(dialog, "BYE")
                 if (releaseForAll && call.isAdhoc) {
                     moveAdhoc(call, "release requested (annex G)") { Step(AdhocPriorityTransitions.releaseRequested(it)) }
                     call.ending = AdhocPriorityTransitions.Release.BY_INITIATOR
                 }
-                if (releaseForAll && call.isAdhoc) bye.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
-                runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
+                val reason = "SIP;cause=200;text=\"User requested release\"".takeIf { releaseForAll && call.isAdhoc }
+                // §15.2.2.3, §22.2.3.2.1, §22.2.4.2.1: a call over the session is left by REFER, the session kept.
+                if (dialog == null) preSession.leave(call, reason)
+                else {
+                    val bye = ua.inDialog(dialog, "BYE")
+                    reason?.let { bye.headers.add("Reason", it) }
+                    runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
+                }
                 val session = call.sessionUri
                 rejoinable = when {
                     session != null && call.isGroup && !(releaseForAll && call.isAdhoc) && call.sessionType != PULL_FROM_SERVER ->
@@ -1773,7 +1846,7 @@ class McvideoService(
         }
     }
 
-    private suspend fun release(call: VideoCall, reason: String) = lock.withLock {
+    internal suspend fun release(call: VideoCall, reason: String) = lock.withLock {
         if (call.state == "released") return@withLock
         call.state = "released"
         call.releaseReason = reason
@@ -1808,6 +1881,8 @@ class McvideoService(
         _calls.value = _calls.value - call
         event("call ${call.id}: $reason")
         listener?.changed(call)
+        if (call.preEstablished) preSession.free(call)
+        preSession.afterCall()
     }
 
     /** [ServiceHandler.cskChanged]: the transmission control of the MCVideo calls in progress re-keyed to the new CSK. */
@@ -1824,7 +1899,7 @@ class McvideoService(
         }
     }
 
-    override suspend fun flowLost() { _calls.value.forEach { release(it, "connection lost") } }
+    override suspend fun flowLost() { preSession.flowLost(); _calls.value.forEach { release(it, "connection lost") } }
 
     /**
      * The user logs off: every call is left (BYE, or CANCEL while calling); an ambient viewing call too. Then the GKTP
@@ -1832,6 +1907,7 @@ class McvideoService(
      */
     override suspend fun logOff() {
         _calls.value.forEach { call -> runCatching { hangup(call) }.onFailure { release(call, "logged off") } }
+        preSession.logOff()
         for (group in gddDialogs.keys.toList()) runCatching { refreshGdd(group, resubscribe = false) }
         settingsEtag = null
         endGroupKeySubscriptions()

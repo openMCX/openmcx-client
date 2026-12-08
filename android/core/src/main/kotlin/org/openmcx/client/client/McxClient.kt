@@ -2174,6 +2174,9 @@ class McxClient(
         try { affiliate(service, wantedGroups(service)) } finally { if (_status.value.phase.startsWith("affiliating")) setPhase(phase) }
     }
 
+    /** This client's affiliation status of [service], by group, as the server last notified it. */
+    fun affiliationsOf(service: McService): Map<String, String> = serviceState(service).affiliations
+
     private fun serviceState(service: McService): ServiceState = when (service) {
         McService.MCPTT -> _status.value.mcptt; McService.MCDATA -> _status.value.mcdata; McService.MCVIDEO -> _status.value.mcvideo
     }

@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.media.AmrWb
 import org.openmcx.client.media.AudioDevices
 import org.openmcx.client.media.JitterBuffer
@@ -26,6 +27,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -117,6 +119,9 @@ class VideoMediaSession(
     @Volatile var renderer: VideoRenderer? = null
         private set
 
+    /** A call over the pre-established session: its ports stay open, and free of this call's readers, after [stop]. */
+    @Volatile var keepPorts = false
+
     private val jobs = mutableListOf<Job>()
     private var transmitting: Job? = null
     private var capture: VideoCapture? = null
@@ -167,9 +172,9 @@ class VideoMediaSession(
 
     private suspend fun receiveControl() {
         val buffer = ByteArray(1500)
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.control.receive(packet) } catch (e: Exception) { return }
+            try { ports.control.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("control: SRTCP failed to authenticate"); null } } ?: raw.takeIf { protection == null }
             if (clear == null) continue
@@ -203,9 +208,9 @@ class VideoMediaSession(
         var ssrc: Long? = null
         var lastTimestamp = 0L
         var awaitingKey = true
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.video.receive(packet) } catch (e: Exception) { return }
+            try { ports.video.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (rtp.payloadType != videoPt || control.state.value == TxState.HAS_PERMISSION) continue
@@ -249,9 +254,9 @@ class VideoMediaSession(
     private suspend fun receiveAudio() {
         val buffer = ByteArray(1500)
         var ssrc: Long? = null
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.audio.receive(packet) } catch (e: Exception) { return }
+            try { ports.audio.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (control.state.value == TxState.HAS_PERMISSION || !mayReceive()) continue
@@ -387,6 +392,8 @@ class VideoMediaSession(
     companion object {
         /** Pictures of more packets than this are paced. */
         const val PACING_THRESHOLD = 4
+        /** How long [stop] waits for the readers of ports that stay open. */
+        const val STOP_TIMEOUT_MS = 2_000L
     }
 
     suspend fun stop() {
@@ -396,6 +403,9 @@ class VideoMediaSession(
         jobs.forEach { it.cancel() }
         runCatching { capture?.close() }
         runCatching { renderer?.close() }; renderer = null
-        ports.close()
+        if (!keepPorts) ports.close()
+        else withTimeoutOrNull(STOP_TIMEOUT_MS) {
+            (jobs + listOfNotNull(transmitting)).forEach { it.join() }
+        }
     }
 }

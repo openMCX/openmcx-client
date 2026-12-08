@@ -121,6 +121,24 @@ open class CallProtection(
     }
 
     /**
+     * This call's floor or transmission control goes on from [previous]'s, of an earlier call on the same media (one over
+     * the same pre-established session): the SSRCs are the same, so under the CSK each stream keeps its SRTCP index and
+     * replay list (RFC 3711 section 3.4; RFC 7714 section 8.4: no index is used twice under a key).
+     */
+    fun continueControl(previous: CallProtection) {
+        if (previous === this) return
+        synchronized(previous.floors) {
+            synchronized(floors) {
+                val material = floor ?: return
+                for ((ssrc, stream) in previous.floors) {
+                    if (previous.csk?.csbId != csk?.csbId) stream.rekey(material)
+                    floors[ssrc] = stream
+                }
+            }
+        }
+    }
+
+    /**
      * A group call under the group's GMK (TS 33.180 7.3, E.3.2), [gmk] carrying the GMK-ID: each sender's
      * streams keyed by its GUK-ID on CS-ID 5, MKI GMK-ID ‖ GUK-ID and the ROC in every packet. A received
      * packet's sender is the one of [senders] (the transmitter first) whose GUK-ID its MKI carries.

@@ -67,6 +67,18 @@ data class McvideoInfo(
     val emergencyAlertArea: Boolean? = null,
     val groupGeoArea: Boolean? = null,
     val associatedGroupId: String? = null,
+    /**
+     * In `<anyExt>`: the <request-type> or <response-type> of a MESSAGE (annex F.1.2): the binding of a functional alias
+     * with groups (§20.4.2.1.2 3)), with <binding-ind> and the alias bound or unbound; the remote change of the selected
+     * group (§9.2.4.2), with <affiliation-required> in the request and <selected-group-change-outcome> in the response.
+     */
+    val requestType: String? = null,
+    val responseType: String? = null,
+    val binding: Boolean? = null,
+    val bindingAlias: String? = null,
+    val unbindingAlias: String? = null,
+    val affiliationRequired: Boolean? = null,
+    val groupChangeOutcome: String? = null,
 ) {
     fun encode(): String = Xml.document("mcvideoinfo", NAMESPACE) {
         element("mcvideo-Params") {
@@ -87,7 +99,8 @@ data class McvideoInfo(
             leaf("associated-group-id", associatedGroupId)
             if (emergencyAlertArea != null || groupGeoArea != null || ambientViewingType != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null || adhocEmergency != null ||
                 functionalAlias != null || calledFunctionalAlias != null || callToFunctionalAlias != null || reqType != null ||
-                endToEndSecurity != null || preconfiguredGroupId != null) element("anyExt") {
+                endToEndSecurity != null || preconfiguredGroupId != null || requestType != null || responseType != null || releaseReason != null ||
+                binding != null || bindingAlias != null || unbindingAlias != null || affiliationRequired != null || groupChangeOutcome != null) element("anyExt") {
                 leaf("ambient-viewing-type", ambientViewingType)
                 leaf("call-participants-criteria", participantCriteria)
                 leaf("adhoc-emergency-ind", adhocEmergency?.toString())
@@ -103,6 +116,14 @@ data class McvideoInfo(
                 wrapped("preconfigured-group-id", preconfiguredGroupId, "mcvideoURI")
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())
                 leaf("group-geo-area-ind", groupGeoArea?.toString())
+                leaf("release-reason", releaseReason)
+                leaf("request-type", requestType)
+                leaf("response-type", responseType)
+                leaf("selected-group-change-outcome", groupChangeOutcome)
+                leaf("affiliation-required", affiliationRequired?.toString())
+                leaf("binding-ind", binding?.toString())
+                leaf("binding-fa-uri", bindingAlias)
+                leaf("unbinding-fa-uri", unbindingAlias)
             }
         }
     }
@@ -118,6 +139,8 @@ data class McvideoInfo(
         fun parse(text: String): McvideoInfo {
             val root = Xml.parse(text)
             val params = root.child("mcvideo-Params") ?: root
+            fun ext(name: String) = params.descendants(name).firstOrNull()?.text()?.trim()?.ifEmpty { null }
+            fun flag(name: String) = ext(name)?.let { it == "true" || it == "1" }
             fun value(name: String) = params.child(name)?.let { it.child("mcvideoURI") ?: it.child("mcvideoString") ?: it.child("mcvideoBoolean") ?: it }?.text()
             return McvideoInfo(
                 accessToken = value("mcvideo-access-token"),
@@ -152,6 +175,9 @@ data class McvideoInfo(
                 // In <mcvideo-Params> (annex F.1), or in <anyExt> (§9.2.1.2.1.1 step 14 d) i)).
                 associatedGroupId = (value("associated-group-id") ?: params.descendants("associated-group-id").firstOrNull()
                     ?.let { it.child("mcvideoURI") ?: it }?.text())?.trim()?.ifEmpty { null },
+                requestType = ext("request-type"), responseType = ext("response-type"),
+                binding = flag("binding-ind"), bindingAlias = ext("binding-fa-uri"), unbindingAlias = ext("unbinding-fa-uri"),
+                affiliationRequired = flag("affiliation-required"), groupChangeOutcome = ext("selected-group-change-outcome"),
             )
         }
     }

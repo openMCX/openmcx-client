@@ -225,6 +225,8 @@ data class ClientConfig(
         val priority: Int? = null,
         /** TS 24.281 §22.1 (TS 33.180 §5.7): [Mcptt.adhocSecurityGroups] for MCVideo (`adhoc_security_groups`). */
         val adhocSecurityGroups: List<String> = emptyList(),
+        /** TS 24.281 §8: MCVideo pre-established sessions may be made (`pre_established`, default false). */
+        val preEstablished: Boolean = false,
     )
 
     /**
@@ -332,7 +334,7 @@ data class ClientConfig(
                         } ?: org.openmcx.client.mcvideo.TransmissionTimers(),
                         it.bool("queueing", false),
                         it.optStr("priority")?.let { p -> p.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: throw ConfigError("mcvideo.priority must be 0 to 255") },
-                        it.strings("adhoc_security_groups").onEach(::sipUri))
+                        it.strings("adhoc_security_groups").onEach(::sipUri), it.bool("pre_established", false))
                 },
                 security = (root["security"] as? JsonObject)?.let {
                     val profile = it.obj("key_parameter_profile")

@@ -268,7 +268,8 @@ Android call; the server sends to the SDP addresses.
 | The MCPC messages Connect, Disconnect, Acknowledge and the client's state machine; one reader of the control channel, floor control handed to the call | TS 24.380 §8.3, §9.2.2, §4.1.2.1 | `PreEstablishedControl.kt`; `MediaSession.externalFloor`, `keepPorts` | `McpttPreSessionTest.mcpcMessagesRoundTrip`, `theClientsStateMachine` |
 | Lifecycle: the refresh timed on the wall clock (a refresh Doze held back goes at the next wake-up); on a lost flow the dialog is kept and, at the next authorisation of the service, refreshed with the new Contact, or released and made anew | RFC 4028 §10; RFC 3261 §12.2.1.1 | `timer`, `flowLost`, `resume`; `ServiceState.authorisations` | `PreEstablishedTest.afterAFlowLossTheSessionIsRefreshedOrMadeAnew`; S74, S79 |
 | A priority re-INVITE crossing the server's (491) is sent again after 2.1 to 4 s | RFC 3261 §14.1 | `McpttService.setPriority` | S85 |
-| **Not implemented:** ICE connectivity checks (the phone answers no STUN; the OpenMCX server records ICE as failed and uses the default addresses); protected calls over the MCPTT session other than the originated ad hoc call (a PCK in the Connect or the first-to-answer key re-INVITE: such calls are refused 'Not Accepted' or go on demand; a protected ad hoc call offered by re-INVITE is answered 488); steps 9 and 13 of §17.2.2.2.1; FD over the MCData session (TS 24.282 has none); MCVideo pre-established sessions (out of scope) | | | |
+| MCVideo session (only with `mcvideo.pre_established`): established, refreshed, modified, released; ambient viewing calls and ad hoc group calls (and their rejoin) by REFER, left by REFER `BYE`; the server's INFO releasing the call, its re-INVITE granting an ad hoc call's priority or offering an ad hoc call; an INVITE with Replaces naming the session; every other call on demand | TS 24.281 §8, §15.2.2, §22.2.2.2, §22.2.3.2, §22.2.4.2, §22.2.5.2, §6.2.5.2, §6.2.8.1.24; RFC 3891 | `McvideoPreSession` | `McvideoPreSessionTest` |
+| **Not implemented:** ICE connectivity checks (the phone answers no STUN; the OpenMCX server records ICE as failed and uses the default addresses); protected calls over the MCPTT session other than the originated ad hoc call (a PCK in the Connect or the first-to-answer key re-INVITE: such calls are refused 'Not Accepted' or go on demand; a protected ad hoc call offered by re-INVITE is answered 488); steps 9 and 13 of §17.2.2.2.1; FD over the MCData session (TS 24.282 has none) | | | |
 
 ## IP connectivity, enhanced status, message store (phase 4b)
 
@@ -403,7 +404,7 @@ Code in `core/…/mcdata/IpConnectivity.kt`, `EnhancedStatus.kt`, `MessageStore.
   a dialog in, so the OpenMCX server, answering for it, names the session's dialog; an announcing call this client
   sends over its own session gets the value in the REFER's 2xx, which the OpenMCX server sends once the target has
   answered; a Replaces naming the target's session replaces the call over it (S91 parts 3 and 4). A hold crossing the server's re-INVITE of the session is retried after 2.1 to 4 s (RFC 3261
-  §14.1); the remote change of a selected group is MCPTT only, judges step 1 c)
+  §14.1); the remote change of a selected group (MCPTT and MCVideo) judges step 1 c)
   from the affiliation status in the NOTIFY rather than by the PUBLISH's `<p-id>`, and a refused affiliation status
   subscription means no PUBLISH and the outcome "fail"; the out-of-call emergency state cancel (§12.1.1.5) has no UI button
   (debug command only); the step 1A check of manual forwarding (`<forwarding-other-list>`)

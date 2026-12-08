@@ -32,6 +32,7 @@ import org.openmcx.client.media.VideoFormat
 import org.openmcx.client.media.VideoRenderer
 import org.openmcx.client.sip.Headers
 import org.openmcx.client.sip.SipRequest
+import org.openmcx.client.sip.SipResponse
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** The core's answer to one of the client's requests: the status, a Warning text and an mcvideo-info body. */
@@ -45,7 +46,8 @@ internal data class VideoAnswer(val status: Int = 200, val warning: String? = nu
 internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: String = McvideoAuthorisationTest.profile(ALICE, rights),
                           private val priorities: Map<String, String> = mapOf("emergency" to "mcpttp.15", "imminent" to "mcpttp.14", "normal" to "mcpttp.4"),
                           private val groups: List<String> = emptyList(),
-                          var groupDocument: String = McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE))) {
+                          var groupDocument: String = McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE)),
+                          preEstablished: Boolean = false) {
     @Volatile var answer: (SipRequest) -> VideoAnswer = { VideoAnswer() }
     private val given = java.util.concurrent.ConcurrentHashMap<SipRequest, VideoAnswer>()
     private fun answerTo(request: SipRequest) = given.getOrPut(request) { answer(request) }
@@ -62,7 +64,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         }
     }
 
-    val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(groups), http, log = log, connector = { _, _ ->
+    val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(groups, preEstablished), http, log = log, connector = { _, _ ->
         FakeSipCore(statusFor = { r -> answerTo(r).status.takeIf { it != 200 } },
             headersFor = { r -> listOfNotNull(("Contact" to "<sip:session@127.0.0.1:5061;transport=tls>").takeIf { r.method == "INVITE" },
                 answerTo(r).warning?.let { "Warning" to "399 mcx.test \"$it\"" }) + answerTo(r).headers },
@@ -117,7 +119,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         return if (parts.isEmpty()) null else Multipart.encode(parts)
     }
 
-    private fun media(direction: String = "sendrecv") = LocalVideoMedia("127.0.0.1", 30000, 30002, 30004, 71, 72, 73, direction = direction)
+    fun media(direction: String = "sendrecv") = LocalVideoMedia("127.0.0.1", 30000, 30002, 30004, 71, 72, 73, direction = direction)
 
     /** A MESSAGE from the MCVideo server; returns the client's answer. */
     fun message(info: McvideoInfo): Int {
@@ -139,18 +141,22 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
     private var inDialog = 100
 
     /** A request (INFO, re-INVITE) in the dialog of the client's call [callId], with [info]; returns the final answer's status. */
-    fun inDialog(method: String, callId: String, info: McvideoInfo): Int {
+    fun inDialog(method: String, callId: String, info: McvideoInfo): Int = inDialog(method, callId,
+        listOfNotNull(Part("application/sdp", McvideoSdp.offer(media()).toByteArray()).takeIf { method == "INVITE" },
+            Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))).status
+
+    fun inDialog(method: String, callId: String, parts: List<Part>, reason: String? = null): SipResponse {
         val n = inDialog++
-        val parts = listOfNotNull(Part("application/sdp", McvideoSdp.offer(media()).toByteArray()).takeIf { method == "INVITE" },
-            Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))
-        val (type, body) = Multipart.encode(parts)
+        val (type, body) = if (parts.isEmpty()) null to ByteArray(0) else Multipart.encode(parts)
         val headers = Headers().add("Via", "SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bKin$n").add("Max-Forwards", "70")
             .add("From", "<sip:mcvideo@mcx.test>;tag=core").add("To", "<sip:alice@mcx.test>;tag=client").add("Call-ID", callId).add("CSeq", "$n $method")
-            .add("Contact", "<sip:session@127.0.0.1:5061;transport=tls>").add("Content-Type", type)
+            .add("Contact", "<sip:session@127.0.0.1:5061;transport=tls>")
+        type?.let { headers.add("Content-Type", it) }
+        reason?.let { headers.add("Reason", it) }
         if (method == "INFO") headers.add("Info-Package", "g.3gpp.mcvideo-info")
         core.answers.clear()
         core.send(SipRequest(method, core.contact(), headers, body))
-        while (true) core.answer().let { if (it.status >= 200) return it.status }
+        while (true) core.answer().let { if (it.status >= 200) return it }
     }
 
     fun stop() = client.stop()
@@ -161,7 +167,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         const val CAROL = "sip:carol.mcvideo@mcx.test"
         const val A = "sip:video-a@mcx.test"
 
-        fun config(groups: List<String> = emptyList()) = ClientConfig.parse("""{
+        fun config(groups: List<String> = emptyList(), preEstablished: Boolean = false) = ClientConfig.parse("""{
             "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
             "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                     "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -170,7 +176,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
             "mcptt": {"user_id": "sip:alice.mcptt@mcx.test", "psi": "sip:mcptt@mcx.test", "groups": [],
                       "answer_mode": "automatic", "session_expires": 1800, "manual_answer_timeout": 20,
                       "subscribe_configuration": false, "subscribe_group_documents": false},
-            "mcvideo": {"user_id": "$ALICE", "psi": "sip:mcvideo@mcx.test", "groups": [${groups.joinToString { "\"$it\"" }}]},
+            "mcvideo": {"user_id": "$ALICE", "psi": "sip:mcvideo@mcx.test", "groups": [${groups.joinToString { "\"$it\"" }}]${if (preEstablished) ", \"pre_established\": true" else ""}},
             "media": {"port_range": [20000, 20400], "amr_wb_mode": 2}}""")
 
         private val devices = object : VideoDevices {
