@@ -103,7 +103,6 @@ data class SdsSignalling(
             while (r.remaining > 0) {
                 val octet = r.u8()
                 val iei = if (octet shr 4 == Iei.DISPOSITION_HALF) Iei.DISPOSITION_HALF else octet
-                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
                 when (iei) {
                     Iei.IN_REPLY_TO -> inReplyTo = r.uuid()
                     Iei.APPLICATION_ID -> app = r.u8()
@@ -111,8 +110,9 @@ data class SdsSignalling(
                     Iei.EXTENDED_APPLICATION_ID -> ext = r.lengthValue()
                     Iei.SENDER -> sender = String(r.lengthValue())
                     Iei.USER_LOCATION, Iei.APPLICATION_METADATA -> r.lengthValue()
-                    else -> throw McdataCodecError("unknown IE 0x%02x in SDS SIGNALLING PAYLOAD".format(octet))
+                    else -> { r.skipUnknown(octet); continue }
                 }
+                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
             }
             return SdsSignalling(time, conversation, message, inReplyTo, app, disposition, ext, sender)
         }
@@ -157,7 +157,7 @@ data class DataPayload(val payloads: List<Payload>) {
                         payloads += Payload(value[0].toInt() and 0xff, value.copyOfRange(1, value.size))
                     }
                     Iei.PROTECTED_PAYLOAD -> throw McdataCodecError("protected payloads are not supported")
-                    else -> throw McdataCodecError("unknown IE 0x%02x in DATA PAYLOAD".format(iei))
+                    else -> r.skipUnknown(iei)
                 }
             }
             if (payloads.size != count) throw McdataCodecError("DATA PAYLOAD announces $count payloads, has ${payloads.size}")
@@ -199,13 +199,13 @@ data class SdsNotification(
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val iei = r.u8()
-                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
                 when (iei) {
                     Iei.APPLICATION_ID -> app = r.u8()
                     Iei.EXTENDED_APPLICATION_ID -> ext = r.lengthValue()
                     Iei.SENDER -> sender = String(r.lengthValue())
-                    else -> throw McdataCodecError("unknown IE 0x%02x in SDS NOTIFICATION".format(iei))
+                    else -> { r.skipUnknown(iei); continue }
                 }
+                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
             }
             return SdsNotification(type, time, conversation, message, app, ext, sender)
         }
@@ -257,5 +257,20 @@ internal class Reader(private val data: ByteArray) {
         val length = (u8() shl 8) or u8()
         need(length)
         return data.copyOfRange(pos, pos + length).also { pos += length }
+    }
+
+    /**
+     * Skips the IE of [iei], just read, which the message does not define (TS 24.282 §15.1.1 with TS 24.379 §I.2.2.7,
+     * §I.2.2.8: it is no error). An IEI other MCData messages define has its format there (TS 24.282 tables 15.1.2.1-1 to
+     * 15.1.13.1-1: '21' and '22' TV, '51' to '53' TLV-E); any other: bit 8 set, one octet; bits 7 to 4 set, TLV-E; else TLV.
+     */
+    fun skipUnknown(iei: Int) {
+        when {
+            iei and 0x80 != 0 -> Unit
+            iei == Iei.IN_REPLY_TO -> uuid()
+            iei == Iei.APPLICATION_ID -> u8()
+            iei and 0x78 == 0x78 || iei in 0x51..0x53 -> lengthValue()
+            else -> { val length = u8(); need(length); pos += length }
+        }
     }
 }

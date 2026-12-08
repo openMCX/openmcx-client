@@ -37,7 +37,6 @@ data class FdSignalling(
             while (r.remaining > 0) {
                 val octet = r.u8()
                 val ie = if (octet shr 4 in 9..10) octet shr 4 else octet
-                if (!seen.add(ie)) throw McdataCodecError("duplicate FD IE")
                 when (ie) {
                     9, 10 -> {
                         if (octet and 15 != 1) throw McdataCodecError("reserved FD half-octet value")
@@ -53,8 +52,10 @@ data class FdSignalling(
                     0x79 -> metadata = String(r.lengthValue(), Charsets.UTF_8)
                     0x51 -> sender = String(r.lengthValue(), Charsets.UTF_8)
                     0x7d, 0x7e, 0x53 -> r.lengthValue()
-                    else -> throw McdataCodecError("unsupported FD IE $ie")
+                    0x7a -> throw McdataCodecError("protected payloads are not supported")
+                    else -> { r.skipUnknown(octet); continue }
                 }
+                if (!seen.add(ie)) throw McdataCodecError("duplicate FD IE")
             }
             if (url.isNullOrBlank() && !mediaPlane) throw McdataCodecError("HTTP FD requires a FILEURL")
             return FdSignalling(time, conversation, message, url ?: "", metadata, completion, mandatory, app, sender, reply)
@@ -88,13 +89,13 @@ data class FdNotification(
             var sender: String? = null; var app: Int? = null; val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val ie = r.u8()
-                if (!seen.add(ie)) throw McdataCodecError("duplicate FD notification IE")
                 when (ie) {
                     0x22 -> app = r.u8()
                     0x51 -> sender = String(r.lengthValue(), Charsets.UTF_8)
                     0x7d -> r.lengthValue()
-                    else -> throw McdataCodecError("unsupported FD notification IE")
+                    else -> { r.skipUnknown(ie); continue }
                 }
+                if (!seen.add(ie)) throw McdataCodecError("duplicate FD notification IE")
             }
             return FdNotification(type, time, conversation, message, sender, app)
         }
@@ -111,11 +112,15 @@ data class FdNetworkNotification(val type: FdNetworkNotificationType, val time: 
         fun decode(data: ByteArray): FdNetworkNotification {
             val r = Reader(data); r.expectType(9)
             val type = FdNetworkNotificationType.of(r.u8()); val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
-            val app = if (r.remaining > 0) {
-                if (r.u8() != 0x22) throw McdataCodecError("unsupported FD network IE")
-                r.u8()
-            } else null
-            if (r.remaining != 0) throw McdataCodecError("duplicate FD network IE")
+            var app: Int? = null; val seen = mutableSetOf<Int>()
+            while (r.remaining > 0) {
+                val ie = r.u8()
+                when (ie) {
+                    0x22 -> app = r.u8()
+                    else -> { r.skipUnknown(ie); continue }
+                }
+                if (!seen.add(ie)) throw McdataCodecError("duplicate FD network IE")
+            }
             return FdNetworkNotification(type, time, conversation, message, app)
         }
     }
@@ -160,15 +165,15 @@ data class FdHttpTermination(
             while (r.remaining > 0) {
                 val octet = r.u8()
                 val ie = if (octet shr 4 in 0xc..0xd) octet shr 4 else octet
-                if (!seen.add(ie)) throw McdataCodecError("duplicate FD HTTP TERMINATION IE")
                 when (ie) {
                     0xc -> extension = when (octet and 15) { 1 -> true; 2 -> false; else -> throw McdataCodecError("reserved extension response") }
                     0xd -> release = when (octet and 15) { 1 -> true; 2 -> false; else -> throw McdataCodecError("reserved release response") }
                     0x22 -> app = r.u8()
                     0x78 -> { val v = r.lengthValue(); if (v.isNotEmpty() && v[0].toInt() == 4) url = String(v, 1, v.size - 1, Charsets.UTF_8) }
                     0x7d -> r.lengthValue()
-                    else -> throw McdataCodecError("unsupported FD HTTP TERMINATION IE")
+                    else -> { r.skipUnknown(octet); continue }
                 }
+                if (!seen.add(ie)) throw McdataCodecError("duplicate FD HTTP TERMINATION IE")
             }
             return FdHttpTermination(conversation, message, type, app, release, extension, url)
         }
