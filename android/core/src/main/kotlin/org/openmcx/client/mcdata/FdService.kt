@@ -61,6 +61,8 @@ interface FdPeer {
     suspend fun awaitAlias(): String? = aliasInUse()
     /** TS 24.282 §10.2.1.1 1) -> §11.1 (McdataTransmission.fd): throws when the file of [size] octets is not allowed. */
     suspend fun transmission(target: String, group: Boolean, size: Long) {}
+    /** TS 24.484 §10.4.2.1: the `<default-file-availability>` of the MCData service configuration, in seconds; null when absent. */
+    fun defaultFileAvailability(): Long? = null
 }
 
 /** [FdPeer] on the running [McxClient]. */
@@ -89,6 +91,7 @@ class ClientFdPeer(private val client: McxClient) : FdPeer {
     override fun aliasInUse() = client.aliasesOf(org.openmcx.client.body.McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     override suspend fun awaitAlias() = client.awaitAlias(org.openmcx.client.body.McService.MCDATA)
     override suspend fun transmission(target: String, group: Boolean, size: Long) = McdataTransmission.fd(client, target, group, size)
+    override fun defaultFileAvailability() = client.mcdataTxLimits?.defaultFileAvailability
 }
 
 /**
@@ -225,7 +228,10 @@ class FdService(
      * the record, SENT when the MCData server accepted the request and FAILED otherwise. [ids]: the conversation, the
      * message replied to and the application the file is for (§6.2.2.2 3), 5), 7)).
      */
-    suspend fun send(target: String, group: Boolean, file: File, metadata: FileMetadata, ids: MessageIds = MessageIds()): FdRecord {
+    suspend fun send(target: String, group: Boolean, file: File, about: FileMetadata, ids: MessageIds = MessageIds()): FdRecord {
+        // §6.2.2.2 11), §15.2.17: the file's availability, the service configuration's unless it has its own, and description.
+        val metadata = about.copy(description = about.description ?: about.name,
+            availableUntil = about.availableUntil ?: peer.defaultFileAvailability()?.takeIf { it > 0 }?.let { clock() + it })
         val size = file.length()
         if (!file.isFile || size != metadata.size) throw FdError("the staged file does not match its metadata")
         try {

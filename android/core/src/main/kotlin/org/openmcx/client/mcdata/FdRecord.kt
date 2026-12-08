@@ -63,6 +63,7 @@ data class FdRecord(
         group?.let { put("group", it) }
         put("name", metadata.name); put("type", metadata.mediaType); put("size", metadata.size)
         metadata.sha256?.let { put("sha256", it) }; metadata.availableUntil?.let { put("available_until", it) }
+        metadata.modified?.let { put("modified", it) }; metadata.description?.let { put("description", it) }
         url?.let { put("url", it) }; localPath?.let { put("local_path", it) }
         put("state", state.name); put("transferred", transferred); error?.let { put("error", it) }
         put("notifications", buildJsonObject { notifications.forEach { (k, v) -> put(k, v.name) } })
@@ -82,7 +83,7 @@ data class FdRecord(
             return FdRecord(
                 id = s("id")!!, conversationId = s("conversation_id")!!, direction = FdDirection.valueOf(s("direction")!!),
                 peer = s("peer")!!, group = s("group"),
-                metadata = FileMetadata(s("name")!!, s("type")!!, l("size")!!, s("sha256"), l("available_until")),
+                metadata = FileMetadata(s("name")!!, s("type")!!, l("size")!!, s("sha256"), l("available_until"), l("modified"), s("description")),
                 url = s("url"), localPath = s("local_path"), state = FdState.valueOf(s("state")!!),
                 transferred = l("transferred") ?: 0, error = s("error"),
                 notifications = (o["notifications"] as? JsonObject)?.mapValues { FdNotificationType.valueOf(it.value.jsonPrimitive.content) } ?: emptyMap(),

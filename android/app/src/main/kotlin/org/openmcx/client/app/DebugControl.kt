@@ -1099,11 +1099,13 @@ class DebugControl(private val context: Context) {
         }
     }
 
-    /** `fd-send [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
+    /** `fd-send [conversation=|reply=|app=|ext-app=] [description=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
     private suspend fun fdSend(words: List<String>, group: Boolean): Any {
         val service = fd()
         val args = words.toMutableList()
         val ids = McdataCommands.messageIds(args)
+        // TS 24.282 §15.2.17: the file-description
+        val description = args[0].takeIf { it.startsWith("description=") }?.also { args.removeAt(0) }?.removePrefix("description=")
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
         val name = args.getOrNull(2) ?: source.name
@@ -1112,7 +1114,8 @@ class DebugControl(private val context: Context) {
             AttachmentFiles.stage(AttachmentFiles.stagingDirectory(context), name,
                 args.getOrNull(3) ?: AttachmentFiles.mediaType(null, name), source.length(), it, limit)
         }
-        return fdJson(service.send(args[0], group, file, metadata, ids))
+        return fdJson(service.send(args[0], group, file,
+            metadata.copy(modified = source.lastModified() / 1000, description = description), ids))
     }
 
     private fun fdJson(r: FdRecord): JSONObject = JSONObject()
@@ -1122,6 +1125,7 @@ class DebugControl(private val context: Context) {
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
+        .put("available_until", r.metadata.availableUntil).put("modified", r.metadata.modified).put("description", r.metadata.description)
         .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
         .put("application_id", r.applicationId).put("extended_application_id", r.extendedApplicationId?.data)
 

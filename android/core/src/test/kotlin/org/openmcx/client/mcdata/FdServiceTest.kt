@@ -57,6 +57,8 @@ class FdServiceTest {
         override fun event(text: String) {}
         var alias: String? = null
         override fun aliasInUse() = alias
+        var availability: Long? = null
+        override fun defaultFileAvailability() = availability
         var refusal: String? = null
         override suspend fun transmission(target: String, group: Boolean, size: Long) { refusal?.let { throw SdsError(it) } }
     }
@@ -559,5 +561,20 @@ class FdServiceTest {
         fd.download(reply.toString())
         assertEquals(listOf(UUID.fromString(sent.id), reply), fd.threads.all().values.single().map { it.messageId })
         assertEquals(sent.id, fd.threads.all().values.single().last().inReplyTo.toString())
+    }
+
+    @Test fun theFdRequestDescribesTheFileAndHowLongItIsAvailable() = runTest {
+        val peer = FakePeer().apply { availability = 600 }
+        val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        // TS 24.282 §6.2.2.2 11), §15.2.17; TS 24.484 §10.4.2.1 <default-file-availability>.
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata.copy(modified = 1_780_000_000))
+        val offered = FileMetadata.parse(FdSignalling.decode(signalling(peer.sent.last())).metadata!!)
+        assertEquals(listOf<Any?>(1_780_000_000L, 1_790_000_600L, "photo.jpg"), listOf(offered.modified, offered.availableUntil, offered.description))
+        assertEquals(sent, FdRecord.fromJson(sent.toJson()))
+        peer.availability = null
+        fd.send("sip:bob@mcx.test", false, file, metadata.copy(description = "the gate"))
+        val plain = FileMetadata.parse(FdSignalling.decode(signalling(peer.sent.last())).metadata!!)
+        assertEquals(listOf<Any?>(null, null, "the gate"), listOf(plain.modified, plain.availableUntil, plain.description))
     }
 }
