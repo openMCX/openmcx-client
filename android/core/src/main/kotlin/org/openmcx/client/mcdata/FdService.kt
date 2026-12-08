@@ -63,6 +63,8 @@ interface FdPeer {
     suspend fun transmission(target: String, group: Boolean, size: Long) {}
     /** TS 24.484 §10.4.2.1: the `<default-file-availability>` of the MCData service configuration, in seconds; null when absent. */
     fun defaultFileAvailability(): Long? = null
+    /** TS 24.282 §10.2.2.1, §10.2.4.1 2)a): the `<MCDataContentServerURI>` of the MCData user profile; null when absent. */
+    fun contentServer(): String? = null
 }
 
 /** [FdPeer] on the running [McxClient]. */
@@ -91,6 +93,7 @@ class ClientFdPeer(private val client: McxClient) : FdPeer {
     override fun aliasInUse() = client.aliasesOf(org.openmcx.client.body.McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     override suspend fun awaitAlias() = client.awaitAlias(org.openmcx.client.body.McService.MCDATA)
     override suspend fun transmission(target: String, group: Boolean, size: Long) = McdataTransmission.fd(client, target, group, size)
+    override fun contentServer() = client.mcdataProfile?.contentServer
     override fun defaultFileAvailability() = client.mcdataTxLimits?.defaultFileAvailability
 }
 
@@ -177,8 +180,8 @@ class FdService(
 
     // Media storage function (§10.2.1.3, §10.2.2.1).
 
-    /** The absolute URI of the media storage function: provisioned, or discovered. */
-    suspend fun contentServer(group: String? = null): String = config.contentServer ?: discovered ?: discover(group)
+    /** The absolute URI of the media storage function: the MCData user profile's (§10.2.2.1), else provisioned, or discovered. */
+    suspend fun contentServer(group: String? = null): String = peer.contentServer()?.trimEnd('/') ?: config.contentServer ?: discovered ?: discover(group)
 
     /** Ask the MCData server for the media storage function's URI (msf-disc-req, §10.2.1.3.1). */
     suspend fun discover(group: String? = null): String = discoveryLock.withLock {

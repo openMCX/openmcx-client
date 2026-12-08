@@ -400,6 +400,9 @@ class McxClient(
      */
     @Volatile var mcdataLastGroup: String? = null
         internal set
+    /** TS 24.282 §24.2.2.1.1 p1: whether the MCData service configuration allows ad hoc group communications (null: not read). */
+    @Volatile var mcdataAdhocSupported: Boolean? = null
+        internal set
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
@@ -964,6 +967,7 @@ class McxClient(
                 if (service == "mcptt") mcpttAdhocSupported = ServiceConfig.adhocSupport(text)
                 if (service == "mcptt") mcpttFloorQueue = ServiceConfig.floorQueue(text)
                 serviceProtection = serviceProtection + (service to ServiceConfig.signallingProtection(text))
+                if (service == "mcdata") mcdataAdhocSupported = ServiceConfig.mcdataAdhocSupport(text)
                 if (service == "mcdata") mcdataTxLimits = runCatching { org.openmcx.client.mcdata.McdataTxLimits.parse(text) }
                     .onFailure { event("service configuration mcdata: <tx-and-rx-control>: ${it.message}") }.getOrNull()
                 ServiceConfig.resourcePriorities(text)

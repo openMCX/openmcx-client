@@ -187,6 +187,14 @@ object ServiceConfig {
         }
     }.getOrDefault(false)
 
+    /**
+     * TS 24.282 §24.2.2.1.1 p1 (TS 24.484 §10.4.2.1): <on-network>/<anyExt>/<adhoc-group-data-comn>/
+     * <allow-adhoc-group-data-comn-support> "true" in the MCData service configuration [text]; absent: not supported.
+     */
+    fun mcdataAdhocSupport(text: String): Boolean = Xml.parse(text).descendants("adhoc-group-data-comn").any { comn ->
+        comn.descendants("allow-adhoc-group-data-comn-support").any { it.text().trim() in setOf("true", "1") }
+    }
+
     private val levels = mapOf("emergency" to "emergency-resource-priority",
         "imminent" to "imminent-peril-resource-priority", "normal" to "normal-resource-priority")
 

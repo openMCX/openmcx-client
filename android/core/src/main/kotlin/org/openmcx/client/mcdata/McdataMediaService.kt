@@ -86,6 +86,8 @@ interface McdataMediaPeer {
     val profile: McdataProfile? get() = null
     /** The rules of [group]'s document as the GMS has it now; null when it cannot be read. */
     suspend fun groupRules(group: String): McdataGroupRules? = null
+    /** TS 24.282 §24.2.2.1.1 p1: whether the MCData service configuration allows ad hoc group communications; null: not read. */
+    val adhocSupported: Boolean? get() = null
     /** The identities a group document may name this user by (TS 24.481 §7.2.2). */
     val identities: List<String> get() = listOf(userId)
 }
@@ -169,6 +171,7 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
         else if (group) McdataTransmission.groupSds(client, target, size, mediaPlane, session)
     }
     override val profile get() = client.mcdataProfile
+    override val adhocSupported get() = client.mcdataAdhocSupported
     override suspend fun groupRules(group: String) =
         client.groupDocumentText(group)?.let { runCatching { McdataGroupRules.parse(it) }.getOrNull() }
     override val identities get() = McdataTransmission.identities(client)
@@ -432,6 +435,18 @@ class McdataMediaService(
     /** Throws when [reason], why a request is unauthorised ([McdataAuthorisation]), is not null: the user is told and nothing is sent. */
     private fun require(what: String, reason: String?) { if (reason != null) throw SdsError(unauthorised(what, reason)) }
 
+    /**
+     * TS 24.282 §24.2.2.1.1 p1: without the service configuration's <allow-adhoc-group-data-comn-support> "true" the user is
+     * told and no ad hoc group communication is started; a service configuration not read leaves it to the server.
+     */
+    private fun requireAdhoc(target: String) {
+        if (AdhocTarget.of(target) == null || peer.adhocSupported != false) return
+        val text = "ad hoc group communications are not supported by the MCData service configuration (allow-adhoc-group-data-comn-support)"
+        lastRefusal = text
+        event(text)
+        throw SdsError(text)
+    }
+
     /** TS 24.282 §6.2.8.1.8 (group) and §6.2.8.3.1.1 (one-to-one): only an authorised priority communication is asked for. */
     private fun authorisePriority(target: String, group: Boolean, emergency: Boolean, imminent: Boolean) {
         if (group && (emergency || imminent)) require(if (emergency) "emergency group communication" else "imminent peril group communication",
@@ -632,6 +647,7 @@ class McdataMediaService(
                                conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false,
                                payloadType: Int = PayloadType.TEXT, applicationId: Int? = null, extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // TS 24.282 §9.2.3.2.3 with §11.1: the group document's rules (checked already when the SDS service chose the plane).
+        requireAdhoc(target)
         if (!checked) peer.transmission("sds", target, group, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
         val c = outgoing("sds", target, group, conversationId)
         add(c)
@@ -665,6 +681,7 @@ class McdataMediaService(
         val adhoc = AdhocTarget.of(target) != null
         if (priority != "normal" && adhoc) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
+        requireAdhoc(target)
         if (alert && !emergency) throw SdsError("an emergency alert goes with an emergency communication")
         // TS 24.282 §9.2.4.2.3 8)a), a1) with §11.1: the group document allows SDS sessions on the group.
         if (group) peer.transmission("sds", target, true, 0, mediaPlane = true, session = true)
@@ -1131,6 +1148,7 @@ class McdataMediaService(
         suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) = this@McdataMediaService.transmit(c, what, send)
         fun authorisePriority(target: String, group: Boolean, emergency: Boolean, imminent: Boolean) =
             this@McdataMediaService.authorisePriority(target, group, emergency, imminent)
+        fun requireAdhoc(target: String) = this@McdataMediaService.requireAdhoc(target)
         fun nextId() = ids.incrementAndGet()
         fun released(c: MediaCommunication, why: String) = this@McdataMediaService.released(c, why)
         fun fail(c: MediaCommunication, why: String, state: String = "failed") = this@McdataMediaService.fail(c, why, state)

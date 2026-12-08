@@ -74,6 +74,7 @@ class McdataMediaServiceTest {
         override var protection: McdataProtection? = null
         override var userId = alice
         override var profile: McdataProfile? = null
+        override var adhocSupported: Boolean? = null
         /** The responses to the first INVITEs, before [status]. */
         val refusals = java.util.ArrayDeque<SipResponse>()
         override val clientId = "urn:uuid:1"
@@ -699,6 +700,27 @@ class McdataMediaServiceTest {
         client.mcdataProfile = McdataProfile(targets = mapOf(McdataProfile.GROUP_ALERT to McdataProfile.Target("DedicatedGroup", "sip:a@mcx.test")))
         assertEquals("sip:a@mcx.test", alerts.alertTarget(null))
         assertEquals("sip:b@mcx.test", alerts.alertTarget("sip:b@mcx.test"))
+    }
+
+    /** TS 24.282 §24.2.2.1.1 p1 (D26): no ad hoc group communication the service configuration does not allow. */
+    @Test fun anAdhocCommunicationNeedsTheServiceConfiguration() = runBlocking {
+        fun document(ext: String) = "<service-configuration-info xmlns=\"urn:3gpp:ns:mcdataServiceConfig:1.0\"><service-configuration-params domain=\"mcx.test\">" +
+            "<on-network><anyExt>$ext</anyExt></on-network></service-configuration-params></service-configuration-info>"
+        fun support(value: String) = org.openmcx.client.documents.ServiceConfig.mcdataAdhocSupport(document(
+            "<adhoc-group-data-comn><allow-adhoc-group-data-comn-support>$value</allow-adhoc-group-data-comn-support></adhoc-group-data-comn>"))
+        assertTrue(support("true")); assertFalse(support("false"))
+        assertFalse(org.openmcx.client.documents.ServiceConfig.mcdataAdhocSupport(document("")))
+        val server = FakeServer()
+        val (_, media) = services(server)
+        server.adhocSupported = false
+        val target = "adhoc=$bob"
+        assertTrue(runCatching { media.openSession(target, group = false) }.exceptionOrNull() is SdsError)
+        assertTrue(runCatching { media.sendStandalone(target, "x", group = false) }.exceptionOrNull() is SdsError)
+        assertTrue(runCatching { media.sendFile(target, group = false, name = "a", contents = ByteArray(4)) }.exceptionOrNull() is SdsError)
+        assertTrue(server.invites.isEmpty() && media.communications.value.isEmpty())
+        server.adhocSupported = null
+        media.openSession(target, group = false)
+        assertEquals(1, server.invites.size)
     }
 
     private val locationType = "application/vnd.3gpp.mcdata-location-info+xml"
