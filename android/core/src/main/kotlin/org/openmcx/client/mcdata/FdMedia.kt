@@ -34,14 +34,15 @@ internal object FdMedia {
      * 8)a0), 9)c)-d)).
      */
     suspend fun send(service: McdataMediaService, target: String, group: Boolean, name: String, contents: ByteArray, type: String,
-                     mandatory: Boolean, completion: Boolean, priority: String): MediaCommunication {
+                     mandatory: Boolean, completion: Boolean, priority: String, ids: MessageIds = MessageIds()): MediaCommunication {
         val s = service.internals
         val emergency = priority == "emergency"; val imminent = priority == "imminent"
         if (priority != "normal" && AdhocTarget.of(target) != null) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
         // TS 24.282 §10.2.5.2.3 9)a), a1) and §11.1 2), 4), 6): the service configuration and the group document allow it.
         s.peer.transmission("fd", target, group, contents.size.toLong())
-        val c = service.outgoing("fd", target, group)
+        val c = service.outgoing("fd", target, group, ids.conversation())
+        c.applicationId = ids.applicationId; c.extendedApplicationId = ids.extendedApplicationId
         c.emergency = emergency; c.imminentPeril = imminent
         s.add(c)
         var local = s.protect(c, s.localMedia("sendonly", acceptTypes = listOf(McdataService.SIGNALLING)), target, group)
@@ -51,8 +52,10 @@ internal object FdMedia {
         val selector = FileMetadata(name, type, transferred.size.toLong(), sha).encode().removePrefix("file-selector:")
         local = local.copy(fileSelector = selector, fileTransferId = org.openmcx.client.msrp.MsrpMessage.newIdent(16),
             fileDate = "creation:\"${date.format(Instant.ofEpochSecond(s.clock()))}\"", fileDescription = name)
-        val signalling = FdSignalling(s.clock(), UUID.randomUUID(), UUID.randomUUID(), "", completionRequested = completion,
-            mandatoryDownload = mandatory)
+        // TS 24.282 §6.2.2.3 3), 5), 7): the conversation, the message replied to, the application the file is for.
+        val signalling = FdSignalling(s.clock(), c.conversationId, UUID.randomUUID(), "", completionRequested = completion,
+            mandatoryDownload = mandatory, applicationId = ids.applicationId, inReplyTo = ids.inReplyTo,
+            extendedApplicationId = ids.extendedApplicationId)
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
         c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha

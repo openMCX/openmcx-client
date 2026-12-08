@@ -218,9 +218,10 @@ class FdService(
 
     /**
      * Upload [file] and send its FD request to [target], a user or (with [group]) a group. Returns
-     * the record, SENT when the MCData server accepted the request and FAILED otherwise.
+     * the record, SENT when the MCData server accepted the request and FAILED otherwise. [ids]: the conversation, the
+     * message replied to and the application the file is for (§6.2.2.2 3), 5), 7)).
      */
-    suspend fun send(target: String, group: Boolean, file: File, metadata: FileMetadata): FdRecord {
+    suspend fun send(target: String, group: Boolean, file: File, metadata: FileMetadata, ids: MessageIds = MessageIds()): FdRecord {
         val size = file.length()
         if (!file.isFile || size != metadata.size) throw FdError("the staged file does not match its metadata")
         try {
@@ -233,8 +234,9 @@ class FdService(
             peer.transmission(target, group, size)
         } catch (e: IllegalArgumentException) { throw FdError(e.message ?: "file not allowed") }
         catch (e: SdsError) { throw FdError(e.message ?: "file not allowed") }
-        val record = FdRecord(UUID.randomUUID().toString(), UUID.randomUUID().toString(), FdDirection.OUTGOING, target,
-            if (group) target else null, metadata, localPath = file.path, state = FdState.STAGED, completionRequested = true)
+        val record = FdRecord(UUID.randomUUID().toString(), ids.conversation().toString(), FdDirection.OUTGOING, target,
+            if (group) target else null, metadata, localPath = file.path, state = FdState.STAGED, completionRequested = true,
+            applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId, inReplyTo = ids.inReplyTo?.toString())
         add(record)
         var sealed: File? = null
         return try {
@@ -269,7 +271,8 @@ class FdService(
             if (!trusted(url, base)) throw FdError("upload answered with an untrusted file URL")
             update(record.id) { it.copy(state = FdState.SENDING, url = url, transferred = size) }
             val signalling = FdSignalling(clock(), UUID.fromString(record.conversationId), UUID.fromString(record.id), url,
-                described.encode(), completionRequested = true)
+                described.encode(), completionRequested = true, applicationId = ids.applicationId, inReplyTo = ids.inReplyTo,
+                extendedApplicationId = ids.extendedApplicationId)
             // TS 24.282 §10.2.4.2.1 1)b)ii) (§22): the functional alias in use, while active; the client ID (as Linux).
             // An alias chosen while its activation is awaited is waited for (TS 37.579-7 6.2.14 step 2).
             val alias = peer.awaitAlias()
@@ -392,7 +395,9 @@ class FdService(
         }
         if (type == TerminationType.EXTENSION_RESPONSE && accept == null) throw FdError("accept or reject the extension")
         val own = !record.incoming
-        val message = FdHttpTermination(UUID.fromString(record.conversationId), UUID.fromString(record.id), type,
+        // §6.2.2.4 3): the application the distribution is for.
+        val message = FdHttpTermination(UUID.fromString(record.conversationId), UUID.fromString(record.id), type, record.applicationId,
+            extendedApplicationId = record.extendedApplicationId,
             extensionAccepted = if (type == TerminationType.EXTENSION_RESPONSE) accept else null, fileUrl = record.url)
         val info = McdataInfo(
             requestType = if (own) (if (record.group != null) "group-fd" else "one-to-one-fd") else null,
@@ -419,10 +424,16 @@ class FdService(
     /**
      * The server's FD HTTP TERMINATION: the answer to a release (§6.3.6.1), a transmission stopped by policy
      * (§13.2.3.3.4), the intent to release (§13.2.4.5.2.1, with the controller PSI for an extension request) and the
-     * answer to an extension request (§13.2.4.5.2.3).
+     * answer to an extension request (§13.2.4.5.2.3). [reason]: the Reason header field it came with.
      */
-    private fun termination(info: McdataInfo?, message: FdHttpTermination) {
+    private fun termination(info: McdataInfo?, message: FdHttpTermination, reason: String?) {
         val id = message.messageId.toString()
+        // §13.2.2.3.2.1.2 3): given to the application it names, else to the user.
+        val application = applicationName(message.applicationId, message.extendedApplicationId)
+        // §13.2.3.3.2.1 3): a stopped transmission is the one with this conversation, message and FILE URL together; the
+        // other messages name the distribution by its Message ID.
+        val record = record(id)?.takeIf { message.type != TerminationType.TRANSMISSION_STOPPED ||
+            (it.conversationId == message.conversationId.toString() && it.url == message.fileUrl) }
         val state = when (message.type) {
             TerminationType.RESPONSE -> if (message.releaseSucceeded == true) "terminated" else "termination failed"
             TerminationType.TRANSMISSION_STOPPED -> "stopped"
@@ -431,8 +442,9 @@ class FdService(
             TerminationType.EXTENSION_REQUEST -> "extension requested"
             else -> message.type.name.lowercase()
         }
-        event("FD $id: $state")
-        update(id) { it.copy(release = state, controllerPsi = info?.controllerPsi ?: it.controllerPsi) }
+        event("FD $id: $state, for ${application ?: "the user"}${reason?.let { " ($it)" } ?: ""}${if (record == null) " (unknown file)" else ""}")
+        if (record == null) return
+        update(id) { it.copy(release = state, releaseReason = reason ?: it.releaseReason, controllerPsi = info?.controllerPsi ?: it.controllerPsi) }
     }
 
     /** An FD NOTIFICATION to the originator (§12.2.1.1). */
@@ -472,10 +484,10 @@ class FdService(
                 return 606 to listOf("Warning" to McdataProtection.WARNING_136)
             }
         }
-        return receiveParts(parts, info) to emptyList()
+        return receiveParts(parts, info, request.headers["Reason"]) to emptyList()
     }
 
-    private fun receiveParts(parts: List<Part>, info: McdataInfo?): Int {
+    private fun receiveParts(parts: List<Part>, info: McdataInfo?, reason: String?): Int {
         if (info?.requestType == "msf-disc-res") {
             val uri = info.controllerPsi ?: return 400
             discovery?.complete(uri) ?: event("unsolicited discovery answer")
@@ -488,7 +500,7 @@ class FdService(
                 FD_SIGNALLING -> offer(info ?: return 400, FdSignalling.decode(part.content))
                 FD_NOTIFICATION -> notification(info, FdNotification.decode(part.content))
                 FD_NETWORK_NOTIFICATION -> networkNotification(FdNetworkNotification.decode(part.content))
-                FdHttpTermination.MESSAGE_TYPE -> termination(info, FdHttpTermination.decode(part.content))
+                FdHttpTermination.MESSAGE_TYPE -> termination(info, FdHttpTermination.decode(part.content), reason)
                 else -> event("ignored FD message type ${MessageType.of(part.content)}")
             }
         } catch (e: McdataCodecError) {
@@ -517,7 +529,7 @@ class FdService(
         val record = FdRecord(id, signalling.conversationId.toString(), FdDirection.INCOMING, sender, info.callingGroupId, metadata,
             url = signalling.fileUrl, state = FdState.OFFERED, completionRequested = signalling.completionRequested,
             mandatory = signalling.mandatoryDownload, applicationId = signalling.applicationId,
-            extendedApplicationId = signalling.extendedApplicationId)
+            extendedApplicationId = signalling.extendedApplicationId, inReplyTo = signalling.inReplyTo?.toString())
         add(record)
         event("offered ${metadata.name} (${metadata.size} bytes) by $sender${record.group?.let { " on $it" } ?: ""}${application?.let { ", for $it" } ?: ""}")
         // §10.2.1.2.2 5)a), 6)a), §10.2.1.2.3 2)a), 2A)a): a file for an application is not the user's.

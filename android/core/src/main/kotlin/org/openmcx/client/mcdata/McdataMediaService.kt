@@ -932,8 +932,9 @@ class McdataMediaService(
 
     /** TS 24.282 §10.2.5.2.3: send [contents] as the file [name] over the media plane. */
     suspend fun sendFile(target: String, group: Boolean, name: String, contents: ByteArray, type: String = "application/octet-stream",
-                         mandatory: Boolean = false, completion: Boolean = false, priority: String = "normal"): MediaCommunication =
-        FdMedia.send(this, target, group, name, contents, type, mandatory, completion, priority)
+                         mandatory: Boolean = false, completion: Boolean = false, priority: String = "normal",
+                         ids: MessageIds = MessageIds()): MediaCommunication =
+        FdMedia.send(this, target, group, name, contents, type, mandatory, completion, priority, ids)
 
     /** TS 24.282 §10.2.5.2.4 7)b)-d): the user's decision ("accept", "decline", "defer") on the offered file [id] (the latest). */
     fun answerFile(decision: String, id: Int? = null): Boolean {

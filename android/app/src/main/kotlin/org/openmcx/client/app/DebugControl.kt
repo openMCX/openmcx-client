@@ -20,6 +20,7 @@ import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.FdPolicy
 import org.openmcx.client.mcdata.FdRecord
 import org.openmcx.client.mcdata.FdService
+import org.openmcx.client.mcdata.MessageIds
 import org.openmcx.client.mcptt.Call
 import org.openmcx.client.mcptt.Commencement
 import org.openmcx.client.mcptt.FloorState
@@ -390,7 +391,7 @@ class DebugControl(private val context: Context) {
         "sds-session" -> sdsSession(args)
         // §6.2.8: sds-session-priority emergency|imminent on|off (a re-INVITE in the open session)
         "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off"))
-        // §10.2.5.2.3: fd-media <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
+        // §10.2.5.2.3: fd-media [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
         "fd-media" -> fdMedia(args)
         // §10.2.5.2.4 7): fd-media-answer accept|decline|defer [<id>]; fd-media-policy ask|accept|decline
         "fd-media-answer" -> media().answerFile(args[0], args.getOrNull(1)?.toInt())
@@ -930,7 +931,9 @@ class DebugControl(private val context: Context) {
         }
     }
 
-    private suspend fun fdMedia(args: List<String>): Any {
+    private suspend fun fdMedia(words: List<String>): Any {
+        val args = words.toMutableList()
+        val ids = messageIds(args)
         val (target, group) = mediaTarget(args[0])
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
@@ -938,7 +941,7 @@ class DebugControl(private val context: Context) {
         val name = option("name") ?: source.name
         val priority = when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }
         return mediaJson(media().sendFile(target, group, name, source.readBytes(), option("type") ?: AttachmentFiles.mediaType(null, name),
-            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority))
+            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority, ids = ids))
     }
 
     private fun mediaJson(c: org.openmcx.client.mcdata.MediaCommunication): JSONObject = JSONObject()
@@ -1074,9 +1077,36 @@ class DebugControl(private val context: Context) {
 
     private fun fd(): FdService = Engine.fd ?: throw IllegalStateException("MCData not provisioned")
 
-    /** `fd-send <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
-    private suspend fun fdSend(args: List<String>, group: Boolean): Any {
+    /**
+     * The options of a message or file before its target, taken off [words]: `conversation=<id>`, `reply=<message ID>` (and
+     * its conversation, TS 24.282 §6.2.2.1 3)-5), when this phone has the message), `app=<n>`, `ext-app=<id>` (7)).
+     */
+    internal fun messageIds(words: MutableList<String>): MessageIds {
+        var ids = MessageIds()
+        while (words.isNotEmpty()) {
+            val value = words[0].substringAfter('=', "")
+            ids = when (words[0].substringBefore('=', "")) {
+                "conversation" -> ids.copy(conversationId = java.util.UUID.fromString(value))
+                "reply" -> java.util.UUID.fromString(value).let { id -> ids.copy(inReplyTo = id, conversationId = ids.conversationId ?: conversationOf(id)) }
+                "app" -> ids.copy(applicationId = value.toInt())
+                "ext-app" -> ids.copy(extendedApplicationId = org.openmcx.client.mcdata.ExtendedApplicationId.of(value))
+                else -> return ids
+            }
+            words.removeAt(0)
+        }
+        return ids
+    }
+
+    private fun conversationOf(message: java.util.UUID): java.util.UUID? =
+        Engine.mcdata?.inbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.mcdata?.outbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.fd?.record(message.toString())?.let { java.util.UUID.fromString(it.conversationId) }
+
+    /** `fd-send [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
+    private suspend fun fdSend(words: List<String>, group: Boolean): Any {
         val service = fd()
+        val args = words.toMutableList()
+        val ids = messageIds(args)
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
         val name = args.getOrNull(2) ?: source.name
@@ -1085,7 +1115,7 @@ class DebugControl(private val context: Context) {
             AttachmentFiles.stage(AttachmentFiles.stagingDirectory(context), name,
                 args.getOrNull(3) ?: AttachmentFiles.mediaType(null, name), source.length(), it, limit)
         }
-        return fdJson(service.send(args[0], group, file, metadata))
+        return fdJson(service.send(args[0], group, file, metadata, ids))
     }
 
     private fun fdJson(r: FdRecord): JSONObject = JSONObject()
@@ -1095,6 +1125,7 @@ class DebugControl(private val context: Context) {
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
+        .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
         .put("application_id", r.applicationId).put("extended_application_id", r.extendedApplicationId?.data)
 
     private fun annexG(call: Call): Any {

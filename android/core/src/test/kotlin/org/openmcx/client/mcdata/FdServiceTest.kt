@@ -511,4 +511,36 @@ class FdServiceTest {
         }
         assertTrue(shown.isEmpty())
     }
+
+    @Test fun anFdRequestCarriesItsConversationReplyAndApplication() = runTest {
+        val peer = FakePeer(); val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        val ids = MessageIds(UUID.randomUUID(), UUID.randomUUID(), 7, ExtendedApplicationId.of("map"))
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata, ids)
+        // TS 24.282 §6.2.2.2 3), 5), 7).
+        val request = FdSignalling.decode(signalling(peer.sent.single()))
+        assertEquals(ids, MessageIds(request.conversationId, request.inReplyTo, request.applicationId, request.extendedApplicationId))
+        assertEquals(sent, FdRecord.fromJson(sent.toJson()))
+        // §6.2.2.4 3): its release names the application too.
+        fd.terminate(sent.id, "cancel")
+        val termination = FdHttpTermination.decode(signalling(peer.sent.last()))
+        assertEquals(ids.conversationId, termination.conversationId)
+        assertEquals(ids.applicationId to ids.extendedApplicationId, termination.applicationId to termination.extendedApplicationId)
+    }
+
+    @Test fun aStoppedTransmissionIsFoundByConversationMessageAndUrlTogether() = runTest {
+        val peer = FakePeer(); val fd = service(backgroundScope, peer, FakeFiles())
+        val (file, metadata) = staged()
+        val sent = fd.send("sip:bob@mcx.test", false, file, metadata)
+        suspend fun stopped(conversation: String, url: String?) = fd.receive(request(listOf(Part(McdataService.SIGNALLING, FdHttpTermination(
+            UUID.fromString(conversation), UUID.fromString(sent.id), TerminationType.TRANSMISSION_STOPPED, fileUrl = url).encode())))
+            .also { it.headers.add("Reason", "SIP;cause=200;text=\"quota\"") })
+        // TS 24.282 §13.2.3.3.2.1 3).
+        stopped(UUID.randomUUID().toString(), sent.url)
+        stopped(sent.conversationId, sent.url + "x")
+        assertNull(fd.record(sent.id)!!.release)
+        stopped(sent.conversationId, sent.url)
+        assertEquals("stopped", fd.record(sent.id)!!.release)
+        assertEquals("SIP;cause=200;text=\"quota\"", fd.record(sent.id)!!.releaseReason)
+    }
 }

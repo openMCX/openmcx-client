@@ -47,6 +47,10 @@ data class FdRecord(
     /** TS 24.282 §13.2.4.5.2.1: the controlling function's PSI, for an extension request (§13.2.4.5.2.2 3)a)). */
     val controllerPsi: String? = null,
     val extendedApplicationId: ExtendedApplicationId? = null,
+    /** TS 24.282 §6.2.2.2 5): the Message ID of the message the file is in reply to. */
+    val inReplyTo: String? = null,
+    /** TS 24.282 §13.2.3.3.2.1 3): the reason the server gave with the release. */
+    val releaseReason: String? = null,
 ) {
     /** TS 24.282 §10.2.1.2.2 5), 6): a file for an application, not for the user. */
     val forApplication get() = applicationId != null || extendedApplicationId != null
@@ -65,6 +69,7 @@ data class FdRecord(
         put("completion_requested", completionRequested); put("mandatory", mandatory)
         applicationId?.let { put("application_id", it) }
         extendedApplicationId?.let { put("extended_application_id", it.data); put("extended_application_type", it.type) }
+        inReplyTo?.let { put("in_reply_to", it) }; releaseReason?.let { put("release_reason", it) }
         put("accepted", accepted); put("at", at)
         release?.let { put("release", it) }; controllerPsi?.let { put("controller_psi", it) }
     }
@@ -86,6 +91,7 @@ data class FdRecord(
                 release = s("release"), controllerPsi = s("controller_psi"),
                 extendedApplicationId = s("extended_application_id")?.let {
                     ExtendedApplicationId(l("extended_application_type")?.toInt() ?: ExtendedApplicationId.TEXT, it) },
+                inReplyTo = s("in_reply_to"), releaseReason = s("release_reason"),
             )
         }
     }

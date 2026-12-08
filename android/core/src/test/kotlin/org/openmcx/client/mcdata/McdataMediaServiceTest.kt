@@ -760,4 +760,15 @@ class McdataMediaServiceTest {
         waitFor("COMPLETED") { server.fdMessages.isNotEmpty() }
         assertEquals(7, FdNotification.decode(server.fdMessages.single().first { it.mediaType == McdataService.SIGNALLING }.content).applicationId)
     }
+
+    /** TS 24.282 §6.2.2.3 3), 5), 7): the conversation, the message replied to and the application of a media plane file. */
+    @Test fun aMediaPlaneFileCarriesItsConversationReplyAndApplication() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        val ids = MessageIds(UUID.randomUUID(), UUID.randomUUID(), 7, ExtendedApplicationId.of("urn:app:map"))
+        val c = media.sendFile(bob, group = false, name = "a.bin", contents = ByteArray(10), ids = ids)
+        val s = FdSignalling.decode(server.invites.single().first.first { it.mediaType == McdataService.SIGNALLING }.content, mediaPlane = true)
+        assertEquals(ids, MessageIds(s.conversationId, s.inReplyTo, s.applicationId, s.extendedApplicationId))
+        assertEquals(ids.conversationId, c.conversationId)
+    }
 }
