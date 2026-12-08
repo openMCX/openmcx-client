@@ -811,9 +811,8 @@ class McdataMediaService(
             info.imminentPeril?.let { c.imminentPeril = it }
             if (info.emergency == true) c.imminentPeril = false
         } else {
-            val emergency = info.emergency == true
-            priority.privateReceived(emergency, info.alert, info.callingUserId)
-            c.emergency = emergency
+            // §6.2.8.4.2 1), 2): <emergency-ind> "true" or "false"; without one the priority stays as it is.
+            info.emergency?.let { priority.privateReceived(it, info.alert, info.callingUserId); c.emergency = it }
         }
         event("communication ${c.id}: priority from the server: emergency ${c.emergency}, imminent peril ${c.imminentPeril}, ${priority.states.names()}")
         changed(c)

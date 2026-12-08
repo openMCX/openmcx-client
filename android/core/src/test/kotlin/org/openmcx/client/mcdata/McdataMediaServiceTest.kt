@@ -678,4 +678,25 @@ class McdataMediaServiceTest {
             media.close()
         }
     }
+
+    /** TS 24.282 §6.2.8.4.2: a re-INVITE without <emergency-ind> changes nothing; "false" ends the emergency. */
+    @Test fun aOneToOneReinviteWithoutEmergencyIndKeepsTheEmergency() = runBlocking {
+        val (_, media) = services(FakeServer())
+        val e = PassiveEndpoint().also { endpoints += it }
+        val request = invite(e, "one-to-one-sds-session")
+        media.handle(Answer(request))
+        waitFor("open") { media.session != null }
+        val base = McdataInfo(requestType = "one-to-one-sds-session", callingUserId = bob)
+        suspend fun reinvite(info: McdataInfo) { assertTrue(media.handle(Answer(groupReinvite(request, info)))) }
+        reinvite(base.copy(emergency = true, alert = true))
+        val emergency = media.priority.states
+        assertEquals(2, emergency.mdepp)
+        assertEquals(bob, emergency.privateAlertOriginator)
+        reinvite(base)
+        assertTrue(media.session!!.emergency)
+        assertEquals(emergency, media.priority.states)
+        reinvite(base.copy(emergency = false))
+        assertFalse(media.session!!.emergency)
+        assertEquals(1, media.priority.states.mdepp)
+    }
 }
