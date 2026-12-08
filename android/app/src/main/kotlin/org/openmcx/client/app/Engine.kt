@@ -275,7 +275,7 @@ object Engine {
                 override fun changed(communication: org.openmcx.client.mcdata.MediaCommunication) {
                     if (communication.kind == "fd" && !communication.outgoing && communication.state == "offered")
                         log.add("file ${communication.fileName} offered by ${communication.peer} over the media plane")
-                    if (communication.kind == "fd" && communication.state in setOf("received", "delivered"))
+                    if (communication.kind == "fd" && communication.state in setOf("received", "delivered") && (communication.outgoing || !communication.forApplication))
                         store.put(HistoryEntry("file", "media-${communication.startedAt}-${communication.id}", if (communication.outgoing) "out" else "in",
                             communication.peer ?: communication.group, communication.group, "${communication.fileName} (media plane)", System.currentTimeMillis()))
                 }
@@ -296,6 +296,7 @@ object Engine {
             c.handlers.add(0, media)
             val files = FdService(scope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
                 AttachmentFiles.fdDirectory(context), AttachmentStore(context))
+            files.applications = service.applications
             files.onOffer = { record ->
                 store.put(fileEntry(record))
                 notify.attachment(record)

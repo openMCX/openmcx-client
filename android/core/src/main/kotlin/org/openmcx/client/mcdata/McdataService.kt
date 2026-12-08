@@ -61,7 +61,11 @@ data class ReceivedSds(
     val authenticated: Boolean = false,
     /** Where it came: "signalling" (SIP MESSAGE), "media" (standalone SDS over MSRP) or "session" (an SDS session). */
     val plane: String = "signalling",
+    /** §9.2.1.2 7), 8): the application the message is for; neither: the user. */
+    val applicationId: Int? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
+    val forApplication get() = applicationId != null || extendedApplicationId != null
     @Volatile var displayed = false
     @Volatile var notified: DispositionNotification? = null
     internal var tdu1: Job? = null
@@ -72,6 +76,8 @@ data class ReceivedSds(
 
 interface SdsListener {
     fun received(message: ReceivedSds) {}
+    /** A message for one of the phone's applications (TS 24.282 §9.2.1.2 7)d), 8)d)): not shown to the user. */
+    fun forApplication(message: ReceivedSds) {}
     fun notification(message: SentSds, from: String, type: DispositionNotification) {}
 }
 
@@ -99,6 +105,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     var accept: (suspend (ReceivedSds) -> Boolean)? = null
     /** The media plane (TS 24.282 §9.2.3, §9.2.4): standalone SDS above the signalling-plane limit, SDS sessions. */
     var media: McdataMediaService? = null
+    /** The applications messages and files may be for (§9.2.1.2 7), 8)). */
+    val applications = McdataApplications(config.applications, config.extendedApplications)
 
     private fun event(text: String) = client.event("mcdata: $text")
     private fun now() = System.currentTimeMillis() / 1000
@@ -123,7 +131,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
      */
     suspend fun send(target: String, text: String, group: Boolean, disposition: DispositionRequest? = null,
                      conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, toAlias: Boolean = false,
-                     calledAlias: String? = null, payloadType: Int = PayloadType.TEXT): SentSds {
+                     calledAlias: String? = null, payloadType: Int = PayloadType.TEXT, applicationId: Int? = null,
+                     extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // §9.2.2.2.1 step 3A: an ad hoc group, written adhoc=... (Adhoc.kt).
         AdhocTarget.of(target)?.let { return sendAdhoc(it, text, disposition, conversationId) }
         // §15.2.13: the payload content type, TEXT unless another is asked for (ENHANCED STATUS, §14.2.1.1).
@@ -150,7 +159,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             return media.sendStandalone(if (toAlias) AliasTarget.PREFIX + target else target, text, group, disposition, conversationId, inReplyTo,
                 checked = true)
         }
-        val signalling = SdsSignalling(now(), conversationId, UUID.randomUUID(), inReplyTo, disposition = disposition)
+        // §6.2.2.1 7): the application the message is for, when it is for one.
+        val signalling = SdsSignalling(now(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)
         // §9.2.2.2.1 steps 2b ii and 3b v: an alias presented only while it is active for this user, and a one-to-one
         // SDS to an alias (<call-to-functional-alias-ind>), or to the MCData ID the server selected for it.
         val presented = client.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
@@ -175,7 +185,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             val selected = redirect?.requestUri ?: throw SdsError("functional alias redirect without an MCData ID", 300)
             event("SDS to functional alias $target: sent to $selected")
             return send(selected, text, false, disposition, conversationId, inReplyTo, calledAlias = redirect.calledFunctionalAlias ?: target,
-                payloadType = payloadType)
+                payloadType = payloadType, applicationId = applicationId, extendedApplicationId = extendedApplicationId)
         }
         if (!response.isSuccess) {
             val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
@@ -313,15 +323,22 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         // A re-delivery after an UNDELIVERED report carries the same message ID: answer, but once.
         if (_inbox.value.any { it.messageId == signalling.messageId }) { event("duplicate SDS ${signalling.messageId}"); return }
         val sender = info.callingUserId ?: signalling.sender ?: "unknown"
+        // §9.2.1.2 7)c), 8)c): for an application this phone does not have.
+        val application = applicationName(signalling.applicationId, signalling.extendedApplicationId)
+        if (!applications.accepts(signalling.applicationId, signalling.extendedApplicationId)) {
+            event("SDS ${signalling.messageId} from $sender for $application discarded: unknown application"); return
+        }
         val message = ReceivedSds(signalling.messageId, signalling.conversationId, sender, info.callingGroupId,
             data.payloads, signalling.disposition, signalling.inReplyTo, senderAlias = info.functionalAlias, calledAlias = info.calledFunctionalAlias,
-            dppkId = dppkId, authenticated = authenticated, plane = plane)
+            dppkId = dppkId, authenticated = authenticated, plane = plane,
+            applicationId = signalling.applicationId, extendedApplicationId = signalling.extendedApplicationId)
         message.inBand = inBand
         if (accept?.invoke(message) == false) { event("SDS ${message.messageId} from $sender not delivered"); return }
         _inbox.value = (_inbox.value + message).takeLast(100)
         event("received SDS ${message.messageId} from $sender${message.group?.let { " on $it" } ?: ""}${if (plane != "signalling") " ($plane)" else ""}: ${message.text}")
-        // Messages for an application are not shown to the user (§9.2.1.2); this client has no applications.
-        listener?.received(message)
+        // §9.2.1.2 7)b), d), 8)b), d): a message for an application goes to it, the user is not notified.
+        if (message.forApplication) { event("SDS ${message.messageId} given to $application"); listener?.forApplication(message) }
+        else listener?.received(message)
         when (message.disposition) {
             DispositionRequest.DELIVERY -> notify(message, DispositionNotification.DELIVERED)
             DispositionRequest.DELIVERY_AND_READ -> message.tdu1 = scope.launch {
@@ -351,7 +368,9 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     private fun notify(message: ReceivedSds, type: DispositionNotification) {
         message.notified = type
         scope.launch {
-            val notification = SdsNotification(type, now(), message.conversationId, message.messageId, sender = config.userId)
+            val notification = SdsNotification(type, now(), message.conversationId, message.messageId,
+                // §6.2.3.1 9): the identifiers of the application the message was for.
+                message.applicationId, message.extendedApplicationId, sender = config.userId)
             // TS 24.582 §6.1.2.5.1: in the SDS session the message came in while it lasts, else by SIP MESSAGE (§12.2.1.1).
             if (runCatching { message.inBand?.invoke(notification) }.getOrNull() == true) {
                 event("sent ${type.name} for ${message.messageId} in the SDS session"); return@launch

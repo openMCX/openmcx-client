@@ -4,6 +4,7 @@
 
 package org.openmcx.client.mcdata
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -485,5 +486,29 @@ class FdServiceTest {
         assertEquals(200, fd.receive(notice(ext = ExtendedApplicationId.of("urn:app:map"))))
         assertEquals(200, fd.receive(notice()))
         assertEquals(listOf("application 7", "application urn:app:map", null), got)
+    }
+
+    @Test fun aFileForAKnownApplicationIsNotTheUsers() = runTest {
+        val peer = FakePeer("sip:bob@mcx.test"); val fd = service(backgroundScope, peer, FakeFiles())
+        fd.applications.ids = setOf(7); fd.applications.extended = setOf("map")
+        val shown = mutableListOf<FdRecord>()
+        fd.onOffer = { shown += it }
+        fun offer(app: Int?, ext: String?) = UUID.randomUUID().also { id -> runBlocking { fd.receive(request(listOf(
+            Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingUserId = "sip:alice@mcx.test").encode().toByteArray()),
+            Part(McdataService.SIGNALLING, FdSignalling(1, UUID.randomUUID(), id, "$base/mcdata/files/a/x", staged().second.encode(),
+                applicationId = app, extendedApplicationId = ext?.let(ExtendedApplicationId::of)).encode())))) } }.toString()
+        // TS 24.282 §10.2.1.2.3 2)b), 2A)b): unknown ones are discarded.
+        offer(8, null); offer(null, "other")
+        assertTrue(fd.records.value.isEmpty())
+        // 2)c), 2A)c): known ones are offered to the application, not to the user; the record survives a restart.
+        for (id in listOf(offer(7, null), offer(null, "map"))) {
+            val record = fd.record(id)!!
+            assertTrue(record.forApplication)
+            assertEquals(record, FdRecord.fromJson(record.toJson()))
+            fd.reject(id)
+            val notice = FdNotification.decode(signalling(peer.sent.last()))
+            assertEquals(record.applicationId to record.extendedApplicationId, notice.applicationId to notice.extendedApplicationId)
+        }
+        assertTrue(shown.isEmpty())
     }
 }

@@ -46,7 +46,10 @@ data class FdRecord(
     val release: String? = null,
     /** TS 24.282 §13.2.4.5.2.1: the controlling function's PSI, for an extension request (§13.2.4.5.2.2 3)a)). */
     val controllerPsi: String? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
+    /** TS 24.282 §10.2.1.2.2 5), 6): a file for an application, not for the user. */
+    val forApplication get() = applicationId != null || extendedApplicationId != null
     val incoming get() = direction == FdDirection.INCOMING
     /** An incoming file the user can still fetch. */
     val downloadable get() = incoming && state in setOf(FdState.OFFERED, FdState.DEFERRED, FdState.FAILED, FdState.INTERRUPTED) && url != null
@@ -61,6 +64,7 @@ data class FdRecord(
         put("notifications", buildJsonObject { notifications.forEach { (k, v) -> put(k, v.name) } })
         put("completion_requested", completionRequested); put("mandatory", mandatory)
         applicationId?.let { put("application_id", it) }
+        extendedApplicationId?.let { put("extended_application_id", it.data); put("extended_application_type", it.type) }
         put("accepted", accepted); put("at", at)
         release?.let { put("release", it) }; controllerPsi?.let { put("controller_psi", it) }
     }
@@ -80,6 +84,8 @@ data class FdRecord(
                 completionRequested = b("completion_requested"), mandatory = b("mandatory"),
                 applicationId = l("application_id")?.toInt(), accepted = b("accepted"), at = l("at") ?: 0,
                 release = s("release"), controllerPsi = s("controller_psi"),
+                extendedApplicationId = s("extended_application_id")?.let {
+                    ExtendedApplicationId(l("extended_application_type")?.toInt() ?: ExtendedApplicationId.TEXT, it) },
             )
         }
     }

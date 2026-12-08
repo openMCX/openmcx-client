@@ -213,6 +213,10 @@ class MediaCommunication(
     @Volatile var sha256: String? = null
     @Volatile var transferredSize: Long? = null
     @Volatile var transferredSha256: String? = null
+    /** An FD: the application it is for (TS 24.282 §6.2.2.3 5)); neither: the user. */
+    @Volatile var applicationId: Int? = null
+    @Volatile var extendedApplicationId: ExtendedApplicationId? = null
+    val forApplication get() = applicationId != null || extendedApplicationId != null
     val messages = java.util.concurrent.CopyOnWriteArrayList<String>()
     internal var dialog: Dialog? = null
     internal var msrp: MsrpSession? = null
@@ -914,7 +918,8 @@ class McdataMediaService(
                 val opened = sds.openPayload(emptyList(), info, payload)
                 if (opened.data == null) { event("communication ${c.id}: payload refused"); return }
                 val data = DataPayload.decode(opened.data)
-                c.messages += "in ${info.callingUserId}: " + data.payloads.filter { it.type == PayloadType.TEXT }.joinToString("\n") { it.text }
+                // TS 24.282 §9.2.1.2 7)b), 8)b): a message for an application is not shown.
+                if (decoded.applicationId == null && decoded.extendedApplicationId == null) c.messages += "in ${info.callingUserId}: " + data.payloads.filter { it.type == PayloadType.TEXT }.joinToString("\n") { it.text }
                 changed(c)
                 sds.received(info, decoded, data, opened.dppkId, opened.authenticated, plane = if (c.kind == "session") "session" else "media",
                     inBand = if (c.kind == "session") { n -> sendNotification(c, n) } else null)
@@ -975,6 +980,7 @@ class McdataMediaService(
         val listener get() = this@McdataMediaService.listener
         val fileDecision get() = this@McdataMediaService.fileDecision
         val scope get() = this@McdataMediaService.scope
+        val sds get() = this@McdataMediaService.sds
     }
 
     override suspend fun flowLost() {

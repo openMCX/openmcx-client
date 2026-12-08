@@ -109,6 +109,8 @@ class FdService(
     val records: StateFlow<List<FdRecord>> = _records
     /** Called for each new incoming offer (for a user notification). */
     var onOffer: ((FdRecord) -> Unit)? = null
+    /** The applications a file may be for (TS 24.282 §10.2.1.2.2 5), 6), §10.2.1.2.3 2), 2A)). */
+    var applications = McdataApplications()
     /** Called for each FD NETWORK NOTIFICATION (§12.4.4 6), 7)), with the file's record and the application it is for (null: the user). */
     var onNetworkNotification: ((FdNetworkNotification, FdRecord?, application: String?) -> Unit)? = null
 
@@ -436,7 +438,7 @@ class FdService(
     /** An FD NOTIFICATION to the originator (§12.2.1.1). */
     private suspend fun notify(record: FdRecord, type: FdNotificationType) {
         val notice = FdNotification(type, clock(), UUID.fromString(record.conversationId), UUID.fromString(record.id),
-            sender = peer.userId, applicationId = record.applicationId)
+            sender = peer.userId, applicationId = record.applicationId, extendedApplicationId = record.extendedApplicationId)
         val parts = listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = record.group).encode().toByteArray()),
             Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOf(record.peer)).toByteArray()),
             Part(McdataService.SIGNALLING, notice.encode()))
@@ -504,17 +506,22 @@ class FdService(
     private fun offer(info: McdataInfo, signalling: FdSignalling) {
         val id = signalling.messageId.toString()
         if (record(id) != null) { event("duplicate FD request $id"); return }
-        // This client has no MCData applications: requests for one are discarded (§10.2.1.2.1).
-        if (signalling.applicationId != null) { event("FD request $id for application ${signalling.applicationId} discarded"); return }
+        // §10.2.1.2.2 5), 6), §10.2.1.2.3 2)b), 2A)b): for an application this phone does not have.
+        val application = applicationName(signalling.applicationId, signalling.extendedApplicationId)
+        if (!applications.accepts(signalling.applicationId, signalling.extendedApplicationId)) {
+            event("FD request $id for $application discarded: unknown application"); return
+        }
         val metadata = FileMetadata.parse(signalling.metadata ?: throw McdataCodecError("FD request without metadata"))
         val sender = info.callingUserId ?: signalling.sender ?: throw McdataCodecError("FD request without a sender")
         if (sender == peer.userId) return
         val record = FdRecord(id, signalling.conversationId.toString(), FdDirection.INCOMING, sender, info.callingGroupId, metadata,
             url = signalling.fileUrl, state = FdState.OFFERED, completionRequested = signalling.completionRequested,
-            mandatory = signalling.mandatoryDownload)
+            mandatory = signalling.mandatoryDownload, applicationId = signalling.applicationId,
+            extendedApplicationId = signalling.extendedApplicationId)
         add(record)
-        event("offered ${metadata.name} (${metadata.size} bytes) by $sender${record.group?.let { " on $it" } ?: ""}")
-        onOffer?.invoke(record)
+        event("offered ${metadata.name} (${metadata.size} bytes) by $sender${record.group?.let { " on $it" } ?: ""}${application?.let { ", for $it" } ?: ""}")
+        // §10.2.1.2.2 5)a), 6)a), §10.2.1.2.3 2)a), 2A)a): a file for an application is not the user's.
+        if (!record.forApplication) onOffer?.invoke(record)
         if (record.mandatory) scope.launch { runCatching { download(id) } }
         else tdu2[id] = scope.launch {
             // §10.2.1.2.3: no decision before TDU2 expires defers the download.

@@ -9,3 +9,17 @@ package org.openmcx.client.mcdata
 internal fun applicationName(applicationId: Int?, extendedApplicationId: ExtendedApplicationId?): String? =
     listOfNotNull(applicationId?.let { "application $it" }, extendedApplicationId?.let { "application ${it.data}" })
         .joinToString(", ").ifEmpty { null }
+
+/**
+ * The applications of this phone, which a received SDS or file may be for (TS 24.282 §9.2.1.2 7), 8), §10.2.1.2.2 5), 6),
+ * §10.2.1.2.3 2), 2A)). A message for a known one is the application's, not shown to the user; for any other it is discarded.
+ */
+class McdataApplications(ids: Collection<Int> = emptyList(), extended: Collection<String> = emptyList()) {
+    @Volatile var ids: Set<Int> = ids.toSet()
+    /** Compared with the data of the Extended application ID, not its content type (table 15.2.24-3, as the Linux client). */
+    @Volatile var extended: Set<String> = extended.toSet()
+
+    /** Whether a message with these identifiers is for the user or for a known application. */
+    fun accepts(applicationId: Int?, extendedApplicationId: ExtendedApplicationId?) =
+        (applicationId == null || applicationId in ids) && (extendedApplicationId == null || extendedApplicationId.data in extended)
+}

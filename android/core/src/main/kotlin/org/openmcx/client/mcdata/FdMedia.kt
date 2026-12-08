@@ -97,6 +97,13 @@ internal object FdMedia {
         val (signalling, metadata) = try {
             FdSignalling.decode(signallingPart.content, mediaPlane = true) to FileMetadata.parse("file-selector:$selector")
         } catch (e: McdataCodecError) { tx.respond(488); s.event("FD offer refused: ${e.message}"); return false }
+        // TS 24.282 §10.2.1.2.2 5), 6), §10.2.1.2.3 2), 2A): for an application this phone does not have, discarded: the
+        // INVITE refused with a 480 (§10.2.5.2.4 1)c), 2)), which no other clause answers.
+        val application = applicationName(signalling.applicationId, signalling.extendedApplicationId)
+        if (!s.sds.applications.accepts(signalling.applicationId, signalling.extendedApplicationId)) {
+            tx.respond(480); s.event("file ${metadata.name} for $application refused: unknown application"); return false
+        }
+        c.applicationId = signalling.applicationId; c.extendedApplicationId = signalling.extendedApplicationId
         c.file = FdMediaOffer(signalling, metadata, selector)
         c.messageId = signalling.messageId
         c.fileName = metadata.name; c.fileSize = metadata.size; c.sha256 = metadata.sha256
@@ -169,7 +176,7 @@ internal object FdMedia {
         s.listener?.file(c, contents)
         if (offer.signalling.completionRequested) {
             val notice = FdNotification(FdNotificationType.COMPLETED, s.clock(), offer.signalling.conversationId, offer.signalling.messageId,
-                sender = s.peer.userId)
+                sender = s.peer.userId, applicationId = c.applicationId, extendedApplicationId = c.extendedApplicationId)
             val parts = listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = c.group).encode().toByteArray()),
                 Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOfNotNull(c.peer)).toByteArray()),
                 Part(McdataService.SIGNALLING, notice.encode()))

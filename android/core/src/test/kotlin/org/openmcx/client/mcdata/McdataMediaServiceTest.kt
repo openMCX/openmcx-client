@@ -365,8 +365,9 @@ class McdataMediaServiceTest {
         waitFor("BYE") { server.byes.size == 1 }
     }
 
-    private fun fdInvite(e: PassiveEndpoint, contents: ByteArray, mandatory: Boolean, completion: Boolean = false): SipRequest {
-        val signalling = FdSignalling(1, UUID.randomUUID(), UUID.randomUUID(), "", completionRequested = completion, mandatoryDownload = mandatory)
+    private fun fdInvite(e: PassiveEndpoint, contents: ByteArray, mandatory: Boolean, completion: Boolean = false, applicationId: Int? = null): SipRequest {
+        val signalling = FdSignalling(1, UUID.randomUUID(), UUID.randomUUID(), "", completionRequested = completion, mandatoryDownload = mandatory,
+            applicationId = applicationId)
         val selector = FileMetadata("report.pdf", "application/pdf", contents.size.toLong(), FdService.sha256Bytes(contents)).encode()
             .removePrefix("file-selector:")
         return invite(e, "one-to-one-fd", service = Icsi.MCDATA_FD,
@@ -698,5 +699,65 @@ class McdataMediaServiceTest {
         reinvite(base.copy(emergency = false))
         assertFalse(media.session!!.emergency)
         assertEquals(1, media.priority.states.mdepp)
+    }
+
+    private fun listen(sds: McdataService): List<String> = CopyOnWriteArrayList<String>().also { got ->
+        sds.listener = object : SdsListener {
+            override fun received(message: ReceivedSds) { got += "user ${message.text}" }
+            override fun forApplication(message: ReceivedSds) { got += "application ${message.text}" }
+        }
+    }
+
+    /** TS 24.282 §9.2.1.2 6)-8): an SDS for a known application goes to it, for an unknown one it is discarded; the user sees neither. */
+    @Test fun anSdsForAnApplicationGoesToItOrIsDiscarded() = runBlocking {
+        val (sds, media) = services(FakeServer())
+        val got = listen(sds)
+        sds.applications.ids = setOf(7); sds.applications.extended = setOf("urn:app:map")
+        val e = PassiveEndpoint().also { endpoints += it }
+        media.handle(Answer(invite(e, "one-to-one-sds-session")))
+        waitFor("open") { media.session != null }
+        e.next()
+        fun signalling(app: Int?, ext: String?) = SdsSignalling(1, UUID.randomUUID(), UUID.randomUUID(), applicationId = app,
+            disposition = DispositionRequest.DELIVERY, extendedApplicationId = ext?.let(ExtendedApplicationId::of))
+        for ((app, ext) in listOf(8 to null, null to "urn:app:other", 7 to "urn:app:other"))
+            sds.received(McdataInfo(callingUserId = bob), signalling(app, ext), DataPayload(listOf(Payload.text("unknown"))))
+        assertTrue(sds.inbox.value.isEmpty())
+        for ((app, ext) in listOf(7 to null, null to "urn:app:map")) {
+            val known = signalling(app, ext)
+            sdsSend(e, known, "data $app")
+            e.next()
+            // §6.2.3.1 9): the notification carries the identifiers back.
+            val notice = SdsNotification.decode(e.next().body)
+            assertEquals(known.messageId, notice.messageId)
+            assertEquals(app, notice.applicationId)
+            assertEquals(known.extendedApplicationId, notice.extendedApplicationId)
+        }
+        sdsSend(e, signalling(null, null), "hello")
+        waitFor("delivered") { got.size == 3 }
+        assertEquals(listOf("application data 7", "application data null", "user hello"), got)
+        assertEquals(listOf("in $bob: hello"), media.session!!.messages.toList())
+    }
+
+    /** TS 24.282 §10.2.1.2.2 5), 6) with §10.2.5.2.4 1)c): a media plane file for an unknown application is refused, not offered to the user. */
+    @Test fun aMediaPlaneFileForAnUnknownApplicationIsRefused() = runBlocking {
+        val server = FakeServer()
+        val (sds, media) = services(server)
+        val e = PassiveEndpoint().also { endpoints += it }
+        fun offer() = Answer(fdInvite(e, ByteArray(10) { 1 }, mandatory = true, completion = true, applicationId = 7))
+        val refused = offer()
+        media.handle(refused)
+        assertEquals(480, refused.responses.single().first)
+        assertTrue(media.communications.value.isEmpty())
+        sds.applications.ids = setOf(7)
+        val taken = offer()
+        media.handle(taken)
+        assertEquals(200, taken.responses.single().first)
+        assertTrue(media.communications.value.single().forApplication)
+        e.next()
+        e.send(MsrpMessage("f1", method = "SEND", toPath = listOf(e.clientUri!!), fromPath = listOf(e.uri), messageId = "file",
+            byteRange = ByteRange(1, 10, 10), contentType = McdataMediaService.FILE, body = ByteArray(10) { 1 }))
+        // §6.2.3.2 6)d): the completion names the application.
+        waitFor("COMPLETED") { server.fdMessages.isNotEmpty() }
+        assertEquals(7, FdNotification.decode(server.fdMessages.single().first { it.mediaType == McdataService.SIGNALLING }.content).applicationId)
     }
 }

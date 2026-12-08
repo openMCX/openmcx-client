@@ -423,6 +423,11 @@ class DebugControl(private val context: Context) {
         "fd-download" -> fdJson(fd().download(args[0]))
         "fd-reject" -> fdJson(fd().reject(args[0]))
         "fd-cancel" -> { fd().cancel(args[0]); "ok" }
+        // TS 24.282 §9.2.1.2 7), 8): mcdata-apps [<Application ID>|<Extended application ID>...]: the phone's applications
+        "mcdata-apps" -> Engine.mcdata!!.applications.let { a ->
+            if (args.isNotEmpty()) { a.ids = args.mapNotNull { it.toIntOrNull() }.toSet(); a.extended = args.filter { it.toIntOrNull() == null && it != "none" }.toSet() }
+            JSONObject().put("applications", JSONArray(a.ids)).put("extended_applications", JSONArray(a.extended))
+        }
         "fd-files" -> JSONArray(fd().records.value.map(::fdJson))
         "fd-discover" -> fd().discover(args.firstOrNull())
         // TS 24.282 §6.2.2.4, §13.2.5.3.2.1, §13.2.4.5.2.2, §13.2.6.3.2.1, §13.2.6.3.2.3: the release of an FD over HTTP.
@@ -946,6 +951,7 @@ class DebugControl(private val context: Context) {
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
         .put("messages", JSONArray(c.messages.map { it.take(120) })).put("pre_established", c.preEstablished)
         .put("resource_priority", c.resourcePriority)
+        .put("application_id", c.applicationId).put("extended_application_id", c.extendedApplicationId?.data)
 
     private fun mcvideo(): McvideoService = Engine.mcvideo ?: throw IllegalStateException("MCVideo not provisioned")
 
@@ -1089,6 +1095,7 @@ class DebugControl(private val context: Context) {
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
+        .put("application_id", r.applicationId).put("extended_application_id", r.extendedApplicationId?.data)
 
     private fun annexG(call: Call): Any {
         val service = Engine.mcptt ?: return JSONObject.NULL
@@ -1200,6 +1207,8 @@ class DebugControl(private val context: Context) {
                     .put("disposition", m.disposition?.name).put("displayed", m.displayed).put("notified", m.notified?.name)
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
                     .put("plane", m.plane).put("length", m.text.length)
+                    .put("application_id", m.applicationId).put("extended_application_id", m.extendedApplicationId?.data)
+                    .put("delivered_to", if (m.forApplication) "application" else "user")
             } ?: emptyList<JSONObject>()))
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))
