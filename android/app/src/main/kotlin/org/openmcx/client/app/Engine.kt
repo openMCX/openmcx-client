@@ -592,7 +592,9 @@ object Engine {
         val service = alertService(only)
         if (!on) return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.cancel(service), "cancel"))
         val location = appContext?.let { runCatching { currentLocation(it) }.getOrNull() } ?: lastPosition()
-            ?: return alertDone("Emergency alert not sent: this phone's location is not known yet")
+        // TS 24.281 §11.2.1.1 6): without a position, the report the MCVideo location configuration asks for may still be there.
+        if (location == null && locations.none { it.service == org.openmcx.client.location.LocationService.MCVIDEO && it.emergencyAlertReport() != null })
+            return alertDone("Emergency alert not sent: this phone's location is not known yet")
         return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.raise(selectedGroup.value, service, location), "send"))
     }
 

@@ -60,7 +60,8 @@ data class ProfileRules(val aliases: List<AliasAreaRule> = emptyList(), val rule
         /**
          * The rules of an MCPTT (`<MCPTTGroupInfo>` `<entry>`: group in `<uri-entry>`, rules in its `<anyExt>`), MCData
          * (`<MCDataGroupInfo>`: group in `<MCData-Group-ID>/<uri-entry>`, rules in its `<anyExt>`, TS 24.484 §10.3.2.1
-         * item 9 b vii) or MCVideo user profile (aliases only); the aliases from `<OnNetwork>/<anyExt>/<FunctionalAliasList>`.
+         * item 9 b vii) or MCVideo user profile (the same shape with `<MCVideoGroupInfo>` and `<MCVideo-Group-ID>`, §9.3.2.1
+         * item 9 b); the aliases from `<OnNetwork>/<anyExt>/<FunctionalAliasList>`.
          */
         fun parse(text: String): ProfileRules {
             val root = Xml.parse(text)
@@ -81,11 +82,13 @@ data class ProfileRules(val aliases: List<AliasAreaRule> = emptyList(), val rule
                         if (group.isEmpty()) throw RulesError("an MCPTT group entry without its URI")
                         groupRules(ext, ns, group, rules, locked)
                     }
-                    MCDATA_NS -> for (info in on.kids("MCDataGroupInfo", ns)) {
-                        val ext = info.kids("anyExt", ns).firstOrNull() ?: continue
-                        val group = info.kids("MCData-Group-ID", ns).firstOrNull()?.kids("uri-entry", ns)?.firstOrNull()?.text().orEmpty()
-                        if (group.isEmpty()) throw RulesError("an MCData group entry without its URI")
-                        groupRules(ext, ns, group, rules, locked)
+                    else -> (if (ns == MCDATA_NS) "MCData" else "MCVideo").let { service ->
+                        for (info in on.kids("${service}GroupInfo", ns)) {
+                            val ext = info.kids("anyExt", ns).firstOrNull() ?: continue
+                            val group = info.kids("$service-Group-ID", ns).firstOrNull()?.kids("uri-entry", ns)?.firstOrNull()?.text().orEmpty()
+                            if (group.isEmpty()) throw RulesError("an $service group entry without its URI")
+                            groupRules(ext, ns, group, rules, locked)
+                        }
                     }
                 }
             }

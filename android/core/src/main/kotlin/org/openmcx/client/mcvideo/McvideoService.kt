@@ -1178,7 +1178,10 @@ class McvideoService(
     suspend fun sendAlert(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), on: Boolean,
                           location: EmergencyLocation? = null, originatedBy: String? = null) {
         require(originatedBy == null || !on) { "only a cancellation names another user's alert" }
-        if (on && location == null) throw CallError("an emergency alert needs this phone's location")
+        // §11.2.1.1 5), 6): the <Report> with the location information configured for the emergency alert trigger, else the
+        // coordinate; the alert needs the one or the other.
+        val report = if (on) emergencyReport?.invoke() ?: location?.encode()
+            ?: throw CallError("an emergency alert needs this phone's location") else null
         // §11.2.1.1 p1 1), 2): no alert on a group whose document says <preconfigured-group-use-only>: the user is told
         // and nothing is sent (the cancellation has no such condition). A document not read leaves it to the server.
         if (on && (client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
@@ -1200,8 +1203,7 @@ class McvideoService(
         val info = McvideoInfo(requestUri = group, clientId = client.config.clientId, alert = on, originatedBy = originatedBy,
             functionalAlias = alias)
         val parts = mutableListOf(Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))
-        // §6.2.9.1 2): the Emergency report the location configuration asks for, else the coordinate.
-        if (on) parts += Part(EmergencyLocation.CONTENT_TYPE, (emergencyReport?.invoke() ?: location!!.encode()).toByteArray())
+        if (report != null) parts += Part(EmergencyLocation.CONTENT_TYPE, report.toByteArray())
         val (contentType, body) = Multipart.encode(parts)
         request.headers.add("Content-Type", contentType)
         val response = ua.send(SipRequest(request.method, request.uri, request.headers, body))

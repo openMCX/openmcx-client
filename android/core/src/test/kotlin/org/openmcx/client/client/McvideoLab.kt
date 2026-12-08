@@ -7,6 +7,7 @@ package org.openmcx.client.client
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import org.openmcx.client.body.Affiliation
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
 import org.openmcx.client.http.HttpClient
@@ -43,7 +44,8 @@ internal data class VideoAnswer(val status: Int = 200, val warning: String? = nu
  */
 internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: String = McvideoAuthorisationTest.profile(ALICE, rights),
                           private val priorities: Map<String, String> = mapOf("emergency" to "mcpttp.15", "imminent" to "mcpttp.14", "normal" to "mcpttp.4"),
-                          start: Boolean = true) {
+                          private val groups: List<String> = emptyList(),
+                          var groupDocument: String = McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE))) {
     @Volatile var answer: (SipRequest) -> VideoAnswer = { VideoAnswer() }
     private val given = java.util.concurrent.ConcurrentHashMap<SipRequest, VideoAnswer>()
     private fun answerTo(request: SipRequest) = given.getOrPut(request) { answer(request) }
@@ -53,31 +55,38 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
     private val http = object : HttpClient {
         override suspend fun request(method: String, url: String, headers: Map<String, String>, body: ByteArray?) = when {
             url.endsWith("mcvideo-user-profile-1.xml") -> HttpResponse(200, emptyMap(), profile.toByteArray())
-            "byGroupID" in url -> HttpResponse(200, emptyMap(), McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE)).toByteArray())
+            "byGroupID" in url -> HttpResponse(200, emptyMap(), groupDocument.toByteArray())
             "mcvideo.service-config" in url -> HttpResponse(200, emptyMap(), ("<service-configuration-info><on-network><anyExt><adhoc-group-call>" +
                 "<allow-adhoc-group-call-support>true</allow-adhoc-group-call-support></adhoc-group-call></anyExt></on-network></service-configuration-info>").toByteArray())
             else -> HttpResponse(404, emptyMap(), ByteArray(0))
         }
     }
 
-    val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), http, log = log, connector = { _, _ ->
+    val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(groups), http, log = log, connector = { _, _ ->
         FakeSipCore(statusFor = { r -> answerTo(r).status.takeIf { it != 200 } },
             headersFor = { r -> listOfNotNull(("Contact" to "<sip:session@127.0.0.1:5061;transport=tls>").takeIf { r.method == "INVITE" },
                 answerTo(r).warning?.let { "Warning" to "399 mcx.test \"$it\"" }) + answerTo(r).headers },
-            bodyFor = { r -> body(r, answerTo(r)) }).also { cores += it } })
+            bodyFor = { r -> body(r, answerTo(r)) },
+            // §8.2.1.3: the affiliation a PUBLISH asks for is confirmed by the next NOTIFY.
+            afterOk = { r, core -> affiliation(r)?.let { wanted ->
+                core.notify(core.requests.first { it.method == "SUBSCRIBE" && it.uri == r.uri && it.headers["Event"] == "presence" }, "presence",
+                    "active;expires=3600", Affiliation.CONTENT_TYPE, "<?xml version=\"1.0\"?><presence xmlns=\"${Affiliation.PIDF}\" " +
+                        "xmlns:v=\"urn:3gpp:ns:mcvideoPresInfo:1.0\" entity=\"$ALICE\"><tuple id=\"urn:uuid:1\"><status>" +
+                        wanted.joinToString("") { "<v:affiliation group=\"$it\" status=\"affiliated\"/>" } + "</status></tuple></presence>")
+            } }).also { cores += it } })
     val core get() = cores[0]
-    lateinit var video: McvideoService
-        private set
+    val video: McvideoService
+
+    /** The groups of an MCVideo affiliation PUBLISH (§8.2.1.2); null for another request. */
+    fun affiliation(request: SipRequest): Set<String>? =
+        if (request.method != "PUBLISH" || "mcvideo@" !in request.uri || request.headers["Event"] != "presence") null
+        else part(request, Affiliation.CONTENT_TYPE)?.let { runCatching { Affiliation.parseAll(it)["urn:uuid:1"].orEmpty().keys }.getOrNull() }
 
     init {
         client.tokens = Tokens(accessToken = "AT", idToken = "ID", expiresAt = System.currentTimeMillis() / 1000 + 3600,
             mcpttId = "sip:alice.mcptt@mcx.test", mcdataId = null, mcvideoId = ALICE, sipUri = null, clientId = null, refreshToken = "RT", nonce = "n")
         client.serviceProtection = mapOf("mcptt" to (false to false), "mcvideo" to (false to false))
         client.serviceResourcePriorities = mapOf("mcvideo" to priorities)
-        if (start) start()
-    }
-
-    fun start() {
         client.start()
         waitFor("ready") { client.status.value.phase == "ready" && client.status.value.mcvideo.authorised }
         video = McvideoService(client, devices, codecs, silence)
@@ -152,7 +161,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         const val CAROL = "sip:carol.mcvideo@mcx.test"
         const val A = "sip:video-a@mcx.test"
 
-        fun config() = ClientConfig.parse("""{
+        fun config(groups: List<String> = emptyList()) = ClientConfig.parse("""{
             "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
             "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                     "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -161,7 +170,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
             "mcptt": {"user_id": "sip:alice.mcptt@mcx.test", "psi": "sip:mcptt@mcx.test", "groups": [],
                       "answer_mode": "automatic", "session_expires": 1800, "manual_answer_timeout": 20,
                       "subscribe_configuration": false, "subscribe_group_documents": false},
-            "mcvideo": {"user_id": "$ALICE", "psi": "sip:mcvideo@mcx.test", "groups": []},
+            "mcvideo": {"user_id": "$ALICE", "psi": "sip:mcvideo@mcx.test", "groups": [${groups.joinToString { "\"$it\"" }}]},
             "media": {"port_range": [20000, 20400], "amr_wb_mode": 2}}""")
 
         private val devices = object : VideoDevices {

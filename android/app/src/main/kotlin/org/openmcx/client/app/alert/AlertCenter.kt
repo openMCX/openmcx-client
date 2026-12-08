@@ -76,7 +76,7 @@ class AlertCenter(
     }
 
     /** Raise the alert on [selected] through [only] or every service, MCPTT first and video last. */
-    suspend fun raise(selected: String?, only: LocationService?, location: EmergencyLocation): List<AlertOutcome> =
+    suspend fun raise(selected: String?, only: LocationService?, location: EmergencyLocation?): List<AlertOutcome> =
         services().filter { only == null || it == only }.map { service ->
             // TS 24.379 §12.1.1.1 4) a) i), TS 24.281 §11.2.1.1 4) a) i): the profile's <EmergencyAlert> group first.
             val chosen = selected?.takeIf { it in groups(service) }

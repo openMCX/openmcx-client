@@ -99,6 +99,18 @@ class LocationRulesTest {
         assertTrue(rules.aliases.size == 2 && rules.rules.isEmpty())
     }
 
+    /** TS 24.484 §9.3.2.1 item 9 b: the affiliation rules of an MCVideo user profile (TS 24.281 §8.2.1.7.2) and their lock. */
+    @Test fun mcvideoProfileRules() {
+        val video = mcdataProfile.replace("urn:3gpp:ns:mcdata:user-profile:1.0", "urn:3gpp:ns:mcvideo:user-profile:1.0")
+            .replace("mcdata-user-profile", "mcvideo-user-profile").replace("MCDataGroupInfo", "MCVideoGroupInfo").replace("MCData-Group-ID", "MCVideo-Group-ID")
+        val rules = ProfileRules.parse(video)
+        assertEquals(listOf("sip:fa1@x"), rules.aliases.map { it.alias })
+        assertTrue(rules.rules.size == 2 && rules.rules[0].group == "sip:ga@x" && rules.rules[0].affiliate && rules.rules[0].exit.size == 1 &&
+            !rules.rules[1].affiliate && rules.rules[1].enter.size == 1)
+        assertEquals(setOf("sip:ga@x"), rules.manualDeaffiliationLocked)
+        assertTrue(runCatching { ProfileRules.parse(video.replace("<uri-entry>sip:ga@x</uri-entry>", "")) }.isFailure)
+    }
+
     @Test fun groupGeographicAreas() {
         val gi = polygon("gi:")
         val areas = GroupAreas.parse(groupDoc("<gi:mandatory-geographic-area>$gi$gi</gi:mandatory-geographic-area>"))

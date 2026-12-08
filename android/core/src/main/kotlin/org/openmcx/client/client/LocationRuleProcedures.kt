@@ -35,20 +35,21 @@ data class LocationRulesView(
  * The location rules at the client, for each provisioned service, driven by the phone's position:
  * - location based functional alias status change (TS 24.379 §9A.2.1.4, TS 24.282 §22.2.1.4, TS 24.281 §20.2.1.4),
  *   through the functional alias status change procedure (§9A.2.1.2, §22.2.1.2, §20.2.1.2);
- * - rules based affiliation status change by the user profile's rules (TS 24.379 §9.2.1.7.2, TS 24.282 §8.2.6.2) and,
- *   for MCPTT, by the group documents' geographic areas (TS 24.379 §9.2.1.7.3), through the affiliation status change
- *   procedure (§9.2.1.2, TS 24.282 §8.2.2);
- * - the manual de-affiliation and alias deactivation a rule holds are suppressed (§9.2.1.2, TS 24.282 §8.2.2, §22.2.1.2).
+ * - rules based affiliation status change by the user profile's rules (TS 24.379 §9.2.1.7.2, TS 24.282 §8.2.6.2,
+ *   TS 24.281 §8.2.1.7.2) and, for MCPTT and MCVideo, by the group documents' geographic areas (TS 24.379 §9.2.1.7.3,
+ *   TS 24.281 §8.2.1.7.3), through the affiliation status change procedure (§9.2.1.2, TS 24.282 §8.2.2, TS 24.281 §8.2.1.2);
+ * - the manual de-affiliation and alias deactivation a rule holds are suppressed (§9.2.1.2, TS 24.282 §8.2.2, §22.2.1.2,
+ *   TS 24.281 §8.2.1.2).
  *
  * The rules come from the user profiles: the MCPTT one the client reads at login, the MCData and MCVideo ones read here
- * when the service is authorised (TS 24.484 §10.3.1A, §9.3.1A). As the Linux client, MCData and MCVideo evaluate no
+ * when the service is authorised (TS 24.484 §10.3.1A, §9.3.1A). As the Linux client, MCData evaluates no
  * group configuration rules (TS 24.282 §8.2.6.3).
  */
 class LocationRuleProcedures(private val client: McxClient) {
     private val engines: Map<McService, LocationRuleEngine> = buildMap {
         if (client.config.mcptt != null) put(McService.MCPTT, LocationRuleEngine(groupAreasApply = true))
         if (client.config.mcdata != null) put(McService.MCDATA, LocationRuleEngine(groupAreasApply = false))
-        if (client.config.mcvideo != null) put(McService.MCVIDEO, LocationRuleEngine(groupAreasApply = false))
+        if (client.config.mcvideo != null) put(McService.MCVIDEO, LocationRuleEngine(groupAreasApply = true))
     }
     private val errors = mutableMapOf<McService, String?>()
     private val loaded = mutableSetOf<McService>()
@@ -109,6 +110,7 @@ class LocationRuleProcedures(private val client: McxClient) {
             }
         }
         rules.onSuccess { engine.setRules(it); errors[service] = null }.onFailure { engine.setRules(ProfileRules()); errors[service] = it.message }
+        if (service == McService.MCVIDEO) videoAreasRead.clear()
         if (service == McService.MCPTT) for ((group, document) in client.groupDocuments) engine.setGroupAreas(group, document.areas)
         loaded += service
         val r = engine.rules
@@ -130,19 +132,27 @@ class LocationRuleProcedures(private val client: McxClient) {
 
     private suspend fun evaluate(service: McService, point: Point) {
         val engine = engines[service] ?: return
+        // §9.2.1.7.3 (TS 24.281 §8.2.1.7.3): the groups whose areas are checked are those this client wants affiliated.
         val actions = lock.withLock {
             if (!authorised(service) || service !in loaded) return
             if (service == McService.MCPTT && client.profile !== loadedProfile) load(service)
-            if (service == McService.MCPTT) groupsOfInterest().forEach { group -> ensureGroupAreas(engine, group) }
+            val groups = if (engine.groupAreasApply) client.wantedGroups(service) else emptyList()
+            for (group in groups) if (service == McService.MCPTT) ensureGroupAreas(engine, group) else ensureVideoGroupAreas(engine, group)
             val aliases = client.aliasesOf(service).value
-            engine.position(point.lat, point.lon, aliases.standing, aliases.active,
-                if (service == McService.MCPTT) groupsOfInterest() else emptyList())
+            engine.position(point.lat, point.lon, aliases.standing, aliases.active, groups)
         }
         execute(service, actions)
     }
 
-    /** §9.2.1.7.3: the groups whose areas are checked: the groups this client wants affiliated. */
-    private fun groupsOfInterest() = client.wantedGroups(McService.MCPTT)
+    /** The MCVideo groups whose documents were read for their areas since the rules were loaded. */
+    private val videoAreasRead = mutableSetOf<String>()
+
+    /** The areas of an MCVideo group, its document read the first time (TS 24.481 §6.3.13.2). */
+    private suspend fun ensureVideoGroupAreas(engine: LocationRuleEngine, group: String) {
+        if (group in videoAreasRead) return
+        val token = client.tokens?.accessToken ?: return
+        runCatching { client.documents.group(group, token) }.onSuccess { engine.setGroupAreas(group, it.areas); videoAreasRead += group }
+    }
 
     private suspend fun ensureGroupAreas(engine: LocationRuleEngine, group: String) {
         val known = client.groupDocuments[group]
@@ -173,7 +183,7 @@ class LocationRuleProcedures(private val client: McxClient) {
      */
     suspend fun userAffiliation(service: McService, group: String, affiliate: Boolean) {
         val engine = engines[service]
-        if (affiliate) engine?.takeIf { service == McService.MCPTT }?.manualAffiliationRefusal(group)?.let { throw IllegalStateException(it) }
+        if (affiliate) engine?.takeIf { it.groupAreasApply }?.manualAffiliationRefusal(group)?.let { throw IllegalStateException(it) }
         else engine?.manualDeaffiliationRefusal(group)?.let { throw IllegalStateException(it) }
         if (affiliate) client.changeAffiliation(service, listOf(group), emptyList()) else client.changeAffiliation(service, emptyList(), listOf(group))
         publish()

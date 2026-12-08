@@ -484,7 +484,7 @@ class DebugControl(private val context: Context) {
             // "for <MCVideo ID>": cancel that user's alert (an authorised user).
             val of = args.indexOf("for").takeIf { it >= 0 }?.let { args[it + 1] }
             val location = if (!on) null else if (numbers.size == 2) org.openmcx.client.mcvideo.EmergencyLocation(numbers[0], numbers[1])
-                else Engine.currentLocation(context) ?: throw IllegalStateException("this phone's location is not known")
+                else Engine.currentLocation(context)
             mcvideo().sendAlert(group, on, location, of)
             JSONObject().put("alerting", JSONArray(mcvideo().alerting.value)).put("latitude", location?.latitude).put("longitude", location?.longitude)
         }
@@ -701,7 +701,8 @@ class DebugControl(private val context: Context) {
         val group = args[0]
         val affiliated = org.openmcx.client.body.Affiliation.counts(client.status.value.mcvideo.affiliations[group])
         if (!affiliate && !affiliated) throw IllegalStateException("not affiliated to $group")
-        if (affiliate) client.changeAffiliation(video, listOf(group), emptyList()) else client.changeAffiliation(video, emptyList(), listOf(group))
+        // §8.2.1.2, §8.2.1.7.3: refused while a rule holds the group, or outside its geographic area.
+        client.locationRules.userAffiliation(video, group, affiliate)
         return JSONObject().put("affiliations", JSONObject(client.status.value.mcvideo.affiliations))
             .put("wanted_groups", JSONArray(client.wantedGroups(video)))
     }
