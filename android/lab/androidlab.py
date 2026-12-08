@@ -533,6 +533,14 @@ def create(args) -> None:
             for user in site["users"]:
                 if user.get("mcvideo_id") == video_id:
                     user.setdefault("mcvideo", {}).setdefault("adhoc_call", {"allow": True, "participation": True}).update(emergency=True, imminent=True)
+    if args.mcdata_pre_established and args.priority:
+        # MCData ad hoc group emergency alerts (TS 24.282 clause 16.2A) by client-a: its MCData user profile's
+        # <allow-activate-adhoc-group-emergency-alert> and <allow-cancel-adhoc-group-emergency-alert>. Not in the labs
+        # without MCData pre-established sessions: S14 expects client-a's ad hoc alert on MCPTT and MCVideo only.
+        alice = json.loads((generated / "client-a.json").read_text())["mcptt"]["user_id"]
+        for user in site["users"]:
+            if user["mcptt_id"] == alice:
+                user["mcdata"].update(adhoc_alert=True, adhoc_alert_cancel=True)
     for spec in getattr(args, "mcvideo_priority", None) or []:
         role, _, value = spec.partition("=")
         level, _, cap = value.partition(":")
