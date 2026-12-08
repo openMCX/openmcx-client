@@ -84,6 +84,7 @@ class BodySchemaTest {
         McdataInfo(preEstablishedSession = true),
         McdataInfo(storeAllPrivate = true, storeAllGroup = false, storeSpecificPrivate = "enable", storeSpecificGroup = "disable"),
         McdataInfo(requestType = "ad-hoc-group-sds", participantCriteria = "a,b"),
+        McdataInfo(adhocAlert = true, adhocAlertReceived = false, adhocInformation = "a < b", adhocAlertGroup = true),
     )
 
     @Test fun mcdataInfo() {
