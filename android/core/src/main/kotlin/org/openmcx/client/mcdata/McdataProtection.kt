@@ -5,6 +5,7 @@
 package org.openmcx.client.mcdata
 
 import org.openmcx.client.client.ClientConfig
+import org.openmcx.client.mcvideo.KmsRedirect
 import org.openmcx.client.security.GroupKeys
 import org.openmcx.client.security.KeyClient
 import org.openmcx.client.security.KeyError
@@ -19,6 +20,13 @@ import java.util.concurrent.atomic.AtomicInteger
 interface PayloadKeys {
     /** A new PCK for [recipient] (TS 33.180 clause 7.4), and its I_MESSAGE in base64. */
     suspend fun makePck(recipient: String): Pair<KeyMessage, String>
+    /** The home KMS of this user; null without one. */
+    val ownKmsUri: String? get() = null
+    /** Whether this client holds the certificate of the KMS [uri] (TS 33.180 clause 5.2.8.3). */
+    fun knowsKms(uri: String): Boolean = false
+    /** [makePck] keyed to the KMS [recipientKms]; debug builds may name it [mislabelled] to see a KMS Redirect Response. */
+    suspend fun makePckAt(recipient: String, recipientKms: String, mislabelled: String? = null): Pair<KeyMessage, String> =
+        throw KeyError("no KMS certificate for $recipientKms")
     /** Open a PCK offered by [expected], its initiator (authenticated). */
     suspend fun acceptPck(expected: String, encoded: String): KeyMessage
     /** TS 33.180 clause 8.5.5: [original] signed as an Authenticated Payload. */
@@ -86,27 +94,61 @@ class McdataProtection(
     suspend fun pckFor(peer: String): Pair<KeyMessage, String?> {
         expire()
         pcks.values.firstOrNull { it.peer == peer }?.let { return it.key to null }
-        val (key, message) = keyClient().makePck(peer)
-        if (pcks.size >= MAX_PCK_CONTEXTS) throw KeyError("MCData PCK context capacity reached")
-        pcks[key.csbId] = PckContext(key, peer, pckEnd(key))
-        return key to message
+        val keys = keyClient()
+        val mislabelled = mislabelNextPckKms.also { mislabelNextPckKms = null }
+        val own = keys.ownKmsUri
+        val (key, message) = if (mislabelled != null && own != null) keys.makePckAt(peer, own, mislabelled) else keys.makePck(peer)
+        return keep(key, peer) to message
     }
 
-    /** Forget the PCK shared with [peer] (a test: the recipient will not share a tampered one). */
+    /** Debug builds: name the next PCK's receiver KMS as this URI, to see the server's KMS Redirect Response. */
+    @Volatile var mislabelNextPckKms: String? = null
+
+    private fun keep(key: KeyMessage, peer: String): KeyMessage {
+        if (pcks.size >= MAX_PCK_CONTEXTS) throw KeyError("MCData PCK context capacity reached")
+        pcks[key.csbId] = PckContext(key, peer, pckEnd(key))
+        return key
+    }
+
+    /**
+     * TS 33.180 clause 5.2.8.2.5: after the KMS Redirect Response [krr] to the PCK this user ([self]) sent [peer], a new
+     * PCK under the selected KMSs, the refused one forgotten. 1: the home KMS must be a listed initiator KMS (this client
+     * has no migration KMS); 2: of the listed receiver KMSs whose certificate it holds, the home KMS, else the first; the
+     * pair just refused is not tried again (as the Linux client). Throws [KeyError] when the communication fails.
+     */
+    suspend fun redirectedPck(krr: KmsRedirect, self: String, peer: String): Pair<KeyMessage, String> {
+        val keys = keyClient()
+        if (krr.initiator != self || krr.receiver != peer) throw KeyError("a KMS Redirect Response for another MIKEY message")
+        val home = keys.ownKmsUri ?: throw KeyError("KMS identity not provisioned")
+        fun same(a: String, b: String) = a.trimEnd('/') == b.trimEnd('/')
+        if (!krr.initiatorAny && krr.initiatorList.none { same(it, home) }) throw KeyError("no acceptable initiator KMS")
+        val receivers = if (krr.receiverAny) listOf(home) else krr.receiverList.filter(keys::knowsKms)
+        val chosen = receivers.firstOrNull { same(it, home) } ?: receivers.firstOrNull() ?: throw KeyError("no acceptable receiver KMS")
+        if (same(chosen, krr.receiverKms) && same(home, krr.initiatorKms)) throw KeyError("the KMSs selected are those already used")
+        forget(peer)
+        val (key, message) = keys.makePckAt(peer, chosen)
+        return keep(key, peer) to message
+    }
+
+    /** Forget the PCK shared with [peer] (a request refused: the recipient did not get it). */
     fun forget(peer: String) { pcks.entries.removeIf { it.value.peer == peer } }
 
     /**
      * TS 24.282 clause 9.2.2.2.2 step 3: authenticate an I_MESSAGE from [sender] and keep its PCK. A redelivered or
-     * retransmitted message repeats an I_MESSAGE already accepted.
+     * retransmitted message repeats an I_MESSAGE already accepted. Returns the PCK.
      */
-    suspend fun acceptPck(encoded: String, sender: String) {
+    suspend fun acceptPck(encoded: String, sender: String): KeyMessage {
         expire()
         val known = pcks[KeyClient.keyId(encoded)]
-        if (known != null && known.peer == sender) return
+        if (known != null && known.peer == sender) return known.key
         val key = keyClient().acceptPck(sender, encoded)
         if (pcks.size >= MAX_PCK_CONTEXTS) throw KeyError("MCData PCK context capacity reached")
         pcks[key.csbId] = PckContext(key, sender, pckEnd(key))
+        return key
     }
+
+    /** The PCK shared with [peer] by an earlier request of either user, unexpired (TS 24.282 clause 9.2.4.2.1 step 2), or null. */
+    fun sharedPck(peer: String): KeyMessage? { expire(); return pcks.values.firstOrNull { it.peer == peer }?.key }
 
     /** TS 33.180 clause 8.4 with TS 24.282 clause 6.6.3.2: the current GMK whose MC group IDs include [group]. */
     fun gmkFor(group: String): KeyMessage {

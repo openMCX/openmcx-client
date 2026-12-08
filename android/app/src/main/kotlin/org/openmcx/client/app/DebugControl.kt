@@ -392,7 +392,7 @@ class DebugControl(private val context: Context) {
         "sds-session" -> sdsSession(args)
         // §6.2.8: sds-session-priority emergency|imminent on|off (a re-INVITE in the open session)
         "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off"))
-        // §10.2.5.2.3: fd-media <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
+        // §10.2.5.2.3: fd-media [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
         "fd-media" -> fdMedia(args)
         // §10.2.5.2.4 7): fd-media-answer accept|decline|defer [<id>]; fd-media-policy ask|accept|decline
         "fd-media-answer" -> media().answerFile(args[0], args.getOrNull(1)?.toInt())
@@ -425,6 +425,14 @@ class DebugControl(private val context: Context) {
         "fd-download" -> fdJson(fd().download(args[0]))
         "fd-reject" -> fdJson(fd().reject(args[0]))
         "fd-cancel" -> { fd().cancel(args[0]); "ok" }
+        // TS 24.282 §9.2.1.2 7), 8): mcdata-apps [<Application ID>|<Extended application ID>...]: the phone's applications
+        "mcdata-apps" -> Engine.mcdata!!.applications.let { a ->
+            if (args.isNotEmpty()) { a.ids = args.mapNotNull { it.toIntOrNull() }.toSet(); a.extended = args.filter { it.toIntOrNull() == null && it != "none" }.toSet() }
+            JSONObject().put("applications", JSONArray(a.ids)).put("extended_applications", JSONArray(a.extended))
+        }
+        // §9.2.1.2 3), 4): mcdata-threads: the conversations and their messages
+        "mcdata-threads" -> JSONObject(Engine.mcdata!!.threads.all().entries.associate { (conversation, messages) ->
+            conversation.toString() to JSONArray(messages.map { JSONObject().put("message_id", it.messageId.toString()).put("in_reply_to", it.inReplyTo?.toString() ?: JSONObject.NULL) }) })
         "fd-files" -> JSONArray(fd().records.value.map(::fdJson))
         "fd-discover" -> fd().discover(args.firstOrNull())
         // TS 24.282 §6.2.2.4, §13.2.5.3.2.1, §13.2.4.5.2.2, §13.2.6.3.2.1, §13.2.6.3.2.3: the release of an FD over HTTP.
@@ -550,6 +558,8 @@ class DebugControl(private val context: Context) {
         "video-tamper-pck" -> { mcvideo().tamperNextPck = true; "next PCK tampered" }
         // TS 33.180 §5.2.8.2: video-pck-kms <KMS URI>: the next PCK names that receiver KMS (the key still under this
         // client's KMS), to see the server's KMS Redirect Response and the call keyed again.
+        // TS 33.180 §5.2.8.2.5: mcdata-pck-kms <KMS URI>: the next MCData PCK's receiver KMS named so, to see a KMS Redirect Response
+        "mcdata-pck-kms" -> { Engine.client!!.mcdataProtection!!.mislabelNextPckKms = args[0]; "next MCData PCK's receiver KMS ${args[0]}" }
         "video-pck-kms" -> { mcvideo().mislabelNextPckKms = args[0]; "next PCK's receiver KMS ${args[0]}" }
         "keys" -> JSONObject().put("kms", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.kms?.kmsUri)
             .put("csk_id", Engine.client?.cskOf(org.openmcx.client.body.McService.MCPTT)?.csbId)
@@ -847,7 +857,7 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("granted", true).put("frames", burst?.payloadHashes?.size ?: 0)
     }
 
-    /** `sds <target> <text…> [--disposition none|delivery|read|delivery-read]` */
+    /** `sds [conversation=|reply=|app=|ext-app=] [content=text|hyperlinks] <target> <text…> [--disposition none|delivery|read|delivery-read]` */
     private suspend fun sds(args: List<String>, group: Boolean, toAlias: Boolean = false): Any {
         val service = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
         val words = args.toMutableList()
@@ -860,7 +870,10 @@ class DebugControl(private val context: Context) {
             }
             words.subList(flag, minOf(flag + 2, words.size)).clear()
         }
-        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, toAlias = toAlias)
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
+        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            toAlias = toAlias, payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("plane", sent.plane)
     }
@@ -898,8 +911,11 @@ class DebugControl(private val context: Context) {
         val words = args.toMutableList()
         val flag = words.indexOf("--disposition")
         val disposition = if (flag >= 0) disposition(words.getOrNull(flag + 1)).also { words.subList(flag, minOf(flag + 2, words.size)).clear() } else null
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
         val (target, group) = mediaTarget(words.first())
-        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition)
+        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("plane", sent.plane)
             .put("communication", media().communications.value.lastOrNull()?.let(::mediaJson))
@@ -907,10 +923,12 @@ class DebugControl(private val context: Context) {
 
     private suspend fun sdsSession(args: List<String>): Any = when (args.firstOrNull()) {
         "send" -> {
-            val d = disposition(args.getOrNull(1))
-            val text = args.drop(if (d != null) 2 else 1).joinToString(" ")
-            require(text.isNotBlank()) { "sds-session send [delivery|read|both] <text>" }
-            val sent = media().sessionSend(text, d)
+            val words = args.drop(1).toMutableList()
+            val ids = McdataCommands.messageIds(words)
+            val d = disposition(words.firstOrNull())
+            val text = words.drop(if (d != null) 1 else 0).joinToString(" ")
+            require(text.isNotBlank()) { "sds-session send [conversation=|reply=|app=|ext-app=] [delivery|read|both] <text>" }
+            val sent = media().sessionSend(text, d, ids = ids)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString())
         }
@@ -927,7 +945,9 @@ class DebugControl(private val context: Context) {
         }
     }
 
-    private suspend fun fdMedia(args: List<String>): Any {
+    private suspend fun fdMedia(words: List<String>): Any {
+        val args = words.toMutableList()
+        val ids = McdataCommands.messageIds(args)
         val (target, group) = mediaTarget(args[0])
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
@@ -935,7 +955,7 @@ class DebugControl(private val context: Context) {
         val name = option("name") ?: source.name
         val priority = when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }
         return mediaJson(media().sendFile(target, group, name, source.readBytes(), option("type") ?: AttachmentFiles.mediaType(null, name),
-            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority))
+            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority, ids = ids))
     }
 
     private fun mediaJson(c: org.openmcx.client.mcdata.MediaCommunication): JSONObject = JSONObject()
@@ -948,6 +968,7 @@ class DebugControl(private val context: Context) {
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
         .put("messages", JSONArray(c.messages.map { it.take(120) })).put("pre_established", c.preEstablished)
         .put("resource_priority", c.resourcePriority)
+        .put("application_id", c.applicationId).put("extended_application_id", c.extendedApplicationId?.data)
 
     private fun mcvideo(): McvideoService = Engine.mcvideo ?: throw IllegalStateException("MCVideo not provisioned")
 
@@ -1071,9 +1092,23 @@ class DebugControl(private val context: Context) {
 
     private fun fd(): FdService = Engine.fd ?: throw IllegalStateException("MCData not provisioned")
 
-    /** `fd-send <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
-    private suspend fun fdSend(args: List<String>, group: Boolean): Any {
+    /** `content=text|hyperlinks` taken off [words]: the payload content type (TS 24.282 table 15.2.13-2). */
+    private fun contentType(words: MutableList<String>): Int {
+        if (words.firstOrNull()?.startsWith("content=") != true) return org.openmcx.client.mcdata.PayloadType.TEXT
+        return when (words.removeAt(0).removePrefix("content=")) {
+            "text" -> org.openmcx.client.mcdata.PayloadType.TEXT
+            "hyperlinks" -> org.openmcx.client.mcdata.PayloadType.HYPERLINKS
+            else -> throw IllegalArgumentException("content= is text or hyperlinks")
+        }
+    }
+
+    /** `fd-send [conversation=|reply=|app=|ext-app=] [description=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
+    private suspend fun fdSend(words: List<String>, group: Boolean): Any {
         val service = fd()
+        val args = words.toMutableList()
+        val ids = McdataCommands.messageIds(args)
+        // TS 24.282 §15.2.17: the file-description
+        val description = args[0].takeIf { it.startsWith("description=") }?.also { args.removeAt(0) }?.removePrefix("description=")
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
         val name = args.getOrNull(2) ?: source.name
@@ -1082,7 +1117,8 @@ class DebugControl(private val context: Context) {
             AttachmentFiles.stage(AttachmentFiles.stagingDirectory(context), name,
                 args.getOrNull(3) ?: AttachmentFiles.mediaType(null, name), source.length(), it, limit)
         }
-        return fdJson(service.send(args[0], group, file, metadata))
+        return fdJson(service.send(args[0], group, file,
+            metadata.copy(modified = source.lastModified() / 1000, description = description), ids))
     }
 
     private fun fdJson(r: FdRecord): JSONObject = JSONObject()
@@ -1092,6 +1128,9 @@ class DebugControl(private val context: Context) {
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
+        .put("available_until", r.metadata.availableUntil).put("modified", r.metadata.modified).put("description", r.metadata.description)
+        .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
+        .put("application_id", r.applicationId).put("extended_application_id", r.extendedApplicationId?.data)
 
     private fun annexG(call: Call): Any {
         val service = Engine.mcptt ?: return JSONObject.NULL
@@ -1203,6 +1242,11 @@ class DebugControl(private val context: Context) {
                     .put("disposition", m.disposition?.name).put("displayed", m.displayed).put("notified", m.notified?.name)
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
                     .put("plane", m.plane).put("length", m.text.length)
+                    .put("application_id", m.applicationId).put("extended_application_id", m.extendedApplicationId?.data)
+                    .put("in_reply_to", m.inReplyTo?.toString())
+                    .put("thread", m.thread?.let { JSONObject().put("new_conversation", it.newConversation).put("first", it.first.toString())
+                        .put("in_reply_to_known", it.inReplyToKnown) })
+                    .put("delivered_to", if (m.forApplication) "application" else "user")
             } ?: emptyList<JSONObject>()))
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))

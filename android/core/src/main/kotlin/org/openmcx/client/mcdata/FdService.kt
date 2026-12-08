@@ -61,6 +61,8 @@ interface FdPeer {
     suspend fun awaitAlias(): String? = aliasInUse()
     /** TS 24.282 §10.2.1.1 1) -> §11.1 (McdataTransmission.fd): throws when the file of [size] octets is not allowed. */
     suspend fun transmission(target: String, group: Boolean, size: Long) {}
+    /** TS 24.484 §10.4.2.1: the `<default-file-availability>` of the MCData service configuration, in seconds; null when absent. */
+    fun defaultFileAvailability(): Long? = null
 }
 
 /** [FdPeer] on the running [McxClient]. */
@@ -89,6 +91,7 @@ class ClientFdPeer(private val client: McxClient) : FdPeer {
     override fun aliasInUse() = client.aliasesOf(org.openmcx.client.body.McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     override suspend fun awaitAlias() = client.awaitAlias(org.openmcx.client.body.McService.MCDATA)
     override suspend fun transmission(target: String, group: Boolean, size: Long) = McdataTransmission.fd(client, target, group, size)
+    override fun defaultFileAvailability() = client.mcdataTxLimits?.defaultFileAvailability
 }
 
 /**
@@ -109,6 +112,14 @@ class FdService(
     val records: StateFlow<List<FdRecord>> = _records
     /** Called for each new incoming offer (for a user notification). */
     var onOffer: ((FdRecord) -> Unit)? = null
+    /** The applications a file may be for (TS 24.282 §10.2.1.2.2 5), 6), §10.2.1.2.3 2), 2A)). */
+    var applications = McdataApplications()
+    /** The conversations, shared with the SDS (TS 24.282 §10.2.1.2.2 1), 2), §10.2.1.2.3 8)b), c)). */
+    var threads = McdataThreads()
+    private fun thread(r: FdRecord) =
+        threads.add(UUID.fromString(r.conversationId), UUID.fromString(r.id), r.inReplyTo?.let(UUID::fromString))
+    /** Called for each FD NETWORK NOTIFICATION (§12.4.4 6), 7)), with the file's record and the application it is for (null: the user). */
+    var onNetworkNotification: ((FdNetworkNotification, FdRecord?, application: String?) -> Unit)? = null
 
     @Volatile private var discovered: String? = null
     @Volatile private var discovery: CompletableDeferred<String>? = null
@@ -214,9 +225,13 @@ class FdService(
 
     /**
      * Upload [file] and send its FD request to [target], a user or (with [group]) a group. Returns
-     * the record, SENT when the MCData server accepted the request and FAILED otherwise.
+     * the record, SENT when the MCData server accepted the request and FAILED otherwise. [ids]: the conversation, the
+     * message replied to and the application the file is for (§6.2.2.2 3), 5), 7)).
      */
-    suspend fun send(target: String, group: Boolean, file: File, metadata: FileMetadata): FdRecord {
+    suspend fun send(target: String, group: Boolean, file: File, about: FileMetadata, ids: MessageIds = MessageIds()): FdRecord {
+        // §6.2.2.2 11), §15.2.17: the file's availability, the service configuration's unless it has its own, and description.
+        val metadata = about.copy(description = about.description ?: about.name,
+            availableUntil = about.availableUntil ?: peer.defaultFileAvailability()?.takeIf { it > 0 }?.let { clock() + it })
         val size = file.length()
         if (!file.isFile || size != metadata.size) throw FdError("the staged file does not match its metadata")
         try {
@@ -229,8 +244,9 @@ class FdService(
             peer.transmission(target, group, size)
         } catch (e: IllegalArgumentException) { throw FdError(e.message ?: "file not allowed") }
         catch (e: SdsError) { throw FdError(e.message ?: "file not allowed") }
-        val record = FdRecord(UUID.randomUUID().toString(), UUID.randomUUID().toString(), FdDirection.OUTGOING, target,
-            if (group) target else null, metadata, localPath = file.path, state = FdState.STAGED, completionRequested = true)
+        val record = FdRecord(UUID.randomUUID().toString(), ids.conversation().toString(), FdDirection.OUTGOING, target,
+            if (group) target else null, metadata, localPath = file.path, state = FdState.STAGED, completionRequested = true,
+            applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId, inReplyTo = ids.inReplyTo?.toString())
         add(record)
         var sealed: File? = null
         return try {
@@ -265,7 +281,8 @@ class FdService(
             if (!trusted(url, base)) throw FdError("upload answered with an untrusted file URL")
             update(record.id) { it.copy(state = FdState.SENDING, url = url, transferred = size) }
             val signalling = FdSignalling(clock(), UUID.fromString(record.conversationId), UUID.fromString(record.id), url,
-                described.encode(), completionRequested = true)
+                described.encode(), completionRequested = true, applicationId = ids.applicationId, inReplyTo = ids.inReplyTo,
+                extendedApplicationId = ids.extendedApplicationId)
             // TS 24.282 §10.2.4.2.1 1)b)ii) (§22): the functional alias in use, while active; the client ID (as Linux).
             // An alias chosen while its activation is awaited is waited for (TS 37.579-7 6.2.14 step 2).
             val alias = peer.awaitAlias()
@@ -277,6 +294,7 @@ class FdService(
             keyMessage?.let { parts += Part(McdataProtection.MIKEY, it.toByteArray()) }
             val response = peer.send(parts)
             if (!response.isSuccess) throw FdError("FD request: ${status(response)}")
+            thread(record)
             event("sent ${metadata.name} (${metadata.size} bytes) to $target: ${response.status}")
             update(record.id) { it.copy(state = FdState.SENT) }!!
         } catch (e: CancellationException) {
@@ -317,6 +335,7 @@ class FdService(
             if (!record.accepted) {
                 notify(record, FdNotificationType.ACCEPTED)
                 update(id) { it.copy(accepted = true) }
+                thread(record) // §10.2.1.2.2 1), 2), §10.2.1.2.3 8)b), c)
             }
             update(id) { it.copy(state = FdState.DOWNLOADING, transferred = 0, error = null) }
             val url = record.url!!
@@ -388,7 +407,9 @@ class FdService(
         }
         if (type == TerminationType.EXTENSION_RESPONSE && accept == null) throw FdError("accept or reject the extension")
         val own = !record.incoming
-        val message = FdHttpTermination(UUID.fromString(record.conversationId), UUID.fromString(record.id), type,
+        // §6.2.2.4 3): the application the distribution is for.
+        val message = FdHttpTermination(UUID.fromString(record.conversationId), UUID.fromString(record.id), type, record.applicationId,
+            extendedApplicationId = record.extendedApplicationId,
             extensionAccepted = if (type == TerminationType.EXTENSION_RESPONSE) accept else null, fileUrl = record.url)
         val info = McdataInfo(
             requestType = if (own) (if (record.group != null) "group-fd" else "one-to-one-fd") else null,
@@ -415,10 +436,16 @@ class FdService(
     /**
      * The server's FD HTTP TERMINATION: the answer to a release (§6.3.6.1), a transmission stopped by policy
      * (§13.2.3.3.4), the intent to release (§13.2.4.5.2.1, with the controller PSI for an extension request) and the
-     * answer to an extension request (§13.2.4.5.2.3).
+     * answer to an extension request (§13.2.4.5.2.3). [reason]: the Reason header field it came with.
      */
-    private fun termination(info: McdataInfo?, message: FdHttpTermination) {
+    private fun termination(info: McdataInfo?, message: FdHttpTermination, reason: String?) {
         val id = message.messageId.toString()
+        // §13.2.2.3.2.1.2 3): given to the application it names, else to the user.
+        val application = applicationName(message.applicationId, message.extendedApplicationId)
+        // §13.2.3.3.2.1 3): a stopped transmission is the one with this conversation, message and FILE URL together; the
+        // other messages name the distribution by its Message ID.
+        val record = record(id)?.takeIf { message.type != TerminationType.TRANSMISSION_STOPPED ||
+            (it.conversationId == message.conversationId.toString() && it.url == message.fileUrl) }
         val state = when (message.type) {
             TerminationType.RESPONSE -> if (message.releaseSucceeded == true) "terminated" else "termination failed"
             TerminationType.TRANSMISSION_STOPPED -> "stopped"
@@ -427,14 +454,15 @@ class FdService(
             TerminationType.EXTENSION_REQUEST -> "extension requested"
             else -> message.type.name.lowercase()
         }
-        event("FD $id: $state")
-        update(id) { it.copy(release = state, controllerPsi = info?.controllerPsi ?: it.controllerPsi) }
+        event("FD $id: $state, for ${application ?: "the user"}${reason?.let { " ($it)" } ?: ""}${if (record == null) " (unknown file)" else ""}")
+        if (record == null) return
+        update(id) { it.copy(release = state, releaseReason = reason ?: it.releaseReason, controllerPsi = info?.controllerPsi ?: it.controllerPsi) }
     }
 
     /** An FD NOTIFICATION to the originator (§12.2.1.1). */
     private suspend fun notify(record: FdRecord, type: FdNotificationType) {
         val notice = FdNotification(type, clock(), UUID.fromString(record.conversationId), UUID.fromString(record.id),
-            sender = peer.userId, applicationId = record.applicationId)
+            sender = peer.userId, applicationId = record.applicationId, extendedApplicationId = record.extendedApplicationId)
         val parts = listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = record.group).encode().toByteArray()),
             Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOf(record.peer)).toByteArray()),
             Part(McdataService.SIGNALLING, notice.encode()))
@@ -468,10 +496,10 @@ class FdService(
                 return 606 to listOf("Warning" to McdataProtection.WARNING_136)
             }
         }
-        return receiveParts(parts, info) to emptyList()
+        return receiveParts(parts, info, request.headers["Reason"]) to emptyList()
     }
 
-    private fun receiveParts(parts: List<Part>, info: McdataInfo?): Int {
+    private fun receiveParts(parts: List<Part>, info: McdataInfo?, reason: String?): Int {
         if (info?.requestType == "msf-disc-res") {
             val uri = info.controllerPsi ?: return 400
             discovery?.complete(uri) ?: event("unsolicited discovery answer")
@@ -484,7 +512,7 @@ class FdService(
                 FD_SIGNALLING -> offer(info ?: return 400, FdSignalling.decode(part.content))
                 FD_NOTIFICATION -> notification(info, FdNotification.decode(part.content))
                 FD_NETWORK_NOTIFICATION -> networkNotification(FdNetworkNotification.decode(part.content))
-                FdHttpTermination.MESSAGE_TYPE -> termination(info, FdHttpTermination.decode(part.content))
+                FdHttpTermination.MESSAGE_TYPE -> termination(info, FdHttpTermination.decode(part.content), reason)
                 else -> event("ignored FD message type ${MessageType.of(part.content)}")
             }
         } catch (e: McdataCodecError) {
@@ -502,17 +530,22 @@ class FdService(
     private fun offer(info: McdataInfo, signalling: FdSignalling) {
         val id = signalling.messageId.toString()
         if (record(id) != null) { event("duplicate FD request $id"); return }
-        // This client has no MCData applications: requests for one are discarded (§10.2.1.2.1).
-        if (signalling.applicationId != null) { event("FD request $id for application ${signalling.applicationId} discarded"); return }
+        // §10.2.1.2.2 5), 6), §10.2.1.2.3 2)b), 2A)b): for an application this phone does not have.
+        val application = applicationName(signalling.applicationId, signalling.extendedApplicationId)
+        if (!applications.accepts(signalling.applicationId, signalling.extendedApplicationId)) {
+            event("FD request $id for $application discarded: unknown application"); return
+        }
         val metadata = FileMetadata.parse(signalling.metadata ?: throw McdataCodecError("FD request without metadata"))
         val sender = info.callingUserId ?: signalling.sender ?: throw McdataCodecError("FD request without a sender")
         if (sender == peer.userId) return
         val record = FdRecord(id, signalling.conversationId.toString(), FdDirection.INCOMING, sender, info.callingGroupId, metadata,
             url = signalling.fileUrl, state = FdState.OFFERED, completionRequested = signalling.completionRequested,
-            mandatory = signalling.mandatoryDownload)
+            mandatory = signalling.mandatoryDownload, applicationId = signalling.applicationId,
+            extendedApplicationId = signalling.extendedApplicationId, inReplyTo = signalling.inReplyTo?.toString())
         add(record)
-        event("offered ${metadata.name} (${metadata.size} bytes) by $sender${record.group?.let { " on $it" } ?: ""}")
-        onOffer?.invoke(record)
+        event("offered ${metadata.name} (${metadata.size} bytes) by $sender${record.group?.let { " on $it" } ?: ""}${application?.let { ", for $it" } ?: ""}")
+        // §10.2.1.2.2 5)a), 6)a), §10.2.1.2.3 2)a), 2A)a): a file for an application is not the user's.
+        if (!record.forApplication) onOffer?.invoke(record)
         if (record.mandatory) scope.launch { runCatching { download(id) } }
         else tdu2[id] = scope.launch {
             // §10.2.1.2.3: no decision before TDU2 expires defers the download.
@@ -534,8 +567,12 @@ class FdService(
 
     private fun networkNotification(notice: FdNetworkNotification) {
         val id = notice.messageId.toString()
-        val record = record(id) ?: return
-        event("file $id ${notice.type.name.lowercase()} by the network")
+        val record = record(id)
+        // §12.4.4 6), 7): to the application the notification names, else to the user.
+        val application = applicationName(notice.applicationId, notice.extendedApplicationId)
+        event("file $id ${notice.type.name.lowercase()} by the network, for ${application ?: "the user"}${if (record == null) " (unknown file)" else ""}")
+        onNetworkNotification?.invoke(notice, record, application)
+        if (record == null) return
         if (record.state == FdState.COMPLETED || !record.incoming) return
         tdu2.remove(id)?.cancel()
         transfers[id]?.cancel()

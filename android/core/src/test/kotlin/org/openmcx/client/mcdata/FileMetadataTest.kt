@@ -31,4 +31,17 @@ class FileMetadataTest {
         assertThrows(McdataCodecError::class.java) { FileMetadata.parse("file-selector:name:\"x\" type:text/plain size:1 hash:sha-256:AA") }
         assertThrows(IllegalArgumentException::class.java) { FileMetadata("a\r\nInjected: x", "text/plain", 1, null, null).encode() }
     }
+
+    /** TS 24.282 §15.2.17: file-selector, file-date (RFC 5547), file-availability and file-description, one per line. */
+    @Test fun dateAvailabilityAndDescription() {
+        val metadata = FileMetadata("a.pdf", "application/pdf", 10, null, 1_790_000_000, 1_790_000_000, "the plan")
+        val text = "file-selector:name:\"a.pdf\" type:application/pdf size:10\r\n" +
+            "file-date:modification:\"Mon, 21 Sep 2026 14:13:20 +0000\"\r\n" +
+            "file-availability:Mon, 21 Sep 2026 14:13:20 +0000\r\nfile-description:the plan"
+        assertEquals(text, metadata.encode())
+        assertEquals(metadata, FileMetadata.parse(text))
+        assertNull(FileMetadata.parse("file-selector:name:\"x\" size:1\r\nfile-date:creation:\"Mon, 21 Sep 2026 14:13:20 +0000\"").modified)
+        // A description cannot add a line.
+        assertEquals(4, metadata.copy(description = "a\r\nfile-selector:x").encode().split("\r\n").size)
+    }
 }

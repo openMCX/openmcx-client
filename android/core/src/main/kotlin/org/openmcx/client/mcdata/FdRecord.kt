@@ -46,7 +46,14 @@ data class FdRecord(
     val release: String? = null,
     /** TS 24.282 §13.2.4.5.2.1: the controlling function's PSI, for an extension request (§13.2.4.5.2.2 3)a)). */
     val controllerPsi: String? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
+    /** TS 24.282 §6.2.2.2 5): the Message ID of the message the file is in reply to. */
+    val inReplyTo: String? = null,
+    /** TS 24.282 §13.2.3.3.2.1 3): the reason the server gave with the release. */
+    val releaseReason: String? = null,
 ) {
+    /** TS 24.282 §10.2.1.2.2 5), 6): a file for an application, not for the user. */
+    val forApplication get() = applicationId != null || extendedApplicationId != null
     val incoming get() = direction == FdDirection.INCOMING
     /** An incoming file the user can still fetch. */
     val downloadable get() = incoming && state in setOf(FdState.OFFERED, FdState.DEFERRED, FdState.FAILED, FdState.INTERRUPTED) && url != null
@@ -56,11 +63,14 @@ data class FdRecord(
         group?.let { put("group", it) }
         put("name", metadata.name); put("type", metadata.mediaType); put("size", metadata.size)
         metadata.sha256?.let { put("sha256", it) }; metadata.availableUntil?.let { put("available_until", it) }
+        metadata.modified?.let { put("modified", it) }; metadata.description?.let { put("description", it) }
         url?.let { put("url", it) }; localPath?.let { put("local_path", it) }
         put("state", state.name); put("transferred", transferred); error?.let { put("error", it) }
         put("notifications", buildJsonObject { notifications.forEach { (k, v) -> put(k, v.name) } })
         put("completion_requested", completionRequested); put("mandatory", mandatory)
         applicationId?.let { put("application_id", it) }
+        extendedApplicationId?.let { put("extended_application_id", it.data); put("extended_application_type", it.type) }
+        inReplyTo?.let { put("in_reply_to", it) }; releaseReason?.let { put("release_reason", it) }
         put("accepted", accepted); put("at", at)
         release?.let { put("release", it) }; controllerPsi?.let { put("controller_psi", it) }
     }
@@ -73,13 +83,16 @@ data class FdRecord(
             return FdRecord(
                 id = s("id")!!, conversationId = s("conversation_id")!!, direction = FdDirection.valueOf(s("direction")!!),
                 peer = s("peer")!!, group = s("group"),
-                metadata = FileMetadata(s("name")!!, s("type")!!, l("size")!!, s("sha256"), l("available_until")),
+                metadata = FileMetadata(s("name")!!, s("type")!!, l("size")!!, s("sha256"), l("available_until"), l("modified"), s("description")),
                 url = s("url"), localPath = s("local_path"), state = FdState.valueOf(s("state")!!),
                 transferred = l("transferred") ?: 0, error = s("error"),
                 notifications = (o["notifications"] as? JsonObject)?.mapValues { FdNotificationType.valueOf(it.value.jsonPrimitive.content) } ?: emptyMap(),
                 completionRequested = b("completion_requested"), mandatory = b("mandatory"),
                 applicationId = l("application_id")?.toInt(), accepted = b("accepted"), at = l("at") ?: 0,
                 release = s("release"), controllerPsi = s("controller_psi"),
+                extendedApplicationId = s("extended_application_id")?.let {
+                    ExtendedApplicationId(l("extended_application_type")?.toInt() ?: ExtendedApplicationId.TEXT, it) },
+                inReplyTo = s("in_reply_to"), releaseReason = s("release_reason"),
             )
         }
     }

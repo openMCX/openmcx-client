@@ -34,28 +34,34 @@ internal object FdMedia {
      * 8)a0), 9)c)-d)).
      */
     suspend fun send(service: McdataMediaService, target: String, group: Boolean, name: String, contents: ByteArray, type: String,
-                     mandatory: Boolean, completion: Boolean, priority: String): MediaCommunication {
+                     mandatory: Boolean, completion: Boolean, priority: String, ids: MessageIds = MessageIds()): MediaCommunication {
         val s = service.internals
         val emergency = priority == "emergency"; val imminent = priority == "imminent"
         if (priority != "normal" && AdhocTarget.of(target) != null) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
         // TS 24.282 §10.2.5.2.3 9)a), a1) and §11.1 2), 4), 6): the service configuration and the group document allow it.
         s.peer.transmission("fd", target, group, contents.size.toLong())
-        val c = service.outgoing("fd", target, group)
+        val c = service.outgoing("fd", target, group, ids.conversation())
+        c.applicationId = ids.applicationId; c.extendedApplicationId = ids.extendedApplicationId
         c.emergency = emergency; c.imminentPeril = imminent
         s.add(c)
         var local = s.protect(c, s.localMedia("sendonly", acceptTypes = listOf(McdataService.SIGNALLING)), target, group)
         // RFC 5547: the selector describes what is transferred, which for a protected file is its protected series.
-        val transferred = c.key?.let { key -> s.peer.protection?.sealFile(contents, key) } ?: contents
-        val sha = FdService.sha256Bytes(transferred)
-        val selector = FileMetadata(name, type, transferred.size.toLong(), sha).encode().removePrefix("file-selector:")
-        local = local.copy(fileSelector = selector, fileTransferId = org.openmcx.client.msrp.MsrpMessage.newIdent(16),
+        var transferred = contents
+        fun described(media: MsrpMedia): MsrpMedia {
+            transferred = c.key?.let { key -> s.peer.protection?.sealFile(contents, key) } ?: contents
+            val sha = FdService.sha256Bytes(transferred)
+            c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha
+            return media.copy(fileSelector = FileMetadata(name, type, transferred.size.toLong(), sha).encode().removePrefix("file-selector:"))
+        }
+        local = described(local).copy(fileTransferId = org.openmcx.client.msrp.MsrpMessage.newIdent(16),
             fileDate = "creation:\"${date.format(Instant.ofEpochSecond(s.clock()))}\"", fileDescription = name)
-        val signalling = FdSignalling(s.clock(), UUID.randomUUID(), UUID.randomUUID(), "", completionRequested = completion,
-            mandatoryDownload = mandatory)
+        // TS 24.282 §6.2.2.3 3), 5), 7): the conversation, the message replied to, the application the file is for.
+        val signalling = FdSignalling(s.clock(), c.conversationId, UUID.randomUUID(), "", completionRequested = completion,
+            mandatoryDownload = mandatory, applicationId = ids.applicationId, inReplyTo = ids.inReplyTo,
+            extendedApplicationId = ids.extendedApplicationId)
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
-        c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha
         val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent)
         val parts = s.targetParts(target, group, info, local)
         parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
@@ -65,16 +71,11 @@ internal object FdMedia {
         // §6.2.8.1.1, §6.2.8.1.9), its response granting or returning them (§6.2.8.1.4, §6.2.8.1.5, §6.2.8.3.4, §6.2.8.3.5).
         val level = service.priority.level(group, c.adhoc, target, emergency, imminent)
         if (emergency || imminent) service.priority.requested(group, target, emergency, imminent, false)
-        try { s.establish(c, parts, s.headers("fd", level), local) }
+        try { s.establish(c, parts, s.headers("fd", level), local, ::described) }
         catch (e: SdsError) { if (emergency || imminent) service.priority.answered(e.status ?: 500, null); throw e }
         if (emergency || imminent) service.priority.answered(c.status ?: 200, c.warning)
-        try {
-            c.msrp!!.send(McdataMediaService.FILE, transferred)
-        } catch (e: Exception) {
-            c.dialog?.let { s.peer.bye(it) }
-            s.fail(c, "file not sent: ${e.message}")
-            throw SdsError("file not sent: ${e.message}")
-        }
+        s.transmit(c, "file") { it.send(McdataMediaService.FILE, transferred) }
+        s.sds.threads.add(c.conversationId, signalling.messageId, signalling.inReplyTo)
         c.state = "delivered"; s.changed(c)
         c.msrp?.close()
         // TS 24.282 §10.2.5.2.3: the BYE once the file is transferred (the Reason of §9.2.3.2.3 is a standalone SDS's).
@@ -97,8 +98,16 @@ internal object FdMedia {
         val (signalling, metadata) = try {
             FdSignalling.decode(signallingPart.content, mediaPlane = true) to FileMetadata.parse("file-selector:$selector")
         } catch (e: McdataCodecError) { tx.respond(488); s.event("FD offer refused: ${e.message}"); return false }
+        // TS 24.282 §10.2.1.2.2 5), 6), §10.2.1.2.3 2), 2A): for an application this phone does not have, discarded: the
+        // INVITE refused with a 480 (§10.2.5.2.4 1)c), 2)), which no other clause answers.
+        val application = applicationName(signalling.applicationId, signalling.extendedApplicationId)
+        if (!s.sds.applications.accepts(signalling.applicationId, signalling.extendedApplicationId)) {
+            tx.respond(480); s.event("file ${metadata.name} for $application refused: unknown application"); return false
+        }
+        c.applicationId = signalling.applicationId; c.extendedApplicationId = signalling.extendedApplicationId
         c.file = FdMediaOffer(signalling, metadata, selector)
         c.messageId = signalling.messageId
+        c.conversationId = signalling.conversationId
         c.fileName = metadata.name; c.fileSize = metadata.size; c.sha256 = metadata.sha256
         c.transferredSize = metadata.size; c.transferredSha256 = metadata.sha256
         c.state = "offered"
@@ -121,7 +130,10 @@ internal object FdMedia {
         }
         c.decision = null
         return when (final) {
-            "accept" -> true
+            "accept" -> {
+                s.sds.threads.add(signalling.conversationId, signalling.messageId, signalling.inReplyTo) // §10.2.5.2.4 7)d)viii)
+                true
+            }
             "cancelled" -> {
                 // TS 24.282 §6.2.8.4.1 2): the MDEG, MDIG and MDEPP the invitation changed are restored.
                 c.priorityBefore?.let(service.priority::restore)
@@ -169,7 +181,7 @@ internal object FdMedia {
         s.listener?.file(c, contents)
         if (offer.signalling.completionRequested) {
             val notice = FdNotification(FdNotificationType.COMPLETED, s.clock(), offer.signalling.conversationId, offer.signalling.messageId,
-                sender = s.peer.userId)
+                sender = s.peer.userId, applicationId = c.applicationId, extendedApplicationId = c.extendedApplicationId)
             val parts = listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = c.group).encode().toByteArray()),
                 Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOfNotNull(c.peer)).toByteArray()),
                 Part(McdataService.SIGNALLING, notice.encode()))
