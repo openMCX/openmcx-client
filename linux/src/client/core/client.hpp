@@ -2615,11 +2615,27 @@ private:
 
   void mcdata_adhoc_answered(const SipResponse &response);
 
+  // TS 24.282 clauses 24.1, 24.2.2.1.1, 24.2.2.1.2 and 24.2.7.2 with TS 33.180 clause 8.4: the end-to-end security of
+  // ad hoc group data communications. mcdata_adhoc_security_: the preconfigured group of each ad hoc group this client
+  // was told (a determination, a 2xx, a received communication); mcdata_adhoc_key_groups_: those groups, whose GMK is
+  // subscribed to (update_key_subscriptions) with the configured ones (mcdata.adhoc_security_groups);
+  // mcdata_media_security_group_: the one of the media plane communication in progress.
+  std::map<std::string, std::string> mcdata_adhoc_security_;
+  std::set<std::string> mcdata_adhoc_key_groups_;
+  std::string mcdata_media_security_group_;
+  std::vector<std::string> mcdata_adhoc_security_groups() const;
+  // The preconfigured group this client protects a communication to the ad hoc group spec with, or empty.
+  std::string mcdata_adhoc_key_group(const std::string &spec) const;
+  void mcdata_adhoc_security_learned(const std::string &group, const std::string &preconfigured);
+  // Ad hoc group determination (clause 24.2.7.2); determined: called with the ad hoc group identity of the 2xx.
+  void mcdata_adhoc_determine(const std::string &spec, std::function<void(const std::string &)> determined);
+
   void mcdata_send_sds(const SdsRequest &request);
 
   // PCK or GMK protection of an SDS DATA PAYLOAD (TS 24.282 clause 6.6.3.2); the key's identifier, empty if none.
+  // adhoc_key_group: the preconfigured group of the ad hoc group an ad hoc group SDS goes to (empty: none).
   std::optional<std::uint32_t> mcdata_protect_sds(const SdsRequest &request, std::vector<BodyPart> &parts,
-                                                  std::string &data);
+                                                  std::string &data, const std::string &adhoc_key_group);
   // Response to a standalone SDS, with the retry to a functional alias's selected MCData ID.
   void mcdata_sds_response(const std::string &id, const SdsRequest &retry, const SipResponse &response);
 

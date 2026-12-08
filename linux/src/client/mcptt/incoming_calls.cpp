@@ -297,6 +297,17 @@ SipResponse Client::priority_notice(const SipMessage &message) {
     response.status_code = 403;
     return response;
   }
+  // TS 24.379 clause 6.3.3.3 (its last list) and annex F.1.3 n): the controlling function's SIP INFO request in the
+  // dialog of a group call that went ahead without all required members (2xx with warning 111), with a
+  // <non-acknowledged-user> element for each "of the invited members that have not sent a SIP 200 (OK) response":
+  // answered 200 (OK) and shown to the user. It carries no priority indication and changes no group state.
+  if (in_call_info && !info.non_acknowledged_users.empty()) {
+    if (!status_.contains("acknowledged_call") || !status_["acknowledged_call"].is_object())
+      status_["acknowledged_call"] = Json::object();
+    status_["acknowledged_call"]["non_acknowledged_users"] = info.non_acknowledged_users;
+    event("non_acknowledged_users", {{"group", info.calling_group}, {"users", info.non_acknowledged_users}});
+    return response;
+  }
   if (info.broadcast == true) {
     response.status_code = 488;
     return response;

@@ -14,11 +14,22 @@ namespace mcx {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.3.2.1 step 2 and TS 33.180 clause 8.4: a one-to-one offer carries a new PCK when there is no
-// security context with the peer; a group communication uses the GMK. Ad hoc groups stay clear.
+// security context with the peer; a group communication uses the GMK. TS 24.282 clause 24.2.2.1.1 with clause 24.1: an
+// ad hoc group communication ("adhoc=<ad hoc group>") uses the GMK of the preconfigured group this client expects for
+// it (mcdata_adhoc_key_group; its INVITE then asks for <end-to-end-security>, and the 2xx must name that group); it
+// stays in the clear when there is none.
 void Client::mcdata_media_protect(MsrpMedia &offer, const std::string &target, bool group, bool adhoc) {
   mcdata_media_key_.reset();
+  mcdata_media_security_group_.clear();
   mcdata_media_peer_ = group || adhoc ? std::string{} : target;
-  if (!mcdata_protected() || adhoc) return;
+  if (!mcdata_protected()) return;
+  if (adhoc) {
+    const auto key_group = mcdata_adhoc_key_group(target.substr(6));
+    if (key_group.empty()) return;
+    mcdata_media_key_ = gmk_for(key_group);
+    mcdata_media_security_group_ = key_group;
+    return;
+  }
   if (group) {
     mcdata_media_key_ = mcdata_gmk_for(target);
     return;
@@ -42,6 +53,7 @@ mcdata::Info Client::mcdata_media_origin() const {
   mcdata::Info info;
   info.calling_user = mcdata_media_peer_;
   info.calling_group = !mcdata_media_group_.empty() ? mcdata_media_group_ : mcdata_session_group_;
+  info.preconfigured_group = mcdata_media_security_group_; // TS 24.282 clause 24.2.2.1.2 step 6: an ad hoc group's
   return info;
 }
 
@@ -135,6 +147,9 @@ void Client::mcdata_open_session(const std::string &target, bool group, const st
   auto offer = pre ? mcdata_pre_media("sendrecv") : mcdata_media_offer();
   offer.direction = "sendrecv"; // TS 24.282 clause 9.2.4.2.1 step 1c: an SDS session, one-to-one, group or ad hoc
   mcdata_media_protect(offer, target, group, adhoc);
+  // TS 24.282 clause 24.2.2.1.1 step 7 c) iii): "if end-to-end security needs to be established for the MCData adhoc
+  // group session, the <end-to-end-security> element set to "true"".
+  if (adhoc && !mcdata_media_security_group_.empty()) info.end_to_end_security = true;
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
   if (adhoc) {
     if (!participants.empty()) parts.push_back({resource_lists_mime, resource_list_xml(participants)});
@@ -257,12 +272,12 @@ void Client::mcdata_media_answered(const SipResponse &raw, const char *what) {
   }
   mcdata_krr_count_ = 0;
   try {
+    mcdata_adhoc_answered(response); // before the MSRP connection: a 2xx that disagrees on the security sends nothing
     for (const auto &part : response.parts)
       if (part.content_type.starts_with("application/sdp")) {
         mcdata_media_connect(parse_msrp_sdp(part.body));
         mcdata_media_result_["state"] = "connecting";
       }
-    mcdata_adhoc_answered(response);
   } catch (const std::exception &error) {
     mcdata_media_result_["state"] = "sdp-failed";
     failure(error.what());
@@ -287,12 +302,12 @@ void Client::mcdata_session_answered(const SipResponse &raw) {
     return;
   }
   try {
+    mcdata_adhoc_answered(response); // before the MSRP connection, as for a standalone SDS
     for (const auto &part : response.parts)
       if (part.content_type.starts_with("application/sdp")) {
         mcdata_media_connect(parse_msrp_sdp(part.body));
         mcdata_media_result_["state"] = "open";
       }
-    mcdata_adhoc_answered(response);
     // TS 24.282 clause 25.2 2): the MCData session identity of the group session (the focus's Contact)
     mcdata_session_uri_ = contact_uri_of(get_header(raw.headers, "Contact"));
     if (mcdata_session_adhoc_ && mcdata_adhoc_last_.is_object()) mcdata_adhoc_last_["uri"] = mcdata_session_uri_;
@@ -555,6 +570,8 @@ void Client::mcdata_send_file_media(const std::string &target, bool group, const
   if (!mcdata_alias_in_use_.empty() && mcdata_aliases_active_.contains(mcdata_alias_in_use_))
     info.functional_alias = mcdata_alias_in_use_;
   const auto participants = adhoc ? mcdata_adhoc_target(target.substr(6), info) : std::vector<std::string>{};
+  // TS 24.282 clause 24.2.2.1.1 step 6 e) ii) C): <end-to-end-security> "true" for a protected ad hoc group file.
+  if (adhoc && !mcdata_media_security_group_.empty()) info.end_to_end_security = true;
   mcdata_media_priority_request_ = emergency || imminent;
   if (mcdata_media_priority_request_) mcdata_session_priority_state(info, target, group, emergency, imminent, false);
   mcdata::FdSignalling signalling; // TS 24.282 clause 6.2.2.3: no Payload IE, no metadata IE
@@ -653,6 +670,8 @@ void Client::mcdata_send_media_sds(const std::string &target, const std::string 
   // "a=sendonly": a standalone SDS (TS 24.282 clause 9.2.3.2.1)
   auto offer = pre ? mcdata_pre_media("sendonly") : mcdata_media_offer();
   mcdata_media_protect(offer, target, group, adhoc);
+  // TS 24.282 clause 24.2.2.1.1 step 5 e) ii) C): <end-to-end-security> "true" for a protected ad hoc group SDS.
+  if (adhoc && !mcdata_media_security_group_.empty()) info.end_to_end_security = true;
   mcdata_media_pending_[1].second = mcdata_media_payload(mcdata_media_pending_[1].second);
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
   if (adhoc) {

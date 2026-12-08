@@ -1786,8 +1786,78 @@ void test_adhoc_busy_rejection() {
 
 } // namespace
 
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.3.3.3 (the acknowledged group call, the controlling function's side of what the client receives):
+// step 1 a) ii): the SIP 200 (OK) to the group call request carries "the warning text set to "111 group call proceeded
+// without all required group members""; then, "Upon receiving a SIP ACK", a SIP INFO request with "the Info-Package
+// header field set to g.3gpp.mcptt-info" and "a <non-acknowledged-user> element containing the MCPTT ID of each of the
+// invited members that have not sent a SIP 200 (OK) response". The client shows both (status "acknowledged_call") and
+// answers the INFO 200 (OK); the group's priority state is not touched. Step 2 a): the SIP 480 with warning 112 is the
+// call's failure. A call answered without warning 111 shows nothing.
+void test_acknowledged_group_call() {
+  const std::string carol = "sip:carol.mcptt@mcx.test";
+  auto c = ready_client();
+  c->group_call_command("call");
+  auto dialog = c->dialog_;
+  check(c->status_["acknowledged_call"].is_null(), "6.3.3.3: nothing shown before the answer");
+  harness::answer_last("INVITE", harness::response(200, {{"Warning", "399 mcx.test \"111 group call proceeded without "
+                                                                     "all required group members\""}}));
+  c->call_state(dialog, SipCallState::confirmed, 200);
+  drain(*c);
+  check(c->status_["acknowledged_call"].value("proceeded_without_required", false),
+        "TS 24.379 6.3.3.3 1)a)ii): the 2xx with warning 111 is shown: the call went ahead without required members");
+  check(c->status_["acknowledged_call"]["non_acknowledged_users"].empty(), "6.3.3.3: no list before the SIP INFO request");
+  check(!c->dialog_.empty() && c->status_["last_call_failure"].is_null(), "6.3.3.3 1): the call is established");
+  McpttInfo info;
+  info.request_uri = alice;
+  info.calling_group = operations;
+  info.non_acknowledged_users = {bob, carol};
+  auto notice = server_request(*c, "INFO", info, dialog);
+  notice.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  const auto corrections = c->status_.value("priority_corrections_received", 0u);
+  check(c->incoming_clear(notice).status_code == 200, "TS 24.379 6.3.3.3: the SIP INFO request is answered 200 (OK)");
+  check(c->status_["acknowledged_call"]["non_acknowledged_users"] == mcx::Json::array({bob, carol}),
+        "TS 24.379 6.3.3.3, annex F.1.3 n): the <non-acknowledged-user> MCPTT IDs are shown");
+  check(c->status_["acknowledged_call"].value("proceeded_without_required", false), "6.3.3.3: the warning stays shown");
+  check(!c->emergency_ && !c->imminent_ && c->status_.value("priority_corrections_received", 0u) == corrections,
+        "6.3.3.3: the list is no priority notice: the group's state is unchanged");
+  // Not in the call's dialog, or without the info package: refused as any other INFO (clause 6.2.8.1.13).
+  auto elsewhere = server_request(*c, "INFO", info, "another-dialog");
+  elsewhere.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  check(c->incoming_clear(elsewhere).status_code == 403, "6.3.3.3: a list outside the call's dialog is refused");
+  check(c->incoming_clear(server_request(*c, "INFO", info, dialog)).status_code == 403,
+        "6.3.3.3: a list without the Info-Package g.3gpp.mcptt-info is refused");
+  // For another user: refused.
+  info.request_uri = bob;
+  auto other = server_request(*c, "INFO", info, dialog);
+  other.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  check(c->incoming_clear(other).status_code == 403, "6.3.3.3: a list addressed to another user is refused");
+
+  // A call every required member acknowledged: no warning, nothing shown; the former call's list is gone.
+  auto d = ready_client();
+  d->status_["acknowledged_call"] = {{"proceeded_without_required", true}};
+  d->group_call_command("call");
+  dialog = d->dialog_;
+  harness::answer_last("INVITE", harness::response(200));
+  d->call_state(dialog, SipCallState::confirmed, 200);
+  check(d->status_["acknowledged_call"].is_null(), "6.3.3.3: a 2xx without warning 111 shows nothing");
+
+  // Step 2 a): abandoned.
+  auto e = ready_client();
+  e->group_call_command("call");
+  harness::answer_last(
+      "INVITE", harness::response(480, {{"Warning", "399 mcx.test \"112 group call abandoned due to required group "
+                                                    "members not part of the group session\""}}));
+  drain(*e);
+  check(e->status_["last_call_failure"].value("status", 0) == 480 &&
+            e->status_["last_call_failure"].value("warning", "").find("\"112 group call abandoned") != std::string::npos,
+        "TS 24.379 6.3.3.3 2)a): the SIP 480 with warning 112 is the call's failure, shown with its warning");
+  check(e->status_["acknowledged_call"].is_null(), "6.3.3.3 2): an abandoned call went ahead with nobody");
+}
+
 int main() {
   test_prearranged_invite_priority();
+  test_acknowledged_group_call();
   test_chat_invite_priority();
   test_group_media_plane_interaction();
   test_prearranged_reinvite_priority();

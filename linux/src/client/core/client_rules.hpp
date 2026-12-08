@@ -680,6 +680,49 @@ inline std::string adhoc_key_group(std::string_view received, std::string_view k
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1 and 24.2.2.1.1 with TS 33.180 clause 8.4: the preconfigured group whose GMK this client
+// protects the payload of an ad hoc group data communication it sends with. known: the preconfigured group of the ad
+// hoc group the communication names, as an ad hoc group determination (clause 24.2.7.2), a 2xx or a communication
+// received on that group gave it (empty: none, or a new ad hoc group); configured: mcdata.adhoc_security_groups. A
+// standalone SDS and a file over the media plane are protected before their INVITE (the SDP offer carries the size of
+// what is sent), so the client expects the first configured group for a new ad hoc group and checks the 2xx against
+// it (mcdata_adhoc_key_agreed). Empty: the communication is not end-to-end protected.
+inline std::string mcdata_adhoc_key_group(std::string_view known, const std::vector<std::string> &configured) {
+  if (auto group = adhoc_key_group(known, {}); !group.empty()) return group;
+  for (const auto &group : configured)
+    if (auto valid = adhoc_key_group(group, {}); !valid.empty()) return valid;
+  return {};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.1.1, on the 2xx, step 3 ("if the <preconfigured-group-id> element received [...], shall use
+// the security related information from the group configuration associated with the received preconfigured group
+// identity"): whether the payload this client prepared agrees with the 2xx: protected under the GMK of the
+// <preconfigured-group-id> it names, or in the clear when it names none. Otherwise the communication ends: what was
+// prepared is not sent (a payload in the clear to a protected ad hoc group, or one its recipients were given no key
+// for).
+inline bool mcdata_adhoc_key_agreed(std::string_view expected, std::string_view answered) {
+  return adhoc_key_group(expected, {}) == adhoc_key_group(answered, {});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 9.2.2.2.1 3A) a) iv) A) with clause 24.2.7.2: an ad hoc group standalone SDS of a client that
+// protects its payloads and is configured with preconfigured groups for ad hoc groups, to users or criteria (no ad hoc
+// group yet): the ad hoc group determination comes first, which gives the ad hoc group identity and the preconfigured
+// group to protect the payload with. An SDS to an ad hoc group identity is sent at once.
+inline bool mcdata_adhoc_determines_first(bool protects, bool configured, std::string_view target) {
+  return protects && configured && !target.starts_with("group=");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.4: the group whose GMK opens a protected payload received on a
+// group: the <preconfigured-group-id> the request names for an ad hoc group (clause 24.2.2.1.2 step 6), else the group.
+inline std::string mcdata_payload_key_group(std::string_view calling_group, std::string_view preconfigured) {
+  const auto named = adhoc_key_group(preconfigured, {});
+  return named.empty() ? std::string(calling_group) : named;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.281 clause 22.1 (as TS 24.379 clause 17.1) and TS 24.481 clause 6.3.13.2.1: the preconfigured groups whose GMK
 // the MCVideo service subscribes to from the start for its ad hoc group calls: mcvideo.adhoc_security_groups when
 // configured (even empty), else mcptt.adhoc_security_groups (one preconfigured group, with its MCPTT and MCVideo

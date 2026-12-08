@@ -342,6 +342,8 @@ SipResponse Client::mcdata_sds_received(const std::vector<BodyPart> &parts, cons
       {"imminent_peril", info.imminent_peril.value_or(false)},
       {"protected", dppk.has_value()},
       {"dppk_id", dppk ? Json(*dppk) : Json(nullptr)},
+      // TS 24.282 clause 24.1: the preconfigured group of an end-to-end protected ad hoc group.
+      {"key_group", info.preconfigured_group},
       {"authenticated", authenticated}};
   if (!mcdata_sds_accepted(received, sds, id, info)) return response;
   if (!mcdata_render_enhanced_status(payload, id, info)) return response;
@@ -358,6 +360,10 @@ std::optional<SipResponse> Client::mcdata_open_sds_payload(const std::vector<Bod
                                                            bool &authenticated) {
   SipResponse response;
   response.status_code = 200;
+  // TS 24.282 clause 9.2.2.2.1 3A) a) iv) A) at the recipient: the preconfigured group of the ad hoc group, kept for
+  // what this client sends to the group (a reply).
+  if (info.request_type == "ad-hoc-group-sds")
+    mcdata_adhoc_security_learned(info.calling_group, info.preconfigured_group);
   for (const auto &part : parts)
     if (part.content_type == "application/mikey") {
       try {
@@ -394,6 +400,14 @@ std::optional<SipResponse> Client::mcdata_open_sds_payload(const std::vector<Bod
       // as above: 200 (OK), and the message, without plaintext (TS 33.180 8.5.4.2, RFC 5116 2.2), not delivered
       return response;
     }
+  } else if (mcdata_protected() && info.request_type == "ad-hoc-group-sds" &&
+             !client_rules::adhoc_key_group(info.preconfigured_group, {}).empty()) {
+    // TS 24.282 clause 24.1: an ad hoc group with a preconfigured group is end-to-end protected: a payload in the
+    // clear on it is accepted and not delivered, like one that cannot be opened.
+    ++mcdata_protection_failures_;
+    event("mcdata_payload_unprotected",
+          {{"from", info.calling_user}, {"group", info.calling_group}, {"key_group", info.preconfigured_group}});
+    return response;
   }
   return std::nullopt;
 }
@@ -1147,6 +1161,19 @@ void Client::mcdata_status() {
   status_["mcdata_protection"] = {{"enabled", mcdata_protected()},          {"pck_contexts", mcdata_pcks_.size()},
                                   {"group_keys", group_keys_.size()},       {"sent", mcdata_protected_sent_},
                                   {"received", mcdata_protected_received_}, {"failures", mcdata_protection_failures_}};
+  status_["mcdata_adhoc_security"] = mcdata_adhoc_security_;
+  // The GMK-ID held of each preconfigured group of the ad hoc groups' end-to-end security (null: no GMK yet).
+  Json adhoc_keys = Json::object();
+  auto adhoc_key_groups = mcdata_adhoc_key_groups_;
+  for (const auto &configured : mcdata_adhoc_security_groups()) adhoc_key_groups.insert(configured);
+  for (const auto &key_group : adhoc_key_groups) {
+    try {
+      adhoc_keys[key_group] = gmk_for(key_group).csb_id;
+    } catch (const std::exception &) {
+      adhoc_keys[key_group] = nullptr;
+    }
+  }
+  status_["mcdata_adhoc_key_ids"] = adhoc_keys;
   status_["mcdata_authorized"] = mcdata_authorized_;
   status_["mcdata_affiliated"] = mcdata_affiliated_;
   Json inbox = Json::array();

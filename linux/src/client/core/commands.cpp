@@ -791,6 +791,15 @@ void Client::invite_group_call(const std::string &cmd, bool chat, McpttInfo &inf
           }
           if (response.status_code >= 200 && response.status_code < 300) {
             remember_session(response.headers);
+            // TS 24.379 clause 6.3.3.3 step 1 a) ii): a 2xx with warning "111 group call proceeded without all
+            // required group members" (table 4.4.2-2: the required members "did not respond within the acknowledged
+            // call time, but the call still went ahead"): shown to the user; the members that have not answered follow
+            // in a SIP INFO request when the user profile allows it (priority_notice).
+            if (client_rules::has_warning(get_header(response.headers, "Warning"), 111)) {
+              status_["acknowledged_call"] = {{"proceeded_without_required", true},
+                                              {"non_acknowledged_users", Json::array()}};
+              event("call_proceeded_without_required", {{"group", group}});
+            }
             // TS 24.379 clause 6.2.8.1.4: a 2xx to the request for an emergency group call ("MEGC 2") sets 1)a) the
             // group's emergency state "MEG 2: in-progress" and 1)d) no imminent peril; to an imminent peril group call
             // without warning 149, 2)b) "MIG 2: in-progress". Whatever the response's mcptt-info says, which follows
@@ -833,6 +842,7 @@ void Client::invite_group_call(const std::string &cmd, bool chat, McpttInfo &inf
     alert_pending_group_ = info.request_uri;
   }
   status_["last_call_failure"] = nullptr;
+  status_["acknowledged_call"] = nullptr;
   status_["call_state"] = "calling";
 }
 

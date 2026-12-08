@@ -53,6 +53,13 @@ has it: the lab scenarios run each server feature through this client.
 
 - Group calls: prearranged, chat and broadcast, with floor control, floor priority, queueing and pre-emption; ad hoc
   group calls with participants or criteria, and their modification
+- Acknowledged group calls (TS 24.379 clause 6.3.3.3, the controlling function's timer TNG1): a 2xx to a group call
+  request with warning "111 group call proceeded without all required group members" is shown
+  (`acknowledged_call.proceeded_without_required` in the status); the controlling function's SIP INFO request in the
+  call's dialog (Info-Package `g.3gpp.mcptt-info`) with the `<non-acknowledged-user>` elements is answered 200 (OK)
+  and its MCPTT IDs are shown (`acknowledged_call.non_acknowledged_users`); an abandoned call is the 480 with warning
+  112 in `last_call_failure`. The clause states nothing for the client beyond receiving these; not shown for a call
+  over the pre-established session (the server sends no list there)
 - End-to-end protected ad hoc group calls (TS 24.379 clauses 17.2.2.1.1 step 10 c) iii) and 17.2.2.1.2 step 7, TS 33.180
   clause 5.7): with protected media the offer carries `<end-to-end-security>` "true"; the speech is keyed with the GMK
   of the preconfigured group the controlling function names in `<preconfigured-group-id>` (the 2xx, or the
@@ -164,6 +171,21 @@ has it: the lab scenarios run each server feature through this client.
   carries the MSRP listener's host candidate), emergency and imminent peril communications over the session
 - Functional aliases (status subscription, outcome by NOTIFY, take-over once offered), message store (storage control, object search with the OMA NMS selection criteria, folder content by `listFilter`, and notification channels), location
 - End-to-end protected payloads and signalling
+- End-to-end protected ad hoc group data communications (TS 24.282 clauses 24.1, 24.2.2.1.1, 24.2.2.1.2 and 24.2.7.2,
+  TS 33.180 clause 8.4) with `mcdata.protect_payload`: the payloads of an ad hoc group are under the GMK of its
+  preconfigured group, whose GMK is subscribed to from the start when listed in `mcdata.adhoc_security_groups`. An ad
+  hoc group SDS over the signalling plane to users or criteria is preceded by the ad hoc group determination
+  (`mcdata-adhoc-determine`, done by itself when such groups are configured), and goes to the determined ad hoc group
+  with its `<preconfigured-group>` (clause 9.2.2.2.1 3A), written `<preconfigured-group-id>`); a standalone SDS, an
+  SDS session and a file over the media plane ask for `<end-to-end-security>` and are protected under the first
+  configured group (the group's own for `adhoc=group=<ad hoc group>`), which the 2xx must name in
+  `<preconfigured-group-id>`: the payload and the file are protected before the INVITE, so an answer naming another
+  group, or none, ends the communication with nothing sent. A recipient uses the group named in the SDS or the
+  invitation, keeps it for its replies to the ad hoc group, and does not render a payload in the clear on such a group.
+  A client configured with `mcdata.adhoc_security_groups` sends no ad hoc group SDS in the clear; without the setting
+  (and without a group learned for the ad hoc group) ad hoc group communications stay in the clear, as before. Not
+  built: the same on Android. Status: `mcdata_adhoc_security`, `mcdata_adhoc_key_ids`, `key_group` of the sent and
+  received messages
 
 ### MCVideo (TS 24.281, TS 24.581)
 

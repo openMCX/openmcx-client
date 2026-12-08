@@ -353,6 +353,11 @@ void Client::update_key_subscriptions() {
   for (const auto &configured : cfg_.at("mcptt").value("adhoc_security_groups", std::vector<std::string>{}))
     wanted.insert(configured);
   wanted.insert(adhoc_security_groups_.begin(), adhoc_security_groups_.end());
+  // TS 24.282 clause 24.1: the preconfigured groups providing the security of ad hoc group data communications.
+  if (mcdata_protected()) {
+    for (const auto &configured : mcdata_adhoc_security_groups()) wanted.insert(configured);
+    wanted.insert(mcdata_adhoc_key_groups_.begin(), mcdata_adhoc_key_groups_.end());
+  }
   // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast groups of the hierarchy calls this client was invited to.
   wanted.insert(broadcast_key_groups_.begin(), broadcast_key_groups_.end());
   wanted.erase(key_group_of(group()));

@@ -560,6 +560,36 @@ void test_call_key_group() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1, 24.2.2.1.1 (2xx step 3), 24.2.2.1.2 step 6, 24.2.7.2 and 9.2.2.2.1 3A) a) iv) A) with TS
+// 33.180 clause 8.4: the preconfigured group whose GMK protects the payloads of an MCData ad hoc group.
+void test_mcdata_adhoc_security() {
+  using mcx::client_rules::mcdata_adhoc_determines_first;
+  using mcx::client_rules::mcdata_adhoc_key_agreed;
+  using mcx::client_rules::mcdata_adhoc_key_group;
+  using mcx::client_rules::mcdata_payload_key_group;
+  const std::vector<std::string> configured{"sip:first@x", "sip:second@x"};
+  check(mcdata_adhoc_key_group("sip:told@x", configured) == "sip:told@x", "the group the ad hoc group was given");
+  check(mcdata_adhoc_key_group("", configured) == "sip:first@x", "a new ad hoc group: the first configured group");
+  check(mcdata_adhoc_key_group("", {}).empty(), "nothing configured, nothing told: in the clear");
+  check(mcdata_adhoc_key_group("", {"first", "sip:second@x"}) == "sip:second@x", "a configured group that is no URI");
+  check(mcdata_adhoc_key_group("told", {}).empty(), "a told group that is no SIP URI is none");
+  check(mcdata_adhoc_key_agreed("sip:first@x", "sip:first@x"), "the 2xx names the group the payload is under");
+  check(mcdata_adhoc_key_agreed("sip:first@x", " sip:first@x\n"), "white space around the element");
+  check(mcdata_adhoc_key_agreed("", ""), "a clear payload and no <preconfigured-group-id>");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", ""), "protected, and the 2xx names no group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", "sip:second@x"), "the 2xx names another group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("", "sip:first@x"), "a clear payload for a protected ad hoc group: nothing is sent");
+  check(mcdata_adhoc_determines_first(true, true, "sip:b@x,sip:c@x"), "users: the determination comes first");
+  check(mcdata_adhoc_determines_first(true, true, "criteria=member:sip:g@x"), "criteria: the determination first");
+  check(!mcdata_adhoc_determines_first(true, true, "group=sip:adhoc-1@x"), "an ad hoc group identity: sent at once");
+  check(!mcdata_adhoc_determines_first(false, true, "sip:b@x"), "no payload protection: no determination");
+  check(!mcdata_adhoc_determines_first(true, false, "sip:b@x"), "no preconfigured group configured: none either");
+  check(mcdata_payload_key_group("sip:adhoc-1@x", "sip:first@x") == "sip:first@x", "an ad hoc group's key group");
+  check(mcdata_payload_key_group("sip:group@x", "") == "sip:group@x", "a group's own GMK");
+  check(mcdata_payload_key_group("sip:group@x", "bogus") == "sip:group@x", "no SIP URI named: the group's own GMK");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.281 clauses 22.2.2.1.1 (2xx step 3), 22.2.2.1.2 step 8 and 22.1 with TS 33.180 clause 5.7: the preconfigured
 // group keying a protected MCVideo ad hoc group call, and the groups subscribed to for it from the start.
 void test_adhoc_security() {
@@ -1058,6 +1088,7 @@ int main() {
   test_floor_multiplexing();
   test_call_key_group();
   test_adhoc_security();
+  test_mcdata_adhoc_security();
   test_data_pck_end();
   test_notifiers();
   test_has_warning();
