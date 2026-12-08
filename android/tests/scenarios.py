@@ -2039,8 +2039,8 @@ class Lab:
         done = {}
         t = threading.Thread(target=lambda: done.update(r=self.cmd(A, "video-transmit", "4", timeout=40)))
         t.start()
-        self.wait("bob receives alice's second transmission", lambda: (v := self.video(B)) and v["reception"] == "HAS_PERMISSION" or
-                  (v and v["receiving"]))
+        # Not the reception state: the permission of the first transmission outlasts its Idle (TS 24.581 §6.2.5).
+        self.wait("bob receives alice's second transmission", lambda: (v := self.video(B)) and v["receiving"])
         r = self.cmd(B, "video-reception-end")
         self.check("bob sends a Media reception end request", r["sent"] is True)
         self.wait("bob's reception ends with the response (T104 stopped)", lambda: (v := self.video(B)) and v["reception"] == "TERMINATED")

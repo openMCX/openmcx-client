@@ -67,6 +67,8 @@ interface TransmissionListener {
     fun timeout(what: String) {}
     /** The transmission ended: our Transmission end request answered, or ended by the server (§6.2.4.5.7). */
     fun ended(byServer: Boolean) {}
+    /** Transmission end notify: [user]'s transmission ended (TS 24.581 §6.2.5.3.4 step 1). */
+    fun endNotified(user: String?) {}
 }
 
 /**
@@ -98,6 +100,10 @@ class TransmissionParticipant(
     private val timers: TransmissionTimers = TransmissionTimers(),
     /** The Reception Priority field of our Receive Media Requests (null: left out). */
     val receptionPriority: Int? = null,
+    /** This user's MCVideo ID and the SSRCs of its own SDP, which name its transmission (§9.2.21) unless the grant gave others. */
+    private val ownUser: String? = null,
+    private val ownAudioSsrc: Long? = null,
+    private val ownVideoSsrc: Long? = null,
 ) {
     private val lock = Mutex()
     private val _state = MutableStateFlow(TxState.START_STOP)
@@ -109,6 +115,9 @@ class TransmissionParticipant(
     /** T103 or T104. */
     private var receptionTimer: Job? = null
     private var lastSequence: Int? = null
+    /** The SSRCs the grant gave this user's transmission (§9.2.5). */
+    private var grantedAudioSsrc: Long? = null
+    private var grantedVideoSsrc: Long? = null
 
     /** Who is transmitting (null when idle or when we are). */
     @Volatile var transmitter: String? = null
@@ -156,6 +165,7 @@ class TransmissionParticipant(
         timer?.cancel()
         _state.value = TxState.HAS_PERMISSION
         transmitter = null
+        grantedAudioSsrc = audioSsrc; grantedVideoSsrc = videoSsrc
         listener.granted(audioSsrc, videoSsrc, null)
     }
 
@@ -207,6 +217,11 @@ class TransmissionParticipant(
     /** §6.2.4.9.3: in 'U: queued transmission', Queue Position Request, T102 started with C102 at 1. */
     suspend fun queuePositionRequest(): Boolean = lock.withLock {
         if (_state.value != TxState.QUEUED) return@withLock false
+        sendQueuePositionRequest()
+        true
+    }
+
+    private suspend fun sendQueuePositionRequest() {
         run(TransmissionMessage(TxType.QUEUE_POSITION_REQUEST, serverSsrc), timers.t102Ms, timers.c102, sentFirst = true) {
             // §6.2.4.9.8: T102 expired N times: Transmission end request, T101, 'U: pending end of transmission'.
             if (_state.value == TxState.QUEUED) {
@@ -214,7 +229,6 @@ class TransmissionParticipant(
                 startEnd()
             }
         }
-        true
     }
 
     /**
@@ -252,58 +266,86 @@ class TransmissionParticipant(
         }
     }
 
-    /** §6.2.4.7.2: MCVideo call release: every timer stops and no more control messages are sent. */
+    /**
+     * §6.2.4.7.2, §6.2.5.3.5: MCVideo call release: every timer stops, no more control messages are sent or taken and no
+     * more media received.
+     */
     suspend fun stop() = lock.withLock {
         timer?.cancel(); receptionTimer?.cancel()
         if (_state.value == TxState.HAS_PERMISSION) listener.stopTransmitting()
         _state.value = TxState.START_STOP
+        receiving = false
+        _reception.value = RxState.IDLE
     }
 
     private fun timeout(what: String) { timeouts += what; listener.timeout(what) }
 
+    /**
+     * §6.2.4.1, §6.2.5.1: whether [type] has a procedure in the current state; one that has none is discarded, without an
+     * acknowledgement (which is step 1 of the procedure). Two grants have none in TS 24.581 but are taken: in 'U: has no
+     * permission to transmit' (§6.2.4.3.3 is void), a transmission another user starts remotely (TS 23.281 §7.7.1.3.7); in
+     * 'U: has permission to transmit', the repetition of the grant held, acknowledged only. Arbitration Taken, Arbitration
+     * Release and Idle, also without one, are taken in any state, as the server's view of who transmits.
+     */
+    private fun hasProcedure(type: TxType): Boolean = when (type) {
+        TxType.GRANTED -> _state.value != TxState.PENDING_RELEASE
+        TxType.REJECTED -> _state.value == TxState.PENDING_REQUEST
+        TxType.QUEUE_POSITION_INFO -> _state.value == TxState.PENDING_REQUEST || _state.value == TxState.QUEUED
+        TxType.CANCEL_REQUEST_NOTIFY -> _state.value == TxState.QUEUED
+        TxType.REVOKED, TxType.END_REQUEST -> _state.value == TxState.HAS_PERMISSION
+        TxType.END_RESPONSE -> _state.value == TxState.PENDING_RELEASE
+        TxType.RECEIVE_MEDIA_RESPONSE -> _reception.value == RxState.PENDING_REQUEST
+        TxType.RECEPTION_END_REQUEST, TxType.RECEPTION_OVERRIDE_NOTIFICATION -> _reception.value == RxState.HAS_PERMISSION
+        TxType.RECEPTION_END_RESPONSE -> _reception.value == RxState.PENDING_RELEASE
+        else -> true
+    }
+
     /** A transmission control message from the server. */
     suspend fun receive(message: TransmissionMessage) = lock.withLock {
-        if (_state.value == TxState.START_STOP || !message.type.fromServer) return@withLock
+        if (_state.value == TxState.START_STOP || !message.type.fromServer || !hasProcedure(message.type)) return@withLock
         if (message.ackRequired) send(TransmissionMessage.ack(serverSsrc, message.type))
         when (message.type) {
             // Granted after our request (§6.2.4.4.6 step 4, T100 stopped), while queued (§6.2.4.9.9, T102 stopped), or
             // unasked when another user started our transmission remotely.
-            TxType.GRANTED -> if (_state.value == TxState.PENDING_REQUEST || _state.value == TxState.NO_PERMISSION || _state.value == TxState.QUEUED) {
+            TxType.GRANTED -> if (_state.value != TxState.HAS_PERMISSION) {
                 timer?.cancel()
                 _state.value = TxState.HAS_PERMISSION
                 transmitter = null; queuePosition = null
+                grantedAudioSsrc = message.audioSsrc; grantedVideoSsrc = message.videoSsrc
                 listener.granted(message.audioSsrc, message.videoSsrc, message.durationSeconds)
             }
             // §6.2.4.4.2 steps 4 and 5: T100 stopped, 'U: has no permission to transmit'.
-            TxType.REJECTED -> if (_state.value == TxState.PENDING_REQUEST) {
+            TxType.REJECTED -> {
                 timer?.cancel()
                 _state.value = TxState.NO_PERMISSION
                 listener.rejected(message.rejectCause, message.rejectText)
             }
             // §6.2.4.4.5 (T100's normal stop, table 11.1.1-1) and §6.2.4.9.2 (T102 stopped): 'U: queued transmission'.
-            TxType.QUEUE_POSITION_INFO -> if (_state.value == TxState.PENDING_REQUEST || _state.value == TxState.QUEUED) {
+            TxType.QUEUE_POSITION_INFO -> {
                 timer?.cancel()
                 _state.value = TxState.QUEUED
                 queuePosition = message.queuePosition
                 listener.queued(queuePosition)
             }
             // §6.2.4.9.6 step 2: 'U: has no permission to transmit'.
-            TxType.CANCEL_REQUEST_NOTIFY -> if (_state.value == TxState.QUEUED) {
+            TxType.CANCEL_REQUEST_NOTIFY -> {
                 timer?.cancel()
                 _state.value = TxState.NO_PERMISSION
                 queuePosition = null
                 listener.rejected(message.rejectCause, "queued request cancelled")
             }
             // §6.2.4.6.4 steps 4 and 5: T101 stopped, 'U: has no permission to transmit'.
-            TxType.END_RESPONSE -> if (_state.value == TxState.PENDING_RELEASE) {
+            TxType.END_RESPONSE -> {
                 timer?.cancel()
                 _state.value = TxState.NO_PERMISSION
                 listener.ended(byServer = false)
             }
-            // §6.2.4.5.7: the server ends our permission: media stopped, Transmission End Response, no permission.
-            TxType.END_REQUEST -> if (_state.value == TxState.HAS_PERMISSION) {
+            // §6.2.4.5.7: the server ends our permission: media stopped, Transmission End Response naming this user and
+            // the SSRCs it transmitted with (§9.2.21), no permission.
+            TxType.END_REQUEST -> {
                 listener.stopTransmitting()
-                send(TransmissionMessage(TxType.END_RESPONSE, serverSsrc))
+                send(TransmissionMessage.endResponse(serverSsrc, ownUser ?: message.transmittingUser,
+                    grantedAudioSsrc ?: ownAudioSsrc ?: message.audioSsrc, grantedVideoSsrc ?: ownVideoSsrc ?: message.videoSsrc))
                 _state.value = TxState.NO_PERMISSION
                 listener.ended(byServer = true)
             }
@@ -325,15 +367,25 @@ class TransmissionParticipant(
                 }
                 if (_state.value != TxState.PENDING_REQUEST && _state.value != TxState.QUEUED) {
                     transmitter = null; transmitterAudioSsrc = null; transmitterVideoSsrc = null; transmitterAlias = null
-                    receiving = false; receptionTimer?.cancel(); _reception.value = RxState.IDLE
+                    receiving = false
+                    // Idle is no procedure of the reception control (§6.2.5): an instance with permission to receive keeps it,
+                    // so the transmission's last packets, read after the Idle, are not discarded. A pending request or
+                    // release has nothing left to ask for.
+                    if (_reception.value != RxState.HAS_PERMISSION) { receptionTimer?.cancel(); _reception.value = RxState.IDLE }
                     listener.idle()
                 }
             }
-            // §6.2.4.5.5: media stopped, then (4a) Transmission end request with T101, 'U: pending end of transmission'.
-            TxType.REVOKED -> if (_state.value == TxState.HAS_PERMISSION) {
+            // §6.2.4.5.5: media stopped, then by the cause (§9.2.10.2): #7, queue the transmission, (4b) Queue Position Request
+            // with T102, 'U: queued transmission'; any other (4a) Transmission end request with T101, 'U: pending end of
+            // transmission'.
+            TxType.REVOKED -> {
                 listener.stopTransmitting()
                 listener.revoked(message.rejectCause)
-                startEnd()
+                if (message.rejectCause == CAUSE_QUEUE) {
+                    _state.value = TxState.QUEUED
+                    queuePosition = null
+                    sendQueuePositionRequest()
+                } else startEnd()
             }
             TxType.MEDIA_TRANSMISSION_NOTIFICATION -> {
                 // TS 24.581 §6.2.5.3.2 (reception control, 'U: reception controller'): tell the user (step 2), store the
@@ -367,22 +419,22 @@ class TransmissionParticipant(
             }
             TxType.REMOTE_RESPONSE, TxType.REMOTE_CANCEL_RESPONSE -> listener.remoteResult(message.type == TxType.REMOTE_RESPONSE, message.result)
             // §6.2.5.4.5 (granted: T103 stopped, 'U: has permission to receive') and §6.2.5.4.2 (rejected: 'terminated').
+            // The Result field says which (§9.2.15.1); without one, a Reject Cause means rejected.
             TxType.RECEIVE_MEDIA_RESPONSE -> {
                 receptionTimer?.cancel()
-                val cause = message.rejectCause
-                receiving = cause == null
+                receiving = message.result ?: (message.rejectCause == null)
                 _reception.value = if (receiving) RxState.HAS_PERMISSION else RxState.TERMINATED
-                listener.reception(receiving, cause)
+                listener.reception(receiving, message.rejectCause.takeIf { !receiving })
             }
             // §6.2.5.6.4: T104 stopped, 'terminated'.
-            TxType.RECEPTION_END_RESPONSE -> if (_reception.value == RxState.PENDING_RELEASE) {
+            TxType.RECEPTION_END_RESPONSE -> {
                 receptionTimer?.cancel()
                 _reception.value = RxState.TERMINATED
                 listener.reception(false, null)
             }
             // §6.2.5.5.4: our reception is overridden: the user told (step 1), then a Media reception end request for the
             // stream received (step 3) with T104 and C104 (step 4), 'U: pending reception release' (step 5).
-            TxType.RECEPTION_OVERRIDE_NOTIFICATION -> if (_reception.value == RxState.HAS_PERMISSION) {
+            TxType.RECEPTION_OVERRIDE_NOTIFICATION -> {
                 listener.receptionOverridden()
                 sendReceptionEnd()
             }
@@ -396,6 +448,8 @@ class TransmissionParticipant(
                 _reception.value = RxState.TERMINATED
                 listener.reception(false, null)
             }
+            // §6.2.5.3.4: another user's transmission ended: the user told, the state kept.
+            TxType.END_NOTIFY -> listener.endNotified(message.transmittingUser ?: transmitter)
             else -> Unit
         }
     }
@@ -435,6 +489,11 @@ class TransmissionParticipant(
             send(message); count++
         }
         lock.withLock { expired() }
+    }
+
+    private companion object {
+        /** §9.2.10.2: the Transmission Revoked cause #7, queue the transmission. */
+        const val CAUSE_QUEUE = 7
     }
 }
 

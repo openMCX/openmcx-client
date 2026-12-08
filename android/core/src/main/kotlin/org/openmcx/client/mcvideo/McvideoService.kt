@@ -459,6 +459,7 @@ class McvideoService(
 
     private fun newMedia(call: VideoCall, ports: VideoPorts, local: LocalVideoMedia) = VideoMediaSession(scope, ports, local, format,
         video, codecs, audio, client.config.media.amrWbMode) { event("call ${call.id}: $it") }.also { media ->
+        media.ownUser = config.userId
         media.events = object : TransmissionListener {
             override fun granted(audioSsrc: Long?, videoSsrc: Long?, durationSeconds: Int?) = note(call, "granted${durationSeconds?.let { " ${it}s" } ?: ""}")
             override suspend fun stopTransmitting() = note(call, "stop transmitting")
@@ -473,6 +474,7 @@ class McvideoService(
             override fun queued(position: Int?) = note(call, "queued${position?.let { " at $it" } ?: ""}")
             override fun timeout(what: String) = note(call, what)
             override fun ended(byServer: Boolean) = note(call, if (byServer) "ended by the server" else "transmission ended")
+            override fun endNotified(user: String?) = note(call, "transmission of $user ended")
         }
     }
 
@@ -737,7 +739,8 @@ class McvideoService(
         val transmissionControl = call.transmissionControl
         val target = call.peer
         // §10.2.2.2.1 step 11, §15.2.1.1 with TS 33.180 7.4: a protected one-to-one call's media under a PCK we
-        // generate for the called MCVideo ID, offered in a=key-mgmt. Calls with the server itself stay clear.
+        // generate for the called MCVideo ID, offered in a=key-mgmt. The media of calls with the server itself stay
+        // clear.
         // A call to an alias is keyed once the server names the user who holds it (the 300, then the call to them).
         // §22.2.2.1.1: an ad hoc group call needs <allow-adhoc-group-call-support> "true" in the service configuration.
         if (call.isAdhoc && call.rejoinUri == null && !adhocSupported()) throw CallError("ad hoc group calls are not allowed (service configuration)")
@@ -754,14 +757,15 @@ class McvideoService(
             if (!keys.knowsKms(kms)) throw CallError("no KMS certificate for the KMS URI of $who: $kms")
             keys.makePck(who, kms, mislabelled = mislabelNextPckKms.also { mislabelNextPckKms = null })
         } else null
-        // Calls with the MCVideo server itself (recording, playback) stay in the clear, transmission control too.
+        // TS 24.581 §13.3.2 2.: a call with the MCVideo server itself (recording, playback) has its transmission control under
+        // the CSK too; its media stay in the clear (no PCK, no GMK).
         // A protected group or chat call's media under the group's GMK (TS 33.180 7.3).
         // An ad hoc call's GMK is the one of the preconfigured group the 2xx names (§22.2.2.1.1 2xx step 3): its offer
         // is protected ([adhocProtected]) and keyed then; transmission control under the CSK when floor control is
         // protected (TS 33.180 §9.4.2).
         val gmk = if (protectedMedia && call.isGroup && !call.isAdhoc) awaitGroupKey(call.groupId ?: throw CallError("no group")) else null
         val adhocProtected = protectedMedia && call.isAdhoc
-        val protection = if (call.withServer) null else protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
+        val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
         _calls.value = _calls.value + call
         val (ports, bound) = bindMedia(transmissionControl,
             // §15.2.1.1 steps 12 and 13 with §6.4: an ambient viewing offer carries "mc_implicit_request" either way: this
@@ -1197,12 +1201,25 @@ class McvideoService(
         event("emergency alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancelled"}: ${response.status}")
     }
 
-    /** Another member's alert or its cancellation, from the server (§11.2.2.1); false when [tx] is not one. */
+    /**
+     * Another member's alert or its cancellation, or a group's emergency or imminent peril state notification, from the
+     * server (§11.2.1.3, §9.2.5.2.2); false when [tx] is neither.
+     */
     private suspend fun receiveAlert(tx: ServerTransaction): Boolean {
         val request = tx.request
         val parts = Multipart.parse(request.contentType, request.body)
         val info = parts.firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }?.let { runCatching { McvideoInfo.parse(it.text) }.getOrNull() }
-        val on = info?.alert ?: return false
+        if (info == null) return false
+        val on = info.alert ?: run {
+            // §11.2.1.3 3) to 6) and §9.2.5.2.2: a notification of the group's emergency or imminent peril state, or of its
+            // cancellation, without <alert-ind>: shown, and answered 200 (OK) (steps 7, 8). The annex G states are not kept yet.
+            val group = info.callingGroupId ?: info.requestUri
+            if (group == null || (info.emergency == null && info.imminentPeril == null)) return false
+            tx.respond(200)
+            info.emergency?.let { event("emergency ${if (it) "in progress" else "cancelled"} on $group by ${info.callingUserId}") }
+            info.imminentPeril?.let { event("imminent peril ${if (it) "in progress" else "cancelled"} on $group by ${info.callingUserId}") }
+            return true
+        }
         // The alert's originator: named in originated-by when an authorised user cancelled someone else's.
         val user = info.originatedBy ?: info.callingUserId ?: run { tx.respond(400, "Bad Request"); return true }
         val location = parts.firstOrNull { it.mediaType == EmergencyLocation.CONTENT_TYPE }?.let { runCatching { EmergencyLocation.parse(it.text) }.getOrNull() }

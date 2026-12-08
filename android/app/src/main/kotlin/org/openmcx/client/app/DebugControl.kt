@@ -1066,6 +1066,7 @@ class DebugControl(private val context: Context) {
             .put("pictures_sent", media?.stats?.picturesSent?.get()).put("pictures_received", media?.stats?.picturesReceived?.get())
             .put("undecoded", media?.stats?.undecoded?.get()).put("skipped_before_key", media?.stats?.skippedBeforeKey?.get())
             .put("lost", media?.stats?.lost).put("audio_sent", media?.stats?.audioSent?.get()).put("audio_received", media?.stats?.audioReceived?.get())
+            .put("rtp_discarded", media?.stats?.rtpDiscarded?.get())
     }
 
     private fun fd(): FdService = Engine.fd ?: throw IllegalStateException("MCData not provisioned")

@@ -66,6 +66,8 @@ class VideoStats {
     val skippedBeforeKey = AtomicInteger()
     val audioSent = AtomicInteger()
     val audioReceived = AtomicInteger()
+    /** RTP packets discarded outside 'U: has permission to receive' (TS 24.581 §6.2.5.1). */
+    val rtpDiscarded = AtomicInteger()
     @Volatile var lost = 0
     /** "<ssrc>:<rtp timestamp>" to a hash of the picture's NAL units, as sent and as received. */
     val sent: MutableMap<String, String> = ConcurrentHashMap()
@@ -109,6 +111,8 @@ class VideoMediaSession(
     @Volatile var protection: CallProtection? = null
     /** The call's transmission events (the UI and the service). */
     var events: TransmissionListener? = null
+    /** This user's MCVideo ID, which names its transmission (TS 24.581 §9.2.21). Set before [start]. */
+    @Volatile var ownUser: String? = null
     /** The decoder of received video, from the first key picture on (the app shows its output). */
     @Volatile var renderer: VideoRenderer? = null
         private set
@@ -138,7 +142,8 @@ class VideoMediaSession(
         this.remote = remote
         videoPt = ownVideoPayloadType
         control = TransmissionParticipant(scope, remote.controlSsrc ?: 0, ::sendControl, this, priority,
-            timers = timers, receptionPriority = receptionPriority)
+            timers = timers, receptionPriority = receptionPriority,
+            ownUser = ownUser, ownAudioSsrc = local.audioSsrc, ownVideoSsrc = local.videoSsrc)
         jobs += scope.launch(Dispatchers.IO) { receiveVideo() }
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         jobs += scope.launch(Dispatchers.IO) {
@@ -180,6 +185,18 @@ class VideoMediaSession(
 
     // Receiving.
 
+    /**
+     * TS 24.581 §6.2.5.1: "If an RTP media packet arrives in a state where there is no specific procedure specified for
+     * the RTP media packets ... the transmission participant shall discard" it; only 'U: has permission to receive' has one
+     * (§6.2.5.5.2). It speaks of RTP media packets: the audio like the video. Without transmission control there is no
+     * reception control.
+     */
+    private fun mayReceive(): Boolean {
+        if (remote?.transmissionControl != true || control.reception.value == RxState.HAS_PERMISSION) return true
+        stats.rtpDiscarded.incrementAndGet()
+        return false
+    }
+
     private suspend fun receiveVideo() {
         val buffer = ByteArray(2048)
         val depacketizer = H264Depacketizer()
@@ -192,6 +209,8 @@ class VideoMediaSession(
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (rtp.payloadType != videoPt || control.state.value == TxState.HAS_PERMISSION) continue
+            // Discarded packets break the stream: what is received next starts it afresh, from a key picture.
+            if (!mayReceive()) { ssrc = null; continue }
             // The same transmitter's next transmission keeps its SSRC but is a new stream (a new encoder, maybe another
             // camera and size): a jump of the RTP time backwards, or more than 10 s forwards, starts it like a new SSRC.
             val step = (rtp.timestamp - lastTimestamp).toInt()
@@ -235,7 +254,7 @@ class VideoMediaSession(
             try { ports.audio.receive(packet) } catch (e: Exception) { return }
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
-            if (control.state.value == TxState.HAS_PERMISSION) continue
+            if (control.state.value == TxState.HAS_PERMISSION || !mayReceive()) continue
             if (rtp.ssrc != ssrc) { ssrc = rtp.ssrc; jitter.reset() }
             val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { continue }
             stats.audioReceived.incrementAndGet()
@@ -353,12 +372,17 @@ class VideoMediaSession(
     override fun rejected(cause: Int?, text: String?) { events?.rejected(cause, text) }
     override fun revoked(cause: Int?) { events?.revoked(cause) }
     override fun requestFailed() { events?.requestFailed() }
-    override fun reception(receiving: Boolean, rejectCause: Int?) { events?.reception(receiving, rejectCause) }
+    override fun reception(receiving: Boolean, rejectCause: Int?) {
+        // §6.2.5.5.5 step 4: the buffered media are discarded (the video has no playout buffer).
+        if (!receiving) jitter.reset()
+        events?.reception(receiving, rejectCause)
+    }
     override fun receptionOverridden() { events?.receptionOverridden() }
     override fun remoteResult(start: Boolean, done: Boolean?) { events?.remoteResult(start, done) }
     override fun queued(position: Int?) { events?.queued(position) }
     override fun timeout(what: String) { events?.timeout(what) }
     override fun ended(byServer: Boolean) { events?.ended(byServer) }
+    override fun endNotified(user: String?) { events?.endNotified(user) }
 
     companion object {
         /** Pictures of more packets than this are paced. */
