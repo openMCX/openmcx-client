@@ -149,6 +149,13 @@ internal object McdataTransmission {
     fun identities(client: org.openmcx.client.client.McxClient): List<String> =
         listOfNotNull(client.config.mcdata?.userId, client.config.mcptt?.userId, client.config.sip.publicUserId)
 
+    /** TS 24.282 §11.1 1): a one-to-one SDS or FD needs the MCData user profile's <allow-transmit-data>. */
+    fun oneToOne(client: org.openmcx.client.client.McxClient) {
+        val reason = McdataAuthorisation.transmit(client.mcdataProfile) ?: return
+        client.event("mcdata: one-to-one data not allowed: $reason (TS 24.282 §11.1 1))")
+        throw SdsError("one-to-one data not allowed by the MCData user profile ($reason, TS 24.282 §11.1 1))")
+    }
+
     /** TS 24.282 §11.1 2), 5), §9.2.2.2.1 3)a), §9.2.3.2.3, §9.2.4.2.3 8)a), a1): a group SDS; returns the document read. */
     suspend fun groupSds(client: org.openmcx.client.client.McxClient, group: String, size: Long, mediaPlane: Boolean, session: Boolean): String? {
         val text = client.groupDocumentText(group) ?: return null
@@ -164,6 +171,7 @@ internal object McdataTransmission {
      */
     suspend fun fd(client: org.openmcx.client.client.McxClient, target: String, group: Boolean, size: Long) {
         if (!group) {
+            oneToOne(client)
             val max = client.mcdataTxLimits?.maxDataSizeFd ?: return
             if (size <= max) return
             client.event("mcdata: FD of $size octets not allowed: <max-data-size-fd-bytes> $max (TS 24.282 §11.1 4))")

@@ -41,6 +41,7 @@ internal object FdMedia {
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
         // TS 24.282 §10.2.5.2.3 9)a), a1) and §11.1 2), 4), 6): the service configuration and the group document allow it.
         s.peer.transmission("fd", target, group, contents.size.toLong())
+        s.authorisePriority(target, group, emergency, imminent)
         val c = service.outgoing("fd", target, group, ids.conversation())
         c.applicationId = ids.applicationId; c.extendedApplicationId = ids.extendedApplicationId
         c.emergency = emergency; c.imminentPeril = imminent

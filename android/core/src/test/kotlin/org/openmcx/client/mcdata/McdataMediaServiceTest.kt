@@ -73,6 +73,7 @@ class McdataMediaServiceTest {
         var refuse: (MsrpMessage) -> Int? = { null }
         override var protection: McdataProtection? = null
         override var userId = alice
+        override var profile: McdataProfile? = null
         /** The responses to the first INVITEs, before [status]. */
         val refusals = java.util.ArrayDeque<SipResponse>()
         override val clientId = "urn:uuid:1"
@@ -607,6 +608,80 @@ class McdataMediaServiceTest {
         assertEquals("mcpttp.10", peer.resourcePriority("imminent_peril"))
         assertEquals("mcpttp.10", peer.resourcePriority("imminent"))
         assertEquals("mcpttp.0", peer.resourcePriority("normal"))
+    }
+
+    // TS 24.282 §6.2.8.1.8, §6.2.8.1.6, §6.2.8.3.1: the MCData user profile's rights.
+
+    private val selectedGroup = McdataProfile.Target("UseCurrentlySelectedGroup", null)
+    private val anyone = McdataProfile.Target("LocallyDetermined", null)
+    /** A profile with the [rights], and every target left to the user. */
+    private fun profile(vararg rights: String) = McdataProfile(alice, rights.toSet(), mapOf(McdataProfile.EMERGENCY_GROUP to selectedGroup,
+        McdataProfile.IMMINENT_GROUP to selectedGroup, McdataProfile.GROUP_ALERT to selectedGroup,
+        McdataProfile.EMERGENCY_PRIVATE to anyone, McdataProfile.PRIVATE_ALERT to anyone))
+
+    @Test fun aPriorityCommunicationTheProfileDoesNotAllowIsNotSent() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        server.profile = profile()
+        for (priority in listOf("emergency", "imminent")) {
+            assertTrue(runCatching { media.openSession(group, group = true, priority = priority) }.exceptionOrNull() is SdsError)
+            assertTrue(runCatching { media.sendFile(group, group = true, name = "a", contents = ByteArray(4), priority = priority) }.exceptionOrNull() is SdsError)
+        }
+        assertTrue(runCatching { media.openSession(bob, group = false, priority = "emergency") }.exceptionOrNull() is SdsError)
+        assertTrue(server.invites.isEmpty() && media.communications.value.isEmpty())
+        assertEquals(McdataPriority.States(), media.priority.states)
+        assertTrue(media.lastRefusal!!, "allow-emergency-private-call" in media.lastRefusal!!)
+        // The upgrade of an open session, and the cancellations.
+        val c = media.openSession(group, group = true)
+        assertTrue(runCatching { media.setPriority(emergency = true, enable = true, c = c) }.exceptionOrNull() is SdsError)
+        server.profile = profile("allow-imminent-peril-call")
+        media.setPriority(emergency = false, enable = true, c = c)
+        assertTrue(runCatching { media.setPriority(emergency = false, enable = false, c = c) }.exceptionOrNull() is SdsError)
+        assertEquals(1, server.reinvites.size)
+        assertEquals(2, media.priority.states.mdig)
+    }
+
+    @Test fun anAlertTheProfileDoesNotAllowIsLeftOutOfTheEmergencyRequest() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        media.alertLocation = { org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0) }
+        server.profile = profile("allow-emergency-group-call")
+        media.openSession(group, group = true, priority = "emergency", alert = true)
+        // TS 24.282 §6.2.8.1.1 3), 4): neither "true" nor "false", no location; the emergency goes on.
+        assertEquals(true, info(server.invites.single().first).emergency)
+        assertNull(info(server.invites.single().first).alert)
+        assertTrue(server.invites.single().first.none { "location" in it.mediaType })
+        assertEquals(1, media.priority.states.mdea)
+        assertTrue("allow-activate-emergency-alert" in media.lastRefusal!!)
+    }
+
+    @Test fun oneToOneDataTheProfileDoesNotAllowIsNotSent() = runBlocking {
+        val server = FakeServer()
+        val (sds, _) = services(server)
+        lastClient!!.mcdataProfile = profile()
+        // TS 24.282 §11.1 1): <allow-transmit-data>.
+        assertTrue("allow-transmit-data" in runCatching { sds.send(bob, "x".repeat(300), group = false) }.exceptionOrNull()!!.message!!)
+        assertTrue("allow-transmit-data" in runCatching { McdataTransmission.fd(lastClient!!, bob, false, 10) }.exceptionOrNull()!!.message!!)
+        assertTrue(server.invites.isEmpty())
+        lastClient!!.mcdataProfile = profile("allow-transmit-data")
+        sds.send(bob, "x".repeat(300), group = false)
+        assertEquals(1, server.invites.size)
+    }
+
+    @Test fun anMcdataAlertTheProfileDoesNotAllowIsNotSent() = runBlocking {
+        services(FakeServer())
+        val client = lastClient!!
+        val alerts = org.openmcx.client.alert.EmergencyAlerts(client, org.openmcx.client.location.LocationService.MCDATA, "sip:mcdata@mcx.test", alice)
+        val where = org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0)
+        client.mcdataProfile = profile()
+        suspend fun refusal(on: Boolean, of: String? = null) =
+            (runCatching { alerts.send(group, on, where, of) }.exceptionOrNull() as? org.openmcx.client.alert.AlertError)?.status
+        // TS 24.282 §16.2.1.1 p2, §16.2.1.2: told, nothing sent, MDEA 1.
+        assertEquals(403, refusal(true)); assertEquals(403, refusal(false)); assertEquals(403, refusal(false, bob))
+        assertFalse(alerts.inEmergencyState())
+        client.mcdataProfile = profile("allow-activate-emergency-alert", "allow-cancel-emergency-alert")
+        // Authorised: the request is made (this client is offline, so it fails otherwise); another user's alert needs its own right.
+        assertFalse(refusal(true) == 403); assertFalse(refusal(false) == 403); assertEquals(403, refusal(false, bob))
     }
 
     private fun groupReinvite(request: SipRequest, info: McdataInfo): SipRequest {

@@ -15,7 +15,10 @@ import org.openmcx.client.client.Icsi
 import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
 import org.openmcx.client.location.LocationService
+import org.openmcx.client.mcdata.McdataAuthorisation
+import org.openmcx.client.mcdata.McdataGroupRules
 import org.openmcx.client.mcdata.McdataInfo
+import org.openmcx.client.mcdata.McdataTransmission
 import org.openmcx.client.mcptt.AdhocPriorityTransitions
 import org.openmcx.client.mcptt.AhMea
 import org.openmcx.client.mcptt.FunctionalAliasRules
@@ -243,6 +246,7 @@ class EmergencyAlerts(
             throw AlertError("emergency alerts are not allowed on the preconfigured group $group")
         if (on && location == null) throw AlertError("an emergency alert needs this phone's location")
         val own = originatedBy == null || originatedBy == userId
+        if (service == LocationService.MCDATA) authoriseMcdata(group, on, own)
         // §12.1.1.1 6), 7): the MCPTT emergency state set, "MEA 2: emergency-alert-confirm-pending"; §12.1.1.2 7): this
         // user's own alert's cancellation (no <originated-by>) "MEA 4: Emergency-alert-cancel-pending".
         if (own) moveAlert(group, if (on) "raise sent (§12.1.1.1)" else "cancel sent (§12.1.1.2)") {
@@ -260,6 +264,19 @@ class EmergencyAlerts(
         if (!own) _alerts.value = _alerts.value - key(originatedBy!!, group)
         event("alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancelled"}" +
             (originatedBy?.let { " (of $it)" } ?: "") + ": ${response.status}")
+    }
+
+    /**
+     * TS 24.282 §16.2.1.1 p1, p2 and §16.2.1.2 1), 2) with §6.2.8.1.6: an MCData alert, or a cancellation (another user's
+     * alert: <allow-cancel-emergency-alert-any-user>), the MCData user profile or the group document does not authorise:
+     * the user is told and nothing is sent.
+     */
+    private suspend fun authoriseMcdata(group: String, on: Boolean, own: Boolean) {
+        val rules = if (on) client.groupDocumentText(group)?.let { runCatching { McdataGroupRules.parse(it) }.getOrNull() } else null
+        val reason = (if (on) McdataAuthorisation.groupAlert(client.mcdataProfile, group, rules, McdataTransmission.identities(client))
+            else McdataAuthorisation.alertCancel(client.mcdataProfile, anyUser = !own)) ?: return
+        event("alert on $group ${if (on) "raise" else "cancel"} not authorised: $reason")
+        throw AlertError("an emergency alert ${if (on) "" else "cancellation "}is not allowed on this group ($reason)", 403)
     }
 
     /**

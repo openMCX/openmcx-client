@@ -391,6 +391,9 @@ class McxClient(
      */
     @Volatile var mcdataTxLimits: org.openmcx.client.mcdata.McdataTxLimits? = null
         internal set // set by the module's tests too
+    /** TS 24.484 §10.3: the MCData user profile read at the login (null: not read, the server then decides). */
+    @Volatile var mcdataProfile: org.openmcx.client.mcdata.McdataProfile? = null
+        internal set // set by the module's tests too
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
@@ -915,6 +918,7 @@ class McxClient(
         // configuration document; without them, emergency and imminent peril requests cannot be made.
         for (service in listOfNotNull("mcptt".takeIf { config.mcptt != null && !onNotify }, "mcvideo".takeIf { config.mcvideo != null },
                 "mcdata".takeIf { config.mcdata != null })) readServiceConfiguration(service, t.accessToken)
+        config.mcdata?.let { readMcdataProfile(it.userId, t.accessToken) }
         val subscribedGroups = if (onNotify && groupDocumentsSubscribed()) config.mcptt?.groups.orEmpty().toSet() else emptySet()
         for (group in ((config.mcptt?.groups ?: emptyList()) + (config.mcdata?.groups ?: emptyList())).distinct() - subscribedGroups)
             readGroupDocument(group, t.accessToken)
@@ -933,6 +937,14 @@ class McxClient(
                 }
             }
             .onFailure { event("user profile: ${it.message}") }
+    }
+
+    /** TS 24.484 §10.3.1A: the MCData user profile, for TS 24.282 §6.2.8.1.6 to §6.2.8.3.1; one of another user is not taken. */
+    internal suspend fun readMcdataProfile(userId: String, token: String) {
+        mcdataProfile = runCatching {
+            org.openmcx.client.mcdata.McdataProfile.parse(documents.serviceProfile("mcdata", userId, config.mcptt?.profileIndex ?: 1, token))
+                .also { check(it.userId == null || it.userId == userId) { "profile of ${it.userId}" } }
+        }.onFailure { event("MCData user profile: ${it.message}") }.getOrNull()
     }
 
     /** A CMS document by its path under the XCAP root, with the current access token (the MCVideo user profile). */

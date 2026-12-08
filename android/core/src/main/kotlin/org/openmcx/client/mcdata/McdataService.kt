@@ -146,6 +146,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         val limits = client.mcdataTxLimits
         // TS 24.282 §11.1 3): a one-to-one SDS larger than <max-data-size-sds-bytes> of the MCData service configuration
         // (TS 24.484 §10.4.2.1 2a)) "shall not continue": refused here, nothing sent.
+        if (!group) McdataTransmission.oneToOne(client) // §11.1 1)
         if (!group) limits?.maxDataSizeSds?.let { max ->
             if (data.size > max) {
                 event("SDS of ${data.size} octets not allowed: <max-data-size-sds-bytes> $max (TS 24.282 §11.1 3))")
