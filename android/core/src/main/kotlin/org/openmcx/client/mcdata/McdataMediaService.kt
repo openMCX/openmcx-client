@@ -217,6 +217,8 @@ class MediaCommunication(
     internal var dialog: Dialog? = null
     internal var msrp: MsrpSession? = null
     internal var key: org.openmcx.client.security.KeyMessage? = null
+    /** Without end-to-end protection by decision (an ad hoc group, a functional alias): the only case sent in the clear. */
+    @Volatile internal var unprotected = false
     internal var offeredSdp: String? = null
     internal var localMedia: MsrpMedia? = null
     internal var file: FdMediaOffer? = null
@@ -300,16 +302,40 @@ class McdataMediaService(
     private suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean): MsrpMedia {
         val protection = peer.protection?.takeIf { it.protectsPayload } ?: return media
         // An ad hoc group has no group key, and the user an alias stands for is not known yet: in the clear (Linux).
-        if (c.adhoc || AliasTarget.of(target) != null) return media
+        if (c.adhoc || AliasTarget.of(target) != null) { c.unprotected = true; return media }
         return try {
             if (group) { c.key = protection.gmkFor(target); media }
             else { val (key, message) = protection.pckFor(target); c.key = key; if (message != null) media.copy(keyMgmt = message) else media }
         } catch (e: org.openmcx.client.security.KeyError) { throw SdsError("payload protection: ${e.message}") }
     }
 
+    /**
+     * TS 24.282 §9.2.4.2.4 3)e) (NOTE) and TS 33.180 §8.3, §8.4: the key of an invited communication, which what this user
+     * sends in it is protected with: the PCK of the offer ([offered]), or the one shared with the peer already; the
+     * group's GMK.
+     */
+    private fun selectKey(c: MediaCommunication, offered: org.openmcx.client.security.KeyMessage? = null) {
+        val protection = peer.protection?.takeIf { it.protectsPayload } ?: return
+        if (c.adhoc) { c.unprotected = true; return }
+        val group = c.group
+        c.key = if (group != null) try { protection.gmkFor(group) } catch (e: org.openmcx.client.security.KeyError) {
+            event("communication ${c.id}: no key: ${e.message}"); null
+        } else offered ?: c.peer?.let(protection::sharedPck)
+    }
+
+    /**
+     * TS 24.282 §6.2.2.1 (DATA PAYLOAD) 2) with §6.6.3.2: the DATA PAYLOAD protected with the communication's key. While
+     * payload protection is on, a communication without its key sends nothing: never in the clear.
+     */
     private suspend fun payload(c: MediaCommunication, encoded: ByteArray): ByteArray {
         val protection = peer.protection
-        val sealed = c.key?.let { protection?.seal(encoded, it) } ?: encoded
+        if (c.key == null) selectKey(c) // a key that came since the invitation
+        val key = c.key
+        if (key == null && protection?.protectsPayload == true && !c.unprotected) {
+            event("communication ${c.id}: SDS not sent: no key to protect it")
+            throw SdsError("payload protection: no ${if (c.group != null) "group key" else "PCK"} for this communication, not sent in the clear")
+        }
+        val sealed = if (key != null && protection != null) protection.seal(encoded, key) else encoded
         return protection?.sign(sealed) ?: sealed
     }
 
@@ -705,10 +731,11 @@ class McdataMediaService(
         c.priorityBefore = priority.states
         priorityReceived(c, info)
         // TS 24.282 §9.2.3.2.4 step 3: the PCK of a one-to-one communication; 488 with warning 136 when it fails.
+        var pck: org.openmcx.client.security.KeyMessage? = null
         offer.keyMgmt?.let { key ->
             if (info.callingGroupId != null) { tx.respond(488); return true }
             try {
-                (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
+                pck = (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
                     .acceptPck(key, info.callingUserId)
             } catch (e: Exception) {
                 peer.protection?.failures?.incrementAndGet()
@@ -716,6 +743,7 @@ class McdataMediaService(
                 tx.respond(488, extra = listOf("Warning" to McdataProtection.WARNING_136)); return true
             }
         }
+        selectKey(c, pck)
         if (fd) { if (!fileOffer(c, tx, parts, offer)) return true } else add(c)
         answer(c, tx, offer)
         return true
@@ -737,10 +765,12 @@ class McdataMediaService(
         c.imminentPeril = info.imminentPeril == true
         c.offeredSdp = sdp
         c.preEstablished = true
+        c.adhoc = info.requestType?.startsWith("adhoc-") == true
         priorityReceived(c, info)
+        var pck: org.openmcx.client.security.KeyMessage? = null
         offer.keyMgmt?.let { key ->
             try {
-                (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
+                pck = (peer.protection ?: throw org.openmcx.client.security.KeyError("MCData key management client unavailable"))
                     .acceptPck(key, info.callingUserId)
             } catch (e: Exception) {
                 peer.protection?.failures?.incrementAndGet()
@@ -748,6 +778,7 @@ class McdataMediaService(
                 tx.respond(488, extra = listOf("Warning" to McdataProtection.WARNING_136)); return null
             }
         }
+        selectKey(c, pck)
         add(c)
         answer(c, tx, offer, pre)
         return c

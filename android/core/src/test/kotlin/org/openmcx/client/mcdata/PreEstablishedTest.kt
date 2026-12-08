@@ -99,6 +99,7 @@ class PreEstablishedTest {
         var outcome: String? = "establish-success"
         var grant = McdataInfo()
         private val cseq = AtomicInteger(10)
+        override var protection: McdataProtection? = null
         override val userId = alice
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
@@ -442,5 +443,31 @@ class PreEstablishedTest {
         assertEquals(group, target)
         assertEquals("group-sds", info(back).requestType)
         assertTrue(back.first().text.contains("a=path:msrp://1.2.3.4:9/x;tcp"))
+    }
+
+    /** TS 24.282 §6.2.2.1 (DATA PAYLOAD) 2), TS 33.180 §8.3, §8.4: never in the clear while payload protection is on. */
+    @Test fun theCalledPartysSessionSdsOverTheSessionIsProtected() = runBlocking {
+        val keys = ProtectionFixture().also { it.addGmk(group) }
+        val (function, services) = established()
+        val media = services.second
+        function.protection = keys.alice
+        val (_, message) = keys.bob.pckFor(keys.aliceId)
+        val groupOffer = McdataInfo(requestType = "group-sds-session", callingUserId = keys.bobId, callingGroupId = group)
+        val oneToOne = McdataInfo(requestType = "one-to-one-sds-session", callingUserId = keys.bobId)
+        for ((offer, keyMgmt) in listOf(oneToOne to message, oneToOne to null, groupOffer to null)) {
+            function.send("establish-request", offer, contact = "<$focus>;isfocus", sdp = function.sessionSdp(keyMgmt = keyMgmt))
+            waitFor("open") { media.session != null }
+            media.sessionSend("secret")
+            var m = endpoint.next()
+            while (m.contentType?.startsWith("multipart/") != true) m = endpoint.next()
+            val payload = Multipart.parse(m.contentType, m.body).first { it.mediaType == McdataService.PAYLOAD }.content
+            assertEquals("secret", DataPayload.decode(keys.bob.open(payload, keys.aliceId, offer.callingGroupId)).payloads.single().text)
+            function.send("terminate-request")
+        }
+        // Without a key the SDS is not sent.
+        keys.alice.forget(keys.bobId)
+        function.send("establish-request", oneToOne, contact = "<$focus>;isfocus")
+        waitFor("open") { media.session != null }
+        assertTrue(runCatching { media.sessionSend("secret") }.exceptionOrNull() is SdsError)
     }
 }

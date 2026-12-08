@@ -97,16 +97,20 @@ class McdataProtection(
 
     /**
      * TS 24.282 clause 9.2.2.2.2 step 3: authenticate an I_MESSAGE from [sender] and keep its PCK. A redelivered or
-     * retransmitted message repeats an I_MESSAGE already accepted.
+     * retransmitted message repeats an I_MESSAGE already accepted. Returns the PCK.
      */
-    suspend fun acceptPck(encoded: String, sender: String) {
+    suspend fun acceptPck(encoded: String, sender: String): KeyMessage {
         expire()
         val known = pcks[KeyClient.keyId(encoded)]
-        if (known != null && known.peer == sender) return
+        if (known != null && known.peer == sender) return known.key
         val key = keyClient().acceptPck(sender, encoded)
         if (pcks.size >= MAX_PCK_CONTEXTS) throw KeyError("MCData PCK context capacity reached")
         pcks[key.csbId] = PckContext(key, sender, pckEnd(key))
+        return key
     }
+
+    /** The PCK shared with [peer] by an earlier request of either user, unexpired (TS 24.282 clause 9.2.4.2.1 step 2), or null. */
+    fun sharedPck(peer: String): KeyMessage? { expire(); return pcks.values.firstOrNull { it.peer == peer }?.key }
 
     /** TS 33.180 clause 8.4 with TS 24.282 clause 6.6.3.2: the current GMK whose MC group IDs include [group]. */
     fun gmkFor(group: String): KeyMessage {

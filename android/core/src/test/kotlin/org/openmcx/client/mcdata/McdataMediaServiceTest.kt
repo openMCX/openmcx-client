@@ -69,6 +69,7 @@ class McdataMediaServiceTest {
         val reinvites = CopyOnWriteArrayList<List<Part>>()
         val byes = CopyOnWriteArrayList<List<Pair<String, String>>>()
         var endpoint: PassiveEndpoint? = null
+        override var protection: McdataProtection? = null
         override val userId = alice
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
@@ -622,5 +623,59 @@ class McdataMediaServiceTest {
         assertTrue(runCatching { McdataTransmission.fd(lastClient!!, bob, false, 18000) }.exceptionOrNull() is SdsError)
         McdataTransmission.fd(lastClient!!, bob, false, 58)
         assertTrue(server.invites.isEmpty() && media.communications.value.isEmpty())
+    }
+
+    // TS 24.282 §6.2.2.1 (DATA PAYLOAD) 2), TS 33.180 §8.3, §8.4: the called party's SDS in a protected session.
+
+    /** The DATA PAYLOAD of the next session SDS received at [e]. */
+    private fun sentPayload(e: PassiveEndpoint): ByteArray {
+        var m = e.next()
+        while (m.contentType?.startsWith("multipart/") != true) m = e.next()
+        return msrpParts(m).first { it.mediaType == McdataService.PAYLOAD }.content
+    }
+
+    @Test fun theCalledPartysOneToOneSessionSdsIsProtectedWithThePck() = runBlocking {
+        val keys = ProtectionFixture()
+        val server = FakeServer().also { it.protection = keys.alice }
+        val (_, media) = services(server)
+        val (pck, message) = keys.bob.pckFor(keys.aliceId)
+        // §9.2.4.2.4 3)e): the PCK of the offer's a=key-mgmt; then (RFC 4567 absent) the context already shared.
+        for (keyMgmt in listOf(message, null)) {
+            val e = PassiveEndpoint().also { endpoints += it }
+            val tx = Answer(invite(e, "one-to-one-sds-session", from = keys.bobId, sdpExtra = { it.copy(keyMgmt = keyMgmt) }))
+            media.handle(tx)
+            assertEquals(200, tx.responses.single().first)
+            waitFor("open") { media.session != null }
+            val sent = media.sessionSend("secret")
+            assertEquals(pck.csbId, sent.dppkId)
+            val payload = sentPayload(e)
+            assertEquals("secret", DataPayload.decode(keys.bob.open(payload, keys.aliceId, null)).payloads.single().text)
+            media.close()
+        }
+    }
+
+    @Test fun theCalledPartysGroupSessionSdsIsProtectedWithTheGmk() = runBlocking {
+        val keys = ProtectionFixture().also { it.addGmk(group) }
+        val (_, media) = services(FakeServer().also { it.protection = keys.alice })
+        val e = PassiveEndpoint().also { endpoints += it }
+        media.handle(Answer(invite(e, "group-sds-session", from = keys.bobId, groupId = group)))
+        waitFor("open") { media.session != null }
+        media.sessionSend("secret")
+        assertEquals("secret", DataPayload.decode(keys.bob.open(sentPayload(e), keys.aliceId, group)).payloads.single().text)
+    }
+
+    @Test fun aSessionSdsWithoutItsKeyIsNotSentInTheClear() = runBlocking {
+        val keys = ProtectionFixture()
+        val (sds, media) = services(FakeServer().also { it.protection = keys.alice })
+        for (groupId in listOf(null, group)) {
+            val e = PassiveEndpoint().also { endpoints += it }
+            media.handle(Answer(invite(e, if (groupId == null) "one-to-one-sds-session" else "group-sds-session", from = keys.bobId, groupId = groupId)))
+            waitFor("open") { media.session != null }
+            e.next() // the binding SEND
+            assertTrue(runCatching { media.sessionSend("secret") }.exceptionOrNull() is SdsError)
+            assertNull(e.received.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+            assertTrue(sds.outbox.value.isEmpty())
+            media.close()
+        }
     }
 }
