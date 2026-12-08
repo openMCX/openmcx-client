@@ -12,6 +12,7 @@ data class FdSignalling(
     val metadata: String? = null, val completionRequested: Boolean = false,
     val mandatoryDownload: Boolean = false, val applicationId: Int? = null,
     val sender: String? = null, val inReplyTo: UUID? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
     /** [mediaPlane]: TS 24.282 §6.2.2.3, an FD over the media plane carries no Payload IE (the file goes by MSRP). */
     fun encode(mediaPlane: Boolean = false): ByteArray = Writer().apply {
@@ -23,6 +24,7 @@ data class FdSignalling(
         if (mandatoryDownload) u8(0xa1)
         if (fileUrl.isNotBlank()) tlvE(0x78, byteArrayOf(4) + fileUrl.toByteArray(Charsets.UTF_8))
         metadata?.let { tlvE(0x79, it.toByteArray(Charsets.UTF_8)) }
+        extendedApplicationId?.let { tlvE(0x7d, it.encode()) }
         sender?.let { tlvE(0x51, it.toByteArray(Charsets.UTF_8)) }
     }.bytes()
 
@@ -33,6 +35,7 @@ data class FdSignalling(
             val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
             var url: String? = null; var metadata: String? = null; var sender: String? = null
             var completion = false; var mandatory = false; var app: Int? = null; var reply: UUID? = null
+            var ext: ExtendedApplicationId? = null
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val octet = r.u8()
@@ -51,14 +54,15 @@ data class FdSignalling(
                     }
                     0x79 -> metadata = String(r.lengthValue(), Charsets.UTF_8)
                     0x51 -> sender = String(r.lengthValue(), Charsets.UTF_8)
-                    0x7d, 0x7e, 0x53 -> r.lengthValue()
+                    0x7d -> ext = ExtendedApplicationId.decode(r.lengthValue())
+                    0x7e, 0x53 -> r.lengthValue()
                     0x7a -> throw McdataCodecError("protected payloads are not supported")
                     else -> { r.skipUnknown(octet); continue }
                 }
                 if (!seen.add(ie)) throw McdataCodecError("duplicate FD IE")
             }
             if (url.isNullOrBlank() && !mediaPlane) throw McdataCodecError("HTTP FD requires a FILEURL")
-            return FdSignalling(time, conversation, message, url ?: "", metadata, completion, mandatory, app, sender, reply)
+            return FdSignalling(time, conversation, message, url ?: "", metadata, completion, mandatory, app, sender, reply, ext)
         }
     }
 }
@@ -76,52 +80,57 @@ enum class FdNetworkNotificationType(val code: Int) {
 data class FdNotification(
     val type: FdNotificationType, val time: Long, val conversationId: UUID, val messageId: UUID,
     val sender: String? = null, val applicationId: Int? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
     fun encode(): ByteArray = Writer().apply {
         u8(6); u8(type.code); fdHeader(null, time, conversationId, messageId)
         applicationId?.let { require(it in 0..255); u8(0x22); u8(it) }
+        extendedApplicationId?.let { tlvE(0x7d, it.encode()) }
         sender?.let { tlvE(0x51, it.toByteArray(Charsets.UTF_8)) }
     }.bytes()
     companion object {
         fun decode(data: ByteArray): FdNotification {
             val r = Reader(data); r.expectType(6)
             val type = FdNotificationType.of(r.u8()); val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
-            var sender: String? = null; var app: Int? = null; val seen = mutableSetOf<Int>()
+            var sender: String? = null; var app: Int? = null; var ext: ExtendedApplicationId? = null; val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val ie = r.u8()
                 when (ie) {
                     0x22 -> app = r.u8()
                     0x51 -> sender = String(r.lengthValue(), Charsets.UTF_8)
-                    0x7d -> r.lengthValue()
+                    0x7d -> ext = ExtendedApplicationId.decode(r.lengthValue())
                     else -> { r.skipUnknown(ie); continue }
                 }
                 if (!seen.add(ie)) throw McdataCodecError("duplicate FD notification IE")
             }
-            return FdNotification(type, time, conversation, message, sender, app)
+            return FdNotification(type, time, conversation, message, sender, app, ext)
         }
     }
 }
 
 data class FdNetworkNotification(val type: FdNetworkNotificationType, val time: Long, val conversationId: UUID,
-                                 val messageId: UUID, val applicationId: Int? = null) {
+                                 val messageId: UUID, val applicationId: Int? = null,
+                                 val extendedApplicationId: ExtendedApplicationId? = null) {
     fun encode(): ByteArray = Writer().apply {
         u8(9); u8(type.code); fdHeader(null, time, conversationId, messageId)
         applicationId?.let { require(it in 0..255); u8(0x22); u8(it) }
+        extendedApplicationId?.let { tlvE(0x7d, it.encode()) }
     }.bytes()
     companion object {
         fun decode(data: ByteArray): FdNetworkNotification {
             val r = Reader(data); r.expectType(9)
             val type = FdNetworkNotificationType.of(r.u8()); val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
-            var app: Int? = null; val seen = mutableSetOf<Int>()
+            var app: Int? = null; var ext: ExtendedApplicationId? = null; val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val ie = r.u8()
                 when (ie) {
                     0x22 -> app = r.u8()
+                    0x7d -> ext = ExtendedApplicationId.decode(r.lengthValue())
                     else -> { r.skipUnknown(ie); continue }
                 }
                 if (!seen.add(ie)) throw McdataCodecError("duplicate FD network IE")
             }
-            return FdNetworkNotification(type, time, conversation, message, app)
+            return FdNetworkNotification(type, time, conversation, message, app, ext)
         }
     }
 }
@@ -146,6 +155,7 @@ enum class TerminationType(val code: Int) {
 data class FdHttpTermination(
     val conversationId: UUID, val messageId: UUID, val type: TerminationType, val applicationId: Int? = null,
     val releaseSucceeded: Boolean? = null, val extensionAccepted: Boolean? = null, val fileUrl: String? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
     fun encode(): ByteArray = Writer().apply {
         u8(MESSAGE_TYPE); uuid(conversationId); uuid(messageId); u8(type.code)
@@ -153,6 +163,7 @@ data class FdHttpTermination(
         extensionAccepted?.let { u8((0xc shl 4) or if (it) 1 else 2) }
         releaseSucceeded?.let { u8((0xd shl 4) or if (it) 1 else 2) }
         fileUrl?.takeIf { it.isNotBlank() }?.let { tlvE(0x78, byteArrayOf(4) + it.toByteArray(Charsets.UTF_8)) }
+        extendedApplicationId?.let { tlvE(0x7d, it.encode()) }
     }.bytes()
 
     companion object {
@@ -161,6 +172,7 @@ data class FdHttpTermination(
             val r = Reader(data); r.expectType(MESSAGE_TYPE)
             val conversation = r.uuid(); val message = r.uuid(); val type = TerminationType.of(r.u8())
             var app: Int? = null; var release: Boolean? = null; var extension: Boolean? = null; var url: String? = null
+            var ext: ExtendedApplicationId? = null
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val octet = r.u8()
@@ -170,12 +182,12 @@ data class FdHttpTermination(
                     0xd -> release = when (octet and 15) { 1 -> true; 2 -> false; else -> throw McdataCodecError("reserved release response") }
                     0x22 -> app = r.u8()
                     0x78 -> { val v = r.lengthValue(); if (v.isNotEmpty() && v[0].toInt() == 4) url = String(v, 1, v.size - 1, Charsets.UTF_8) }
-                    0x7d -> r.lengthValue()
+                    0x7d -> ext = ExtendedApplicationId.decode(r.lengthValue())
                     else -> { r.skipUnknown(octet); continue }
                 }
                 if (!seen.add(ie)) throw McdataCodecError("duplicate FD HTTP TERMINATION IE")
             }
-            return FdHttpTermination(conversation, message, type, app, release, extension, url)
+            return FdHttpTermination(conversation, message, type, app, release, extension, url, ext)
         }
     }
 }

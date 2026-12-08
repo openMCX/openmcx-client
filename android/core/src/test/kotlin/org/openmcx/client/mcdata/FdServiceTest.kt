@@ -473,4 +473,17 @@ class FdServiceTest {
         assertEquals(m, FdHttpTermination.decode(m.encode()))
         assertEquals(0x0d, m.encode()[0].toInt())
     }
+
+    @Test fun aNetworkNotificationGoesToTheApplicationItNamesOrToTheUser() = runTest {
+        val fd = service(backgroundScope, FakePeer("sip:bob@mcx.test"), FakeFiles())
+        val got = mutableListOf<String?>()
+        fd.onNetworkNotification = { _, _, application -> got += application }
+        fun notice(app: Int? = null, ext: ExtendedApplicationId? = null) = request(listOf(Part(McdataService.SIGNALLING,
+            FdNetworkNotification(FdNetworkNotificationType.DELETED, 1, UUID.randomUUID(), UUID.randomUUID(), app, ext).encode())))
+        // TS 24.282 §12.4.4 6): an Application ID or an Extended application ID; 7): neither.
+        assertEquals(200, fd.receive(notice(app = 7)))
+        assertEquals(200, fd.receive(notice(ext = ExtendedApplicationId.of("urn:app:map"))))
+        assertEquals(200, fd.receive(notice()))
+        assertEquals(listOf("application 7", "application urn:app:map", null), got)
+    }
 }

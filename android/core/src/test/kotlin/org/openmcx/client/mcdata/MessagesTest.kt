@@ -106,6 +106,30 @@ class MessagesTest {
         // Not skippable: longer than the message.
         assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7c 00 05 01")) }
     }
+
+    /** TS 24.282 §15.2.24: the Extended application ID is a content type (1 TEXT, 2 URI) and the data, in every message that has it. */
+    @Test
+    fun extendedApplicationId() {
+        val map = ExtendedApplicationId.of("map")
+        val uri = ExtendedApplicationId.of("urn:app:map")
+        assertEquals(ExtendedApplicationId.TEXT to ExtendedApplicationId.URI, map.type to uri.type)
+        val sds = SdsSignalling(time, conversation, message, extendedApplicationId = map)
+        assertArrayEquals(exampleA.copyOfRange(0, exampleA.size - 1) + hex("7d 00 04 01 6d 61 70"), sds.encode())
+        assertEquals(sds, SdsSignalling.decode(sds.encode()))
+        val n = SdsNotification(DispositionNotification.READ, time, conversation, message, extendedApplicationId = uri)
+        assertEquals(n, SdsNotification.decode(n.encode()))
+        val fd = FdSignalling(time, conversation, message, "https://content/f", extendedApplicationId = uri)
+        assertEquals(uri, FdSignalling.decode(fd.encode()).extendedApplicationId)
+        assertEquals(map, FdNotification.decode(FdNotification(FdNotificationType.ACCEPTED, time, conversation, message,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        assertEquals(map, FdNetworkNotification.decode(FdNetworkNotification(FdNetworkNotificationType.EXPIRED, time, conversation, message,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        assertEquals(map, FdHttpTermination.decode(FdHttpTermination(conversation, message, TerminationType.REQUEST,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        // Any other content type is reserved, and an empty one names nothing.
+        assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7d 00 02 03 41")) }
+        assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7d 00 00")) }
+    }
 }
 
 class McdataInfoTest {

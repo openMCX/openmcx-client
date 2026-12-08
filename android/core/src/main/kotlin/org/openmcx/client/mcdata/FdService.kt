@@ -109,6 +109,8 @@ class FdService(
     val records: StateFlow<List<FdRecord>> = _records
     /** Called for each new incoming offer (for a user notification). */
     var onOffer: ((FdRecord) -> Unit)? = null
+    /** Called for each FD NETWORK NOTIFICATION (§12.4.4 6), 7)), with the file's record and the application it is for (null: the user). */
+    var onNetworkNotification: ((FdNetworkNotification, FdRecord?, application: String?) -> Unit)? = null
 
     @Volatile private var discovered: String? = null
     @Volatile private var discovery: CompletableDeferred<String>? = null
@@ -534,8 +536,12 @@ class FdService(
 
     private fun networkNotification(notice: FdNetworkNotification) {
         val id = notice.messageId.toString()
-        val record = record(id) ?: return
-        event("file $id ${notice.type.name.lowercase()} by the network")
+        val record = record(id)
+        // §12.4.4 6), 7): to the application the notification names, else to the user.
+        val application = applicationName(notice.applicationId, notice.extendedApplicationId)
+        event("file $id ${notice.type.name.lowercase()} by the network, for ${application ?: "the user"}${if (record == null) " (unknown file)" else ""}")
+        onNetworkNotification?.invoke(notice, record, application)
+        if (record == null) return
         if (record.state == FdState.COMPLETED || !record.incoming) return
         tdu2.remove(id)?.cancel()
         transfers[id]?.cancel()
