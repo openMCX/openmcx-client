@@ -58,6 +58,8 @@ class FdServiceTest {
         var alias: String? = null
         override fun aliasInUse() = alias
         var availability: Long? = null
+        var profileServer: String? = null
+        override fun contentServer() = profileServer
         override fun defaultFileAvailability() = availability
         var refusal: String? = null
         override suspend fun transmission(target: String, group: Boolean, size: Long) { refusal?.let { throw SdsError(it) } }
@@ -192,6 +194,14 @@ class FdServiceTest {
         peer.answer = { SipResponse(403, "Forbidden", Headers().add("Warning", "399 mcdata \"230 not authorised\"")) }
         val rejected = fd.send("sip:bob@mcx.test", false, file, metadata)
         assertEquals(FdState.FAILED, rejected.state); assertTrue(rejected.error!!.contains("230"))
+    }
+
+    /** TS 24.282 §10.2.2.1 p2 (D25): the media storage function of the MCData user profile, before the provisioned one. */
+    @Test fun theContentServerOfTheUserProfile() = runTest {
+        val peer = FakePeer().also { it.profileServer = "https://profile.example:8443/" }
+        assertEquals("https://profile.example:8443", service(backgroundScope, peer, FakeFiles()).contentServer())
+        peer.profileServer = null
+        assertEquals(base, service(backgroundScope, peer, FakeFiles()).contentServer())
     }
 
     @Test fun discoveryCorrelatesResponse() = runTest {

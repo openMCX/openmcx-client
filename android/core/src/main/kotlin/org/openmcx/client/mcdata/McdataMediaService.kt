@@ -5,8 +5,10 @@
 package org.openmcx.client.mcdata
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.body.McService
@@ -80,6 +82,14 @@ interface McdataMediaPeer {
      * the communication: "sds" a group SDS of [size] octets ([mediaPlane], [session]); "fd" a file of [size] octets.
      */
     suspend fun transmission(kind: String, target: String, group: Boolean, size: Long, mediaPlane: Boolean = true, session: Boolean = false) {}
+    /** The MCData user profile the user's requests are authorised by ([McdataAuthorisation]); null: not read, the server decides. */
+    val profile: McdataProfile? get() = null
+    /** The rules of [group]'s document as the GMS has it now; null when it cannot be read. */
+    suspend fun groupRules(group: String): McdataGroupRules? = null
+    /** TS 24.282 §24.2.2.1.1 p1: whether the MCData service configuration allows ad hoc group communications; null: not read. */
+    val adhocSupported: Boolean? get() = null
+    /** The identities a group document may name this user by (TS 24.481 §7.2.2). */
+    val identities: List<String> get() = listOf(userId)
 }
 
 /** [McdataMediaPeer] on the running [McxClient]. */
@@ -154,10 +164,17 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
     }
     override fun sealEntry(parts: List<Part>) = client.protection.mcdataBodies(parts)
     override suspend fun transmission(kind: String, target: String, group: Boolean, size: Long, mediaPlane: Boolean, session: Boolean) {
-        if (AdhocTarget.of(target) != null || AliasTarget.of(target) != null) return
+        if (AdhocTarget.of(target) != null) return
+        if (!group && !session) McdataTransmission.oneToOne(client) // §11.1 1), 9)
+        if (AliasTarget.of(target) != null) return
         if (kind == "fd") McdataTransmission.fd(client, target, group, size)
         else if (group) McdataTransmission.groupSds(client, target, size, mediaPlane, session)
     }
+    override val profile get() = client.mcdataProfile
+    override val adhocSupported get() = client.mcdataAdhocSupported
+    override suspend fun groupRules(group: String) =
+        client.groupDocumentText(group)?.let { runCatching { McdataGroupRules.parse(it) }.getOrNull() }
+    override val identities get() = McdataTransmission.identities(client)
 }
 
 /** An incoming INVITE and the means to answer it (a [ServerTransaction], or a test's). */
@@ -184,6 +201,9 @@ class MediaCommunication(
 ) {
     /** inviting, connecting, open, sent, delivered, offered, receiving, received, released, failed, refused. */
     @Volatile var state: String = "inviting"
+        @Synchronized set
+    /** [state] from [from] to [to]; false when it has moved on meanwhile (the connection's coroutine, a SEND and a BYE each move it). */
+    @Synchronized internal fun advance(from: String, to: String): Boolean = (state == from).also { if (it) state = to }
     @Volatile var status: Int? = null
     @Volatile var warning: String? = null
     @Volatile var error: String? = null
@@ -242,6 +262,8 @@ interface MediaListener {
     fun changed(communication: MediaCommunication) {}
     /** A file arrived over the media plane (TS 24.582 §7.1.3.2). */
     fun file(communication: MediaCommunication, contents: ByteArray) {}
+    /** The emergency alert of [originator] was cancelled with the communication's emergency (TS 24.282 §6.2.7.4, §6.2.8.4.2). */
+    fun alertCancelled(communication: MediaCommunication, originator: String, by: String?) {}
 }
 
 /**
@@ -269,6 +291,9 @@ class McdataMediaService(
     /** Where received emergency alerts take the phone's position from (TS 24.282 §6.2.8.1.1 3)b)); null: none. */
     @Volatile var alertLocation: suspend () -> org.openmcx.client.mcvideo.EmergencyLocation? = { null }
 
+    /** An emergency alert on a group cancelled with its emergency in a communication: the group, its originator and by whom. */
+    @Volatile var onAlertCancelled: ((group: String, originator: String, by: String?) -> Unit)? = null
+
     /** The emergency and imminent peril states of TS 24.282 §6.2.8 (annex G.4). */
     val priority = McdataPriority()
 
@@ -280,10 +305,10 @@ class McdataMediaService(
     val session: MediaCommunication? get() = _communications.value.lastOrNull { it.kind == "session" && it.open }
 
     private fun event(text: String) = peer.event(text)
-    private fun changed(c: MediaCommunication) { _communications.value = _communications.value.toList(); listener?.changed(c) }
-    private fun add(c: MediaCommunication) { _communications.value = (_communications.value + c).takeLast(50); listener?.changed(c) }
+    private fun changed(c: MediaCommunication) { listener?.changed(c) }
+    private fun add(c: MediaCommunication) { _communications.update { (it + c).takeLast(50) }; listener?.changed(c) }
     fun communication(id: Int) = _communications.value.firstOrNull { it.id == id }
-    fun clear() { _communications.value = _communications.value.filter { !it.ended } }
+    fun clear() { _communications.update { all -> all.filter { !it.ended } } }
 
     private fun headers(feature: String, level: String? = null): List<Pair<String, String>> {
         val icsi = if (feature == "fd") Icsi.MCDATA_FD else Icsi.MCDATA_SDS
@@ -364,7 +389,8 @@ class McdataMediaService(
         if (remote.setup == "active") throw SdsError("the answer is a=setup:active: this client does not listen (RFC 6135)")
         val session = MsrpSession(scope, connector, local.uri, listener(c), trace = { event("communication ${c.id} $it") })
         c.msrp = session
-        c.state = "connecting"; changed(c)
+        // "inviting" (originating); an answered one is "connecting" already, or released meanwhile.
+        c.advance("inviting", "connecting"); changed(c)
         session.connect(remote.uri)
         c.security = session.security
         scope.launch {
@@ -375,10 +401,19 @@ class McdataMediaService(
         }
     }
 
-    private fun listener(c: MediaCommunication) = object : MsrpListener {
-        override fun message(contentType: String, body: ByteArray, messageId: String) {
-            scope.launch { runCatching { received(c, contentType, body) }.onFailure { event("communication ${c.id}: ${it.message}") } }
+    /** The messages of the session are handled one after the other, in the order they came (RFC 4975 §5.1, §5.4: one connection). */
+    private fun listener(c: MediaCommunication): MsrpListener {
+        val messages = Channel<Pair<String, ByteArray>>(Channel.UNLIMITED)
+        scope.launch {
+            for ((contentType, body) in messages)
+                runCatching { received(c, contentType, body) }.onFailure { event("communication ${c.id}: ${it.message}") }
         }
+        return SessionListener(c, messages)
+    }
+
+    private inner class SessionListener(private val c: MediaCommunication, private val messages: Channel<Pair<String, ByteArray>>) : MsrpListener {
+        override fun message(contentType: String, body: ByteArray, messageId: String) { messages.trySend(contentType to body) }
+        override fun closed(cause: Throwable?) { messages.close() }
         override fun report(messageId: String, status: Int, range: org.openmcx.client.msrp.ByteRange?) {
             event("communication ${c.id}: REPORT $status for $messageId")
         }
@@ -386,13 +421,69 @@ class McdataMediaService(
 
     // Originating (TS 24.282 §9.2.3.2.3, §9.2.4.2.3).
 
+    /** The last request, or alert of a request, that the MCData user profile does not authorise, as the user is told. */
+    @Volatile var lastRefusal: String? = null
+        private set
+
+    private fun unauthorised(what: String, reason: String): String {
+        val text = "not authorised by the MCData user profile: $what ($reason)"
+        lastRefusal = text
+        event(text)
+        return text
+    }
+
+    /** Throws when [reason], why a request is unauthorised ([McdataAuthorisation]), is not null: the user is told and nothing is sent. */
+    private fun require(what: String, reason: String?) { if (reason != null) throw SdsError(unauthorised(what, reason)) }
+
+    /**
+     * TS 24.282 §24.2.2.1.1 p1: without the service configuration's <allow-adhoc-group-data-comn-support> "true" the user is
+     * told and no ad hoc group communication is started; a service configuration not read leaves it to the server.
+     */
+    private fun requireAdhoc(target: String) {
+        if (AdhocTarget.of(target) == null || peer.adhocSupported != false) return
+        val text = "ad hoc group communications are not supported by the MCData service configuration (allow-adhoc-group-data-comn-support)"
+        lastRefusal = text
+        event(text)
+        throw SdsError(text)
+    }
+
+    /** TS 24.282 §6.2.8.1.8 (group) and §6.2.8.3.1.1 (one-to-one): only an authorised priority communication is asked for. */
+    private fun authorisePriority(target: String, group: Boolean, emergency: Boolean, imminent: Boolean) {
+        if (group && (emergency || imminent)) require(if (emergency) "emergency group communication" else "imminent peril group communication",
+            McdataAuthorisation.groupCommunication(peer.profile, emergency, target))
+        else if (emergency) require("emergency one-to-one communication", McdataAuthorisation.privateCommunication(peer.profile, target))
+    }
+
+    /**
+     * The <alert-ind> of an emergency request, with an alert asked for when [alert]: TS 24.282 §6.2.8.1.1 3), 4): "true"
+     * when the alert is authorised (§6.2.8.1.6), "false" when none is asked for, either only with MDEA 1 (an alert already
+     * up is neither raised again nor cancelled); none when it is not authorised: the user is told and the communication
+     * goes on without it. The same for a one-to-one communication (§6.2.8.3.2 3), 4), §6.2.8.3.1.3).
+     */
+    private suspend fun alertIndication(target: String, group: Boolean, alert: Boolean): Boolean? {
+        if (group && priority.mdeaOf(target) != 1) return null
+        if (!alert) return false
+        val reason = (if (group) McdataAuthorisation.groupAlert(peer.profile, target, peer.groupRules(target), peer.identities)
+            else McdataAuthorisation.privateAlert(peer.profile, target)) ?: return true
+        unauthorised("emergency alert", reason)
+        return null
+    }
+
+    /** TS 24.282 §6.2.8.1.1 3)b), §6.2.8.3.2 3)b) with §6.2.5.1: the location of an emergency alert ([alert] "true"). */
+    private suspend fun alertLocationPart(c: MediaCommunication, alert: Boolean?): Part? {
+        if (alert != true) return null
+        val service = org.openmcx.client.location.LocationService.MCDATA
+        return alertLocation()?.let { Part(service.mime, it.encode(service).toByteArray()) }
+            ?: null.also { event("communication ${c.id}: no position for the emergency alert's location") }
+    }
+
     private fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false,
-                            alert: Boolean? = null): McdataInfo {
+                            alert: Boolean? = if (emergency) false else null): McdataInfo {
         // TS 24.282 §6.2.8.3.2 3) (one-to-one), §6.2.8.1.1 3)a) / 4) (group): an emergency request carries <alert-ind>,
-        // "false" without an alert.
+        // "false" without an alert; none when the alert asked for is not authorised ([alertIndication]).
         val base = McdataInfo(requestType = requestType, requestUri = if (group) target else null, clientId = peer.clientId,
             functionalAlias = peer.aliasInUse(), emergency = if (emergency) true else null, imminentPeril = if (imminent) true else null,
-            alert = alert ?: if (emergency) false else null)
+            alert = alert)
         // TS 24.282 §24.2.2.1.1 steps 5-7: an ad hoc group: its request type, criteria or group; §22: the alias called.
         AdhocTarget.of(target)?.let { return it.info(base.copy(requestType = AdhocRequest.mediaRequestType(requestType))) }
         if (AliasTarget.of(target) != null) return base.copy(callToFunctionalAlias = true)
@@ -521,7 +612,7 @@ class McdataMediaService(
     private suspend fun establishOverSession(c: MediaCommunication, target: String, group: Boolean, info: McdataInfo, direction: String,
                                              priority: Boolean = false, extraParts: List<Part> = emptyList(),
                                              extraHeaders: List<Pair<String, String>> = emptyList(),
-                                             before: McdataPriority.States? = null): McdataInfo {
+                                             before: McdataPriority.States? = null, emergencyBefore: Boolean? = null): McdataInfo {
         val local = protect(c, preSession.media("actpass", direction), target, group)
         c.localMedia = local
         val granted = try { preSession.originate(c, target, info, local, extraParts, extraHeaders, priority) }
@@ -533,7 +624,7 @@ class McdataMediaService(
                     this.priority.answered(e.status, null)
                 } else if (priority) {
                     // §9.2.5.2.1.1 2)i): "establish-fail" (or no outcome): the states as they were before the request.
-                    before?.let(this.priority::restore)
+                    before?.let { this.priority.restore(it, request = true, emergencyBefore) }
                 }
                 fail(c, e.message ?: "refused", if (e.status != null) "refused" else "failed"); throw e
             }
@@ -556,7 +647,8 @@ class McdataMediaService(
                                conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null, checked: Boolean = false,
                                payloadType: Int = PayloadType.TEXT, applicationId: Int? = null, extendedApplicationId: ExtendedApplicationId? = null): SentSds {
         // TS 24.282 §9.2.3.2.3 with §11.1: the group document's rules (checked already when the SDS service chose the plane).
-        if (group && !checked) peer.transmission("sds", target, true, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
+        requireAdhoc(target)
+        if (!checked) peer.transmission("sds", target, group, text.toByteArray(Charsets.UTF_8).size.toLong(), mediaPlane = true)
         val c = outgoing("sds", target, group, conversationId)
         add(c)
         val info = requestInfo(if (group) "group-sds" else "one-to-one-sds", target, group)
@@ -582,38 +674,41 @@ class McdataMediaService(
 
     /**
      * TS 24.282 §9.2.4.2.3: an SDS session, one-to-one or group, "a=sendrecv"; [priority] "emergency" (§6.2.8.3.2
-     * one-to-one, §6.2.8.1.1 group, with an emergency alert when [alert]) or "imminent" (§6.2.8.1.9, group only).
+     * one-to-one, §6.2.8.1.1 group, either with an emergency alert when [alert]) or "imminent" (§6.2.8.1.9, group only).
      */
     suspend fun openSession(target: String, group: Boolean, priority: String = "normal", alert: Boolean = false): MediaCommunication {
         val emergency = priority == "emergency"; val imminent = priority == "imminent"
         val adhoc = AdhocTarget.of(target) != null
         if (priority != "normal" && adhoc) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
-        if (alert && !(emergency && group)) throw SdsError("an emergency alert goes with an emergency group communication")
+        requireAdhoc(target)
+        if (alert && !emergency) throw SdsError("an emergency alert goes with an emergency communication")
         // TS 24.282 §9.2.4.2.3 8)a), a1) with §11.1: the group document allows SDS sessions on the group.
         if (group) peer.transmission("sds", target, true, 0, mediaPlane = true, session = true)
+        authorisePriority(target, group, emergency, imminent)
+        val alertInd = if (emergency) alertIndication(target, group, alert) else null
         val c = outgoing("session", target, group)
         c.emergency = emergency; c.imminentPeril = imminent
         add(c)
         val info = requestInfo(if (group) "group-sds-session" else "one-to-one-sds-session", target, group, emergency, imminent,
-            alert = if (emergency) alert else null)
+            alert = alertInd)
         event("communication ${c.id}: SDS session with $target${if (priority != "normal") " ($priority)" else ""}")
         // TS 24.282 §6.2.8.1.2, §6.2.8.1.12, §6.2.8.3.3: the request's own priority, or on a group in an in-progress
         // state that state's (§9.2.4.2.3 8)e)-f), §9.2.5.3.1.1 3B), 3D)).
         val level = this.priority.level(group, adhoc, target, emergency, imminent)
         // TS 24.282 §6.2.8.1.1 3)b): the location of an emergency alert goes with the request.
-        val location = if (alert) alertLocation()?.let { Part(org.openmcx.client.location.LocationService.MCDATA.mime,
-            it.encode(org.openmcx.client.location.LocationService.MCDATA).toByteArray()) } else null
-        if (alert && location == null) event("communication ${c.id}: no position for the emergency alert's location")
+        val location = alertLocationPart(c, alertInd)
         val before = this.priority.states
+        val emergencyBefore = this.priority.emergencyState
         // TS 24.282 §6.2.8.3.2, §6.2.8.1.1, §6.2.8.1.9: the states the request moves.
-        this.priority.requested(group, target, emergency, imminent, alert)
+        this.priority.requested(group, target, emergency, imminent, alertInd == true)
         if (goesOverSession(target)) {
             // TS 24.282 §9.2.5.2.1.1 1a), §9.2.5.3.1.1 3A)-3D): within the pre-established session, a priority one too;
             // the Resource-Priority for a group (§6.2.8.1.2, §6.2.8.1.12), the alert's location in the REFER's body.
             val rp = if (group) level?.let { l -> peer.resourcePriority(l)?.let { listOf("Resource-Priority" to it) } } ?: emptyList() else emptyList()
             val granted = establishOverSession(c, target, group, info, "sendrecv", priority = emergency || imminent,
-                extraParts = listOfNotNull(location), extraHeaders = rp, before = before)
+                extraParts = listOfNotNull(location), extraHeaders = rp, before = before,
+                emergencyBefore = emergencyBefore)
             granted(c, group, granted)
         } else {
             val local = protect(c, localMedia("sendrecv"), target, group)
@@ -627,7 +722,7 @@ class McdataMediaService(
         }
         // A plain session on a group in an in-progress state takes part at that state's level (§6.2.8.1.2, §6.2.8.1.12).
         if (group && !emergency && !imminent && level != null) settle(c, true, this.priority.states)
-        c.state = "open"; changed(c)
+        c.advance("connecting", "open"); changed(c)
         return c
     }
 
@@ -691,26 +786,37 @@ class McdataMediaService(
     /**
      * A re-INVITE in the session changes its priority: TS 24.282 §6.2.8.3.2 / §6.2.8.4.3 (one-to-one emergency and its
      * cancel), §6.2.8.1.1 / §6.2.8.1.3 (group emergency), §6.2.8.1.9 / §6.2.8.1.11 (group imminent peril). The offer is
-     * the media as established (this client the active endpoint, RFC 4145).
+     * the media as established (this client the active endpoint, RFC 4145). [alert]: an upgrade to an emergency with an
+     * emergency alert (§6.2.7.1 3)a), §6.2.8.4.4); [cancelAlert]: the alert cancelled together with the emergency, this
+     * user's (§6.2.8.1.3, §6.2.8.3.6) or the other user's who originated it (§6.2.8.1.14, §6.2.8.3.8).
      */
-    suspend fun setPriority(emergency: Boolean, enable: Boolean, c: MediaCommunication? = session, cancelAlert: Boolean = false): MediaCommunication {
+    suspend fun setPriority(emergency: Boolean, enable: Boolean, c: MediaCommunication? = session, cancelAlert: Boolean = false,
+                            alert: Boolean = false): MediaCommunication {
         val s = c?.takeIf { it.open } ?: throw SdsError("no SDS session is open")
         val group = s.group != null
         if (s.adhoc) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (!emergency && !group) throw SdsError("imminent peril applies to group communications")
-        var alert: Boolean? = if (emergency) false else null
-        var originatedBy: String? = null
-        if (group) {
-            // §6.2.8.1.1 / §6.2.8.1.3 / §6.2.7.2 3) / §6.2.8.1.9 / §6.2.8.1.11: the group's states checked and moved.
-            val (a, by) = priority.groupChange(emergency, enable, cancelAlert)
-            alert = a; originatedBy = by
-        } else {
-            if (enable == s.emergency) throw SdsError(if (enable) "the session is already an emergency communication" else "the session is not an emergency communication")
-            priority.privateChange(enable) // §6.2.8.4.4 -> §6.2.8.3.2, §6.2.8.4.3 -> §6.2.8.3.6
-        }
+        // TS 24.282 §6.2.7.1, §6.2.8.4.4: an upgrade is authorised as a new request; §6.2.7.3 1) -> §6.2.8.1.10 and §6.2.8.4.3
+        // 1) -> §6.2.8.3.1.2: the cancellations (a group emergency's, §6.2.8.1.7, is left to the server).
+        val target = s.group ?: s.peer ?: ""
+        if (enable) authorisePriority(target, group, emergency, !emergency)
+        else if (!emergency) require("imminent peril cancellation", McdataAuthorisation.imminentPerilCancel(peer.profile))
+        else if (!group) require("emergency one-to-one communication cancellation", McdataAuthorisation.privateCancel(peer.profile))
+        if (!group && enable == s.emergency)
+            throw SdsError(if (enable) "the session is already an emergency communication" else "the session is not an emergency communication")
+        val alertInd = if (emergency && enable) alertIndication(target, group, alert) else null
+        val location = alertLocationPart(s, alertInd)
+        // §6.2.8.1.3, §6.2.8.3.6 3), §6.2.8.1.14 3), §6.2.8.3.8 3): an alert whose cancellation is not authorised (§6.2.8.1.6,
+        // §6.2.8.3.1.3) is not cancelled; the user is told.
+        val refused = if (cancelAlert && emergency && !enable) McdataAuthorisation.alertCancel(peer.profile) else null
+        if (refused != null) unauthorised("emergency alert cancellation", refused)
+        // §6.2.8.1.1 / §6.2.8.1.3 / §6.2.7.2 3) / §6.2.8.1.9 / §6.2.8.1.11: the group's states checked and moved; §6.2.8.4.4 ->
+        // §6.2.8.3.2, §6.2.8.4.3 -> §6.2.8.3.6, §6.2.8.3.8.
+        val change = if (group) priority.groupChange(emergency, enable, cancelAlert, alertInd, refused == null, target)
+            else priority.privateChange(enable, cancelAlert, alertInd, refused == null)
         val info = McdataInfo(requestType = if (group) "group-sds-session" else "one-to-one-sds-session", requestUri = s.group,
             clientId = peer.clientId, emergency = if (emergency) enable else null, imminentPeril = if (!emergency) enable else null,
-            alert = alert, originatedBy = originatedBy)
+            alert = change.alert, originatedBy = change.originatedBy)
         // §6.2.8.4.3 5), §6.2.8.4.4 4) (NOTE): within the pre-established session the offer is the session's media as negotiated.
         val local = if (s.preEstablished) preSession.media("actpass") else (s.localMedia ?: localMedia("sendrecv")).copy(setup = "active")
         // §6.2.8.1.2, §6.2.8.1.12: the priority asked for, a group cancellation the normal one; §6.2.8.3.3: a one-to-one
@@ -721,18 +827,21 @@ class McdataMediaService(
             peer.resourcePriority(level)?.let { add("Resource-Priority" to it) }
         }
         val response = try {
-            peer.reinvite(s.dialog ?: throw SdsError("no dialog"), listOf(sdpPart(local), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())), headers)
+            peer.reinvite(s.dialog ?: throw SdsError("no dialog"), 
+                listOfNotNull(sdpPart(local), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()), location), headers)
         } catch (e: Exception) {
-            if (group) priority.groupChangeAnswered(emergency, enable, 500, null, null) else priority.privateChangeAnswered(enable, false, s.emergency)
+            priority.changeAnswered(change, 500, null, null)
             throw (e as? SdsError) ?: SdsError("priority change: ${e.message}")
         }
         s.status = response.status; s.warning = response.headers["Warning"]
         val body = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }
             ?.let { runCatching { McdataInfo.parse(it.text) }.getOrNull() }
-        if (group) priority.groupChangeAnswered(emergency, enable, response.status, s.warning, body)
-        else priority.privateChangeAnswered(enable, response.isSuccess, s.emergency)
+        val states = priority.changeAnswered(change, response.status, s.warning, body)
         if (!response.isSuccess) { changed(s); throw SdsError("priority change: ${failure(response)}", response.status) }
-        if (group) settle(s, true, priority.states) else s.emergency = enable
+        if (group) settle(s, true, states) else s.emergency = enable
+        // The cancelled group alert leaves the alerts shown (one warned 149 waits for the SIP INFO).
+        if (s.group != null && !enable && change.alert == false && (change.originatedBy != null || states.mdea == 1))
+            onAlertCancelled?.invoke(s.group!!, change.originatedBy ?: peer.userId, peer.userId)
         changed(s)
         event("communication ${s.id}: ${if (emergency) "emergency" else "imminent peril"} ${if (enable) "on" else "off"}")
         return s
@@ -766,8 +875,8 @@ class McdataMediaService(
             }
             "INFO" -> {
                 val c = existing ?: return false
-                // TS 24.282 §6.2.8.1.13: the g.3gpp.mcdata-info package corrects the priority of the communication.
-                if (request.headers["Info-Package"]?.trim()?.lowercase() == INFO_PACKAGE) { priorityInfo(c, tx); return true }
+                // TS 24.282 §6.2.8.1.13, §6.2.8.3.7: the package that corrects the priority of the communication.
+                if (request.headers["Info-Package"]?.trim()?.lowercase() in INFO_PACKAGES) { priorityInfo(c, tx); return true }
                 info(c, tx); return true
             }
             "INVITE" -> {}
@@ -879,7 +988,14 @@ class McdataMediaService(
             if (info.emergency == true) c.imminentPeril = false
         } else {
             // §6.2.8.4.2 1), 2): <emergency-ind> "true" or "false"; without one the priority stays as it is.
-            info.emergency?.let { priority.privateReceived(it, info.alert, info.callingUserId); c.emergency = it }
+            info.emergency?.let { priority.privateReceived(it, info.alert, info.callingUserId, info.originatedBy, peer.userId); c.emergency = it }
+        }
+        // §6.2.7.4 3)b)ii), §6.2.8.4.2 2)a)ii), iii): the user told that the alert is cancelled, and whose it is.
+        val originator = info.originatedBy ?: info.callingUserId
+        if (info.emergency == false && originator != null && (info.alert == false || info.originatedBy != null)) {
+            event("communication ${c.id}: emergency alert of $originator cancelled" + (info.callingUserId?.let { " by $it" } ?: ""))
+            c.group?.let { onAlertCancelled?.invoke(it, originator, info.callingUserId) }
+            listener?.alertCancelled(c, originator, info.callingUserId)
         }
         event("communication ${c.id}: priority from the server: emergency ${c.emergency}, imminent peril ${c.imminentPeril}, ${priority.states.names()}")
         changed(c)
@@ -892,7 +1008,7 @@ class McdataMediaService(
         val info = parts.firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { runCatching { McdataInfo.parse(it.text) }.getOrNull() }
         tx.respond(200)
         if (info == null) return
-        val s = priority.info(info)
+        val s = priority.info(info, c.group != null)
         if (c.group != null) settle(c, true, s)
         changed(c)
         event("communication ${c.id}: priority corrected by SIP INFO: ${s.names()}")
@@ -922,8 +1038,9 @@ class McdataMediaService(
         scope.launch {
             try {
                 connect(c, local, offer)
-                c.state = when (c.kind) { "session" -> "open"; "fd" -> "receiving"; else -> "receiving" }
-                changed(c)
+                // The message or file may have come, or the communication ended, before this coroutine goes on.
+                if (c.advance("connecting", if (c.kind == "session") "open" else "receiving")) changed(c)
+                else if (c.state == "released" || c.state == "failed") c.msrp?.close()
             } catch (e: Exception) {
                 fail(c, "MSRP connection: ${e.message}")
                 hangUp(c)
@@ -1029,14 +1146,18 @@ class McdataMediaService(
         fun changed(c: MediaCommunication) = this@McdataMediaService.changed(c)
         fun add(c: MediaCommunication) = this@McdataMediaService.add(c)
         suspend fun transmit(c: MediaCommunication, what: String, send: suspend (MsrpSession) -> Unit) = this@McdataMediaService.transmit(c, what, send)
+        fun authorisePriority(target: String, group: Boolean, emergency: Boolean, imminent: Boolean) =
+            this@McdataMediaService.authorisePriority(target, group, emergency, imminent)
+        fun requireAdhoc(target: String) = this@McdataMediaService.requireAdhoc(target)
         fun nextId() = ids.incrementAndGet()
         fun released(c: MediaCommunication, why: String) = this@McdataMediaService.released(c, why)
         fun fail(c: MediaCommunication, why: String, state: String = "failed") = this@McdataMediaService.fail(c, why, state)
         suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean) = this@McdataMediaService.protect(c, media, target, group)
         fun localMedia(direction: String, setup: String = "actpass", acceptTypes: List<String>) = this@McdataMediaService.localMedia(direction, setup, acceptTypes)
         fun headers(feature: String, level: String? = null) = this@McdataMediaService.headers(feature, level)
-        fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false) =
-            this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent)
+        fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false, alert: Boolean? = null) =
+            this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent, alert)
+        suspend fun alertIndication(target: String, group: Boolean) = this@McdataMediaService.alertIndication(target, group, false)
         fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(target, group, info, media)
         suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia,
                               rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, rekeyed)
@@ -1061,8 +1182,8 @@ class McdataMediaService(
     }
 
     companion object {
-        /** TS 24.282 §6.2.8.1.13 (RFC 6086): the info package of a priority correction. */
-        const val INFO_PACKAGE = "g.3gpp.mcdata-info"
+        /** The info package (RFC 6086) of a priority correction: TS 24.282 §6.2.8.1.13 names it one way, §6.2.8.3.7 the other. */
+        val INFO_PACKAGES = setOf("g.3gpp.mcdata-info", "g.3gpp.mcdatainfo")
         /** TS 24.282 §9.2.3.2.3, §9.2.4.2.3, §10.2.5.2.3: the Reason (RFC 3326) of the BYE after a message or file not sent. */
         const val TRANSMISSION_FAILED = "SIP;cause=480;text=\"transmission failed\""
         /** TS 24.582 §7.1.2.1: the content type of a file in an MSRP SEND. */

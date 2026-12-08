@@ -8,6 +8,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.openmcx.client.body.McService
 import org.openmcx.client.body.Multipart
@@ -145,6 +146,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         val limits = client.mcdataTxLimits
         // TS 24.282 §11.1 3): a one-to-one SDS larger than <max-data-size-sds-bytes> of the MCData service configuration
         // (TS 24.484 §10.4.2.1 2a)) "shall not continue": refused here, nothing sent.
+        if (!group) McdataTransmission.oneToOne(client) // §11.1 1)
         if (!group) limits?.maxDataSizeSds?.let { max ->
             if (data.size > max) {
                 event("SDS of ${data.size} octets not allowed: <max-data-size-sds-bytes> $max (TS 24.282 §11.1 3))")
@@ -324,7 +326,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     /** A message this client sent, over the signalling or the media plane (TS 24.282 §9.2.2, §9.2.3, §9.2.4). */
     internal fun recordSent(sent: SentSds) {
         threads.add(sent.conversationId, sent.messageId, sent.inReplyTo)
-        _outbox.value = (_outbox.value + sent).takeLast(100)
+        _outbox.update { (it + sent).takeLast(100) }
     }
 
     internal suspend fun received(info: McdataInfo, signalling: SdsSignalling, data: DataPayload, dppkId: Long? = null, authenticated: Boolean = false,
@@ -345,7 +347,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         if (accept?.invoke(message) == false) { event("SDS ${message.messageId} from $sender not delivered"); return }
         // §9.2.1.2 3), 4): its place in the conversation.
         message.thread = threads.add(message.conversationId, message.messageId, message.inReplyTo)
-        _inbox.value = (_inbox.value + message).takeLast(100)
+        _inbox.update { (it + message).takeLast(100) }
         event("received SDS ${message.messageId} from $sender${message.group?.let { " on $it" } ?: ""}${if (plane != "signalling") " ($plane)" else ""}: ${message.text}")
         // §9.2.1.2 7)b), d), 8)b), d): a message for an application goes to it, the user is not notified.
         if (message.forApplication) { event("SDS ${message.messageId} given to $application"); listener?.forApplication(message) }
@@ -404,7 +406,6 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             // DELIVERED then READ adds up to delivered-and-read.
             sent.notifications[from] = if (previous == DispositionNotification.DELIVERED && notification.type == DispositionNotification.READ)
                 DispositionNotification.DELIVERED_AND_READ else notification.type
-            _outbox.value = _outbox.value.toList()
             listener?.notification(sent, from, notification.type)
         }
     }

@@ -40,7 +40,9 @@ internal object FdMedia {
         if (priority != "normal" && AdhocTarget.of(target) != null) throw SdsError("ad hoc group emergency and imminent peril communications are not implemented")
         if (imminent && !group) throw SdsError("imminent peril applies to group communications")
         // TS 24.282 §10.2.5.2.3 9)a), a1) and §11.1 2), 4), 6): the service configuration and the group document allow it.
+        s.requireAdhoc(target)
         s.peer.transmission("fd", target, group, contents.size.toLong())
+        s.authorisePriority(target, group, emergency, imminent)
         val c = service.outgoing("fd", target, group, ids.conversation())
         c.applicationId = ids.applicationId; c.extendedApplicationId = ids.extendedApplicationId
         c.emergency = emergency; c.imminentPeril = imminent
@@ -62,7 +64,8 @@ internal object FdMedia {
             extendedApplicationId = ids.extendedApplicationId)
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
-        val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent)
+        val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent,
+            alert = if (emergency) s.alertIndication(target, group) else null)
         val parts = s.targetParts(target, group, info, local)
         parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
         s.event("communication ${c.id}: file $name (${transferred.size} octets) to $target over the media plane")
@@ -136,7 +139,7 @@ internal object FdMedia {
             }
             "cancelled" -> {
                 // TS 24.282 §6.2.8.4.1 2): the MDEG, MDIG and MDEPP the invitation changed are restored.
-                c.priorityBefore?.let(service.priority::restore)
+                c.priorityBefore?.let { service.priority.restore(it) }
                 c.state = "released"; s.changed(c); s.event("communication ${c.id}: FD offer cancelled"); false
             }
             else -> {

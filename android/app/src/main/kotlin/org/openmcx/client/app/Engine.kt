@@ -272,6 +272,9 @@ object Engine {
             // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
             media.fileDecision = { "ask" }
             media.listener = object : org.openmcx.client.mcdata.MediaListener {
+                override fun alertCancelled(communication: org.openmcx.client.mcdata.MediaCommunication, originator: String, by: String?) {
+                    log.add("the MCData emergency alert of $originator was cancelled by ${by ?: "the server"}")
+                }
                 override fun changed(communication: org.openmcx.client.mcdata.MediaCommunication) {
                     if (communication.kind == "fd" && !communication.outgoing && communication.state == "offered")
                         log.add("file ${communication.fileName} offered by ${communication.peer} over the media plane")
@@ -367,7 +370,9 @@ object Engine {
         alertHandlers.forEach { h ->
             h.listener = alertListener
             h.position = { lastPosition() }
-            h.defaultGroup = { center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.282 §16.2.1.5 -> §16.2.1.1 p3: for MCData the user has named no group.
+            h.defaultGroup = { if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.alertTarget(null)
+                else center.groupFor(h.service, selectedGroup.value) }
             // TS 24.379 §6.2.9.1 2) c): the alert's report as the service's location configuration asks for it.
             h.emergencyReport = { locations.firstOrNull { it.service == h.service }?.emergencyAlertReport() }
             if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) mcvideo?.emergencyReport = h.emergencyReport
@@ -375,6 +380,12 @@ object Engine {
             if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.onGroupState = { group, user, emergency, imminent ->
                 mcdataMedia?.priority?.groupReceived(org.openmcx.client.mcdata.McdataInfo(callingGroupId = group, callingUserId = user,
                     emergency = emergency, imminentPeril = imminent), config.mcdata?.userId)
+            }
+            // TS 24.282 annex G.4: one MDEA, of the alerts sent by MESSAGE and those of the communications.
+            if (h.service == org.openmcx.client.location.LocationService.MCDATA) mcdataMedia?.let { m ->
+                m.priority.alerts = h.groupStore
+                // TS 24.282 §6.2.7.4 3)b)ii): an alert cancelled together with a communication's emergency.
+                m.onAlertCancelled = { group, originator, by -> h.cancelledInCall(group, originator, by); alertsChanged() }
             }
             // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.
             if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onAlertCancelledInCall = { group, originator, by ->

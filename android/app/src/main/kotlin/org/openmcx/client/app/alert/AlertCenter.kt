@@ -83,8 +83,9 @@ class AlertCenter(
             val group = when (service) {
                 LocationService.MCPTT -> handler(service)?.alertTarget(chosen)
                 LocationService.MCVIDEO -> video()?.alertTarget(chosen)
-                else -> null
-            } ?: groupFor(service, selected)
+                // TS 24.282 §16.2.1.1 p3: the user's, the profile's or the most recent group, else the alert is not sent.
+                LocationService.MCDATA -> handler(service)?.alertTarget(chosen)
+            } ?: groupFor(service, selected).takeIf { service != LocationService.MCDATA }
             AlertOutcome(service, when {
                 group == null -> AlertError("no ${service.name} group")
                 group in alerting(service) -> null

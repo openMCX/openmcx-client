@@ -345,6 +345,23 @@ class PreEstablishedTest {
         assertTrue(c.emergency)
     }
 
+    /** TS 24.282 §9.2.5.2.1.1 1a)b) (§6.2.8.3.2 3)), 3)a)iii), 2)i): a one-to-one emergency with an alert over the session (D21). */
+    @Test fun aOneToOneAlertOverTheSession() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        media.alertLocation = { EmergencyLocation(48.85, 2.35) }
+        function.outcome = "establish-fail"
+        assertTrue(runCatching { media.openSession(bob, group = false, priority = "emergency", alert = true) }.isFailure)
+        assertEquals(McdataPriority.States(), media.priority.states)
+        assertFalse(media.priority.emergencyState)
+        function.outcome = "establish-success"
+        media.openSession(bob, group = false, priority = "emergency", alert = true)
+        val (_, parts, _) = function.refers.last()
+        assertEquals(true, info(parts).alert)
+        assertNotNull(parts.firstOrNull { it.mediaType == "application/vnd.3gpp.mcdata-location-info+xml" })
+        assertEquals(3, media.priority.states.mdpea)
+    }
+
     @Test fun aCommunicationOfferedOverTheSessionAndReleasedByTheServer() = runBlocking {
         val (function, services) = established()
         val (sds, media) = services
