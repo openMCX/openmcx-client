@@ -396,4 +396,29 @@ class FloorParticipantTest {
         p.receive(taken(3, "sip:bob.mcptt@mcx.test"))
         assertEquals(FloorState.NO_PERMISSION, p.state.value)
     }
+
+    /**
+     * TS 24.380 §6.2.4.6.6 1., 4.: media received in 'U: pending Release' is rendered, whoever sends it (the first sender
+     * heard); this client's own SSRC of the talk burst that ended excludes nobody, after T100's last expiry either.
+     */
+    @Test
+    fun mediaInPendingReleaseIsRendered() = runTest {
+        val p = participant()
+        p.start(); p.request(); runCurrent()
+        p.receive(granted(5))
+        assertFalse("not while talking", p.renders(6))
+        p.release(); runCurrent()
+        assertEquals(FloorState.PENDING_RELEASE, p.state.value)
+        assertTrue(p.renders(6))
+        assertFalse("the first sender is followed", p.renders(7))
+        assertTrue(p.renders(6))
+        assertEquals(FloorState.PENDING_RELEASE, p.state.value)
+        advanceTimeBy(5000)
+        assertEquals(FloorState.NO_PERMISSION, p.state.value)
+        assertTrue(p.renders(7))
+        // A Floor Taken names the talker's SSRC.
+        p.receive(FloorMessage(FloorType.TAKEN, 1, false, listOf(FloorField.SEQUENCE to FloorMessage.u16(1),
+            FloorField.SSRC to byteArrayOf(0, 0, 0, 8, 0, 0))))
+        assertTrue(p.renders(8)); assertFalse(p.renders(6))
+    }
 }

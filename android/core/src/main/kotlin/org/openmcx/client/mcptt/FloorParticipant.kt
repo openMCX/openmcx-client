@@ -22,6 +22,8 @@ enum class FloorState { START_STOP, NO_PERMISSION, PENDING_REQUEST, QUEUED, HAS_
 interface FloorListener {
     /** We may talk: send RTP with [mediaSsrc] for at most [durationSeconds]. */
     fun granted(mediaSsrc: Long, durationSeconds: Int?) {}
+    /** Received RTP media starts to be rendered, or goes on being in another [state] (the "R: RTP Media" of §6.2.4.x). */
+    fun rendering(state: FloorState) {}
     /** Stop sending media now (released, revoked or the call ended); returns once the last packet is out. */
     suspend fun stopTalking() {}
     /** Another participant talks; their RTP carries [mediaSsrc]. */
@@ -79,6 +81,20 @@ class FloorParticipant(
         private set
     @Volatile var talker: String? = null
         private set
+    /** The sender followed in 'U: pending Release' (§6.2.4.6.6): the first one heard there. */
+    @Volatile private var followed: Long? = null
+
+    /**
+     * Whether RTP media received from [ssrc] is rendered (the "R: RTP Media" of §6.2.4.x): not while this client talks;
+     * the talker's once a Floor Taken named it; in 'U: pending Release' whoever sends it (§6.2.4.6.6 1.: no Floor Taken
+     * has named a talker since this client had the floor), the first sender heard, so that two are not interleaved.
+     */
+    fun renders(ssrc: Long): Boolean {
+        if (_state.value == FloorState.HAS_PERMISSION) return false
+        currentMediaSsrc?.let { return it == ssrc }
+        if (_state.value != FloorState.PENDING_RELEASE) return true
+        return (followed ?: ssrc.also { followed = it }) == ssrc
+    }
 
     private val _queuePosition = MutableStateFlow<Int?>(null)
     /** Our place in the floor request queue while 'U: queued' (§8.2.3.5; 255: queued, position not told). */
@@ -216,6 +232,7 @@ class FloorParticipant(
     }
 
     private suspend fun startRelease(dualFloor: Boolean = false) {
+        currentMediaSsrc = null; followed = null // no longer ours, and no talker known (§6.2.4.6.6)
         _state.value = FloorState.PENDING_RELEASE
         val bits = indicator().let { if (dualFloor) it or FloorIndicator.DUAL_FLOOR else it }
         // The first one goes at once, not from the timer's job: a hang-up that follows stops T100 ([releaseCall]) and

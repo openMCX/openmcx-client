@@ -507,7 +507,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         // The role first when a functional alias is involved (TS 24.379 §9A): "Call to <role>", "<role> (<caller>)", "as <role>".
         val shown = if (call.type == CallType.PRIVATE) CallDisplay.privateCall(call.outgoing, call.peer, call.callingAlias, call.calledAlias)
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
-        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
+        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.lastFloorEvent, limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
             call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating)
     }

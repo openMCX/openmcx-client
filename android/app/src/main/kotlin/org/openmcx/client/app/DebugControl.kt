@@ -838,7 +838,7 @@ class DebugControl(private val context: Context) {
         if (granted == null) {
             Engine.fileAudio?.nextSource = null
             service.pttRelease(call)
-            return JSONObject().put("granted", false).put("floor", call.floorEvents.lastOrNull())
+            return JSONObject().put("granted", false).put("floor", call.lastFloorEvent)
         }
         withTimeoutOrNull((seconds * 1000).toLong()) { media.floor.state.first { it != FloorState.HAS_PERMISSION } }
         service.pttRelease(call)

@@ -100,6 +100,8 @@ class Call internal constructor(
     @Volatile var callingAlias: String? = null
     @Volatile var calledAlias: String? = null
     val floorEvents: MutableList<String> = CopyOnWriteArrayList()
+    /** The last floor event for the user: not a report of received speech being rendered. */
+    val lastFloorEvent: String? get() = floorEvents.lastOrNull { !it.startsWith("rendering ") }
     /**
      * The implicit floor request of the call's initial INVITE (TS 24.380 §14.2.5): null without one, then "offered",
      * and at the 200 (OK) "accepted", "granted" (by the answer's "mc_granted", §14.2.4) or "not accepted".
@@ -515,6 +517,7 @@ class McpttService(
         media.floorEvents = object : FloorListener {
             override fun granted(mediaSsrc: Long, durationSeconds: Int?) = floor(call, "granted ssrc=%08x %ss".format(mediaSsrc, durationSeconds))
             override suspend fun stopTalking() = floor(call, "stop talking")
+            override fun rendering(state: FloorState) = floor(call, "rendering $state")
             override fun taken(party: String?, mediaSsrc: Long?) = floor(call, "taken by $party")
             override fun idle() = floor(call, "idle")
             override fun denied(cause: Int?, text: String?) = floor(call, "denied cause $cause")
