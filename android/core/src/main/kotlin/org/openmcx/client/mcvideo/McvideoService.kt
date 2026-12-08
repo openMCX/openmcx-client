@@ -79,8 +79,15 @@ class VideoCall internal constructor(
     @Volatile var ambientRole: String? = null
     /** Whether we may release the call: an ambient viewing call only with the release capability (§15.2.1.3, annex D.3). */
     @Volatile var mayRelease: Boolean = true
-    /** The viewed-to user of a remotely initiated ambient viewing call gets no indication of it (§15.2.1.2 step 8, NOTE 4). */
-    val hidden get() = ambientType == "remote-init" && ambientRole == "viewed-to"
+    /** The Alert-Info "<file:///dev/null>" of an ambient viewing call's INVITE (§15.2.1.2 step 8): no indication of its progress. */
+    @Volatile internal var nullAlert: Boolean = false
+    /**
+     * An ambient viewing call not shown: the viewed-to user is given no indication of its establishment or its release
+     * (§15.2.1.1 200 (OK) 3), §15.2.1.2 steps 8, 9 and NOTE 4, §15.2.1.3 and §15.2.1.4 2)), even of one that user asked for.
+     */
+    val hidden get() = ambientType != null && (ambientRole == "viewed-to" || nullAlert)
+    /** A hidden call the user knows nothing of: the viewed-to user's of a remotely initiated ambient viewing call. */
+    val concealed get() = ambientType == "remote-init" && ambientRole == "viewed-to"
     /** The KMS the PCK is keyed to (TS 24.281 §6.2.8.3.9) and where it came from: user-profile, initial-configuration, kms-redirect. */
     @Volatile var kmsUri: String? = null
     @Volatile var kmsSource: String? = null
@@ -692,19 +699,24 @@ class McvideoService(
         originate(VideoCall(ids.incrementAndGet(), true, config.psi, true, sessionType = PULL_FROM_SERVER).also { it.pushUrl = url },
             Commencement.AUTOMATIC)
 
-    /** Ask the server to start ([start]) or end another participant's transmission in the call (TS 24.581 §9.2.22–9.2.25). */
     /**
      * An ambient viewing call (§15.2.1.1): [local] false views [target]'s camera without them doing anything (remote-init),
      * true asks [target] to view ours (local-init). Always automatic commencement (Priv-Answer-Mode: Auto); the viewed-to
-     * side transmits by implicit request.
+     * side transmits by implicit request. Only with the user profile's right for the type of the call.
      */
-    suspend fun ambient(target: String, local: Boolean = false): VideoCall =
-        originate(VideoCall(ids.incrementAndGet(), true, target, true, sessionType = AMBIENT).also {
+    suspend fun ambient(target: String, local: Boolean = false): VideoCall {
+        authorise {
+            if (local) requireRight(it, "allow-request-locally-initiated-ambient-viewing", "locally initiated ambient viewing call")
+            else requireRight(it, "allow-request-remote-initiated-ambient-viewing", "remotely initiated ambient viewing call")
+        }
+        return originate(VideoCall(ids.incrementAndGet(), true, target, true, sessionType = AMBIENT).also {
             it.ambientType = if (local) "local-init" else "remote-init"
             it.ambientRole = if (local) "viewed-to" else "viewing"
             it.mayRelease = false // until the 200 (OK) carries the release capability
         }, Commencement.FORCED)
+    }
 
+    /** Ask the server to start ([start]) or end another participant's transmission in the call (TS 24.581 §9.2.22–9.2.25). */
     suspend fun remoteTransmission(user: String, start: Boolean, call: VideoCall? = active) {
         val media = call?.media?.takeIf { it.isStarted } ?: throw CallError("no established video call")
         if (!call.transmissionControl) throw CallError("the call has no transmission control")
@@ -732,9 +744,9 @@ class McvideoService(
     }
 
     private suspend fun originateOnce(call: VideoCall, commencement: Commencement?): VideoCall {
-        // The user knows nothing of a hidden ambient viewing call: a call of their own ends it (the server
+        // The user knows nothing of a concealed ambient viewing call: a call of their own ends it (the server
         // releases it too, with call-request-initiated-by-viewed-to-client, §15.4.3).
-        active?.takeIf { it.hidden }?.let { release(it, "call-request-initiated-by-viewed-to-client") }
+        active?.takeIf { it.concealed }?.let { release(it, "call-request-initiated-by-viewed-to-client") }
         if (active != null) throw CallError("already in a video call")
         val transmissionControl = call.transmissionControl
         val target = call.peer
@@ -970,10 +982,9 @@ class McvideoService(
         if (info == null || sdp == null) { tx.respond(400, "Bad Request"); return }
         val sessionType = info.sessionType ?: "private"
         if (sessionType !in setOf("private", "prearranged", "chat", ADHOC, PUSH, PULL, AMBIENT)) { tx.respond(488); event("$sessionType video calls are not supported"); return }
-        // TS 24.281 §22.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call is refused with
-        // "appropriate reject code [...] and warning texts as specified in clause 4.4.2" (as the Linux client).
         if (active != null) {
-            tx.respond(486, extra = if (sessionType == ADHOC) listOf("Warning" to "399 ${ua.sentBy} \"103 maximum simultaneous MCVideo group calls reached\"") else emptyList())
+            val (status, warning) = busyRefusal(sessionType, profile?.allows("allow-failure-restriction") == true)
+            tx.respond(status, extra = listOfNotNull(warning?.let { "Warning" to "399 ${ua.sentBy} \"$it\"" }))
             return
         }
         val remote = try { McvideoSdp.remote(sdp) } catch (e: SdpNegotiationError) { event("offer refused: ${e.message}"); tx.respond(488); return }
@@ -987,6 +998,8 @@ class McvideoService(
             call.ambientType = info.ambientViewingType ?: "remote-init"
             call.ambientRole = if (call.ambientType == "remote-init") "viewed-to" else "viewing"
             call.mayRelease = releaseCapability(request.headers.values("Feature-Caps"))
+            // Step 8: no indication of the progress of the call.
+            call.nullAlert = request.headers["Alert-Info"]?.trim() == "<file:///dev/null>"
         }
         // §10.2.2.2.2 with TS 33.180 7.4: a protected one-to-one offer carries the caller's PCK, which must
         // authenticate as from the calling MCVideo ID; otherwise 488 with warning 136.
@@ -1027,6 +1040,8 @@ class McvideoService(
             call.ambientType != null -> false // §15.2.1.2 step 6: always answered automatically
             // RFC 5373 §2: the token before any parameter ("Auto;require").
             answerModeToken(request.headers["Priv-Answer-Mode"]) == "auto" -> false
+            // §10.2.2.2.2 8) c): "Manual" as for Answer-Mode "Manual".
+            answerModeToken(request.headers["Priv-Answer-Mode"]) == "manual" && sessionType in ONE_TO_ONE -> true
             answerModeToken(request.headers["Answer-Mode"]) == "manual" -> true
             answerModeToken(request.headers["Answer-Mode"]) == "auto" -> answerMode == "manual"
             else -> answerMode == "manual"
@@ -1051,7 +1066,7 @@ class McvideoService(
         // A pulled user transmits at once: its answer requests the transmission implicitly (§12.2.2.2 step 1); so does
         // the viewed-to user of a remotely initiated ambient viewing call (§15.2.1.1 step 13).
         val (ports, local) = try {
-            bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.hidden,
+            bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
                 direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH)).let { (p, l) -> p to l.copy(protected = remote.protected) }
         } catch (e: Exception) {
             tx.respond(480); release(call, "no media ports"); return
@@ -1526,6 +1541,17 @@ class McvideoService(
         val ONE_TO_ONE = setOf("private", PUSH, PULL, AMBIENT)
         /** Annex D.3: the release capability of an ambient viewing call, in Feature-Caps. */
         const val AMBIENT_RELEASE = "g.3gpp.mcvideo.ambient-viewing-call-release"
+
+        /**
+         * The answer of a client busy in another call to an invitation of [sessionType] (§9.2.1.2.1.2, §10.2.2.2.2, §15.2.1.2
+         * and §22.2.2.1.2 step 2)): 486 (Busy Here) with the warning text of §4.4.2; or 480 without one when the user may
+         * restrict the reason for the failure ([failureRestricted]: <allow-failure-restriction>, TS 24.484).
+         */
+        fun busyRefusal(sessionType: String, failureRestricted: Boolean): Pair<Int, String?> = when {
+            failureRestricted -> 480 to null
+            sessionType in ONE_TO_ONE -> 486 to "124 maximum number of private calls reached"
+            else -> 486 to "103 maximum simultaneous MCVideo group calls reached"
+        }
 
         fun releaseCapability(featureCaps: List<String>) = featureCaps.any { AMBIENT_RELEASE in it }
 

@@ -187,6 +187,7 @@ object Tags {
     fun videoPull(target: String) = "video-pull-$target"
     fun videoAmbient(target: String) = "video-ambient-$target"
     fun videoAmbientLocal(target: String) = "video-ambient-local-$target"
+    fun videoAmbientStop(target: String) = "video-ambient-stop-$target"
     fun videoPlay(url: String) = "video-play-$url"
     fun videoParticipant(id: String) = "video-participant-$id"
     const val VIDEO_RECORD = "video-record"
@@ -1286,6 +1287,9 @@ private fun VideoOptions(target: String, enabled: Boolean, actions: UiActions) {
                 onClick = { open = false; actions.videoAmbient(target, local = false) })
             DropdownMenuItem(text = { Text("Let them view my camera (ambient)") }, modifier = Modifier.testTag(Tags.videoAmbientLocal(target)),
                 onClick = { open = false; actions.videoAmbient(target, local = true) })
+            // The call is not shown to the viewed-to user: this ends it.
+            DropdownMenuItem(text = { Text("Stop letting them view") }, modifier = Modifier.testTag(Tags.videoAmbientStop(target)),
+                onClick = { open = false; actions.videoAmbientStop(target) })
             DropdownMenuItem(text = { Text("Two-way video (no voice)") }, modifier = Modifier.testTag(Tags.videoTwoWay(target)),
                 onClick = { open = false; actions.videoCall(target, transmissionControl = false) })
         }

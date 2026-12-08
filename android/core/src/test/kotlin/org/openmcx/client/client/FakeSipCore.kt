@@ -88,7 +88,9 @@ internal class FakeSipCore(
         }
         headersFor(request).forEach { (name, value) -> headers.add(name, value) }
         statusFor(request)?.let {
-            val refusal = SipResponse(it, "Refused", headers).encode()
+            val refused = bodyFor(request)
+            if (refused != null) headers.add("Content-Type", refused.first)
+            val refusal = SipResponse(it, "Refused", headers, refused?.second ?: ByteArray(0)).encode()
             if (holdFor(request)) held += refusal else toClient.put(refusal)
             return
         }

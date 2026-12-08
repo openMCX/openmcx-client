@@ -623,7 +623,8 @@ class Video(Lab):
                    self.wait("released", lambda: self.active(a) is None and self.active(b) is None, timeout=10))
         # Not authorised.
         refused = self.cmd(b, "video-ambient", self.mcptt[a], "remote", ok=False, timeout=30)
-        self.check(f"ambient: {b}, not authorised, is refused (403)", not refused.get("ok") and "403" in str(refused.get("error")), reply=refused)
+        # Refused by the phone itself, from the MCVideo user profile (TS 24.281 §15.2.1.1); nothing is sent.
+        self.check(f"ambient: {b}, not authorised, is refused", not refused.get("ok") and "not authorised" in str(refused.get("error")), reply=refused)
         self.wait("released", lambda: self.active(a) is None and self.active(b) is None, timeout=10)
         # A call for the viewed-to user ends the ambient call (§15.4.3).
         for r in self.refs[:1]:

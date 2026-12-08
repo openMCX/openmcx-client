@@ -373,6 +373,8 @@ interface UiActions {
     fun videoPull(target: String) {}
     /** An ambient viewing call: view [target]'s camera, or with [local] let them view ours. */
     fun videoAmbient(target: String, local: Boolean) {}
+    /** End the ambient viewing call this user asked for, which is not shown (TS 24.281 §15.2.1.1 200 (OK) 3)). */
+    fun videoAmbientStop(target: String) {}
     /** Record this phone's video on the MCVideo server, or play a recording back. */
     fun videoPushToServer() {}
     fun videoPullFromServer(url: String) {}
@@ -667,7 +669,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             "Reported to the MC service for ${configured.joinToString { it.service.name }}" +
                 (last?.let { ", last at ${it.substringAfter('T').removeSuffix("Z")} UTC" } ?: "")
         },
-        // The viewed-to user of a remotely initiated ambient viewing call is shown nothing (§15.2.1.2 NOTE 4).
+        // The viewed-to user of an ambient viewing call is shown nothing (§15.2.1.1 200 (OK) 3), §15.2.1.2 NOTE 4).
         videoCall = Engine.mcvideo?.active?.takeUnless { it.hidden }?.let { v ->
             val media = v.media?.takeIf { it.isStarted }
             val tx = when (media?.control?.state?.value) {
@@ -895,6 +897,9 @@ object EngineActions : UiActions {
     override fun videoPull(target: String) = videoStart("Video pull from ${target.short()}") { it.pull(Engine.mcvideoId(target)) }
     override fun videoAmbient(target: String, local: Boolean) =
         videoStart(if (local) "Ambient viewing by ${target.short()}" else "Ambient viewing of ${target.short()}") { it.ambient(Engine.mcvideoId(target), local) }
+    override fun videoAmbientStop(target: String) = videoStart("Ending the ambient viewing by ${target.short()}") { service ->
+        service.calls.value.firstOrNull { it.hidden && !it.concealed && it.peer == Engine.mcvideoId(target) && it.state != "released" }?.let { service.hangup(it) }
+    }
     override fun videoPushToServer() = videoStart("Recording on the server") { it.pushToServer() }
     override fun videoPullFromServer(url: String) = videoStart("Playing the recording") { it.pullFromServer(url) }
     override fun videoRemote(user: String, start: Boolean) = videoStart(if (start) "Starting ${user.short()}'s video" else "Stopping ${user.short()}'s video") {

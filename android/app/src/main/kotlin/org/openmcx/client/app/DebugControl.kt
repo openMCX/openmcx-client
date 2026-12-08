@@ -1047,6 +1047,7 @@ class DebugControl(private val context: Context) {
             .put("protection_failures", call.media?.protection?.failures)
             .put("security_group", call.securityGroup)
             .put("ambient_type", call.ambientType).put("ambient_role", call.ambientRole).put("may_release", call.mayRelease)
+            .put("hidden", call.hidden)
             .put("reason", call.releaseReason).put("transmission_control", call.transmissionControl)
             .put("transmission", media?.takeIf { it.isStarted }?.control?.state?.value?.name)
             .put("transmitter", media?.takeIf { it.isStarted }?.control?.transmitter)
