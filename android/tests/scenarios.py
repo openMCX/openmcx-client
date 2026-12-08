@@ -759,7 +759,9 @@ class Lab:
         self.check("bob may not cancel alice's alert", "not allowed" in refused["result"] and "cancelled (" not in refused["result"] and
                    self.alert_from(B, "alice") is not None, result=refused["result"])
         r = self.cmd(A, "alert", "off")
-        self.check("alice cancels her alert everywhere", r["result"].startswith("Emergency alert cancelled") and not r["state"]["own"], result=r["result"])
+        # An alert ends with the server's receipt, after the 2xx (MCVideo: TS 24.281 §11.2.1.2).
+        self.wait("alice's own alert is down", lambda: not self.alerts(A)["own"])
+        self.check("alice cancels her alert everywhere", r["result"].startswith("Emergency alert cancelled"), result=r["result"])
         self.wait("alice's alert leaves bob's phone", lambda: self.alert_from(B, "alice") is None)
         self.check("bob no longer shows alice's alert", True)
         # bob raises one; alice, authorised, cancels it for him.
