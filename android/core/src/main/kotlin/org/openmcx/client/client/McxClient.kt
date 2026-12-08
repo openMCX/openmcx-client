@@ -394,6 +394,12 @@ class McxClient(
     /** TS 24.484 §10.3: the MCData user profile read at the login (null: not read, the server then decides). */
     @Volatile var mcdataProfile: org.openmcx.client.mcdata.McdataProfile? = null
         internal set // set by the module's tests too
+    /**
+     * TS 24.282 §16.2.1.1 p3: the group of this client's most recent MCData group communication or affiliation request since
+     * it last acquired the MCData service; null: none.
+     */
+    @Volatile var mcdataLastGroup: String? = null
+        internal set
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
@@ -1489,6 +1495,7 @@ class McxClient(
             (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
         response.headers["SIP-ETag"]?.let { authEtags[service] = it }
         cskUploads.remove(service) // the server has the CSK
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1) }
         event("${service.name} authorised")
         return true
@@ -1523,6 +1530,7 @@ class McxClient(
             (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
         registered(request, response, registerExpires())
         cskUploads.remove(service)
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1, byRegister = true) }
         event("${service.name} authorised by REGISTER")
         if (!renewal) proceduresOf(service)?.let { procedures ->
@@ -1780,6 +1788,9 @@ class McxClient(
         val parts = listOf(infoPart(service, requestUri = ownId(service)), Part(Affiliation.CONTENT_TYPE, body.toByteArray()))
         // The groups this PUBLISH gives up: affiliated now, not wanted any more.
         val leaving = subscription.affiliations.filter { (g, st) -> g !in groups && Affiliation.counts(st) }.keys
+        // TS 24.282 §16.2.1.1 p3: the group newly asked for, or (the first request of all) the first one affiliated to.
+        if (service == McService.MCDATA) (groups.firstOrNull { !Affiliation.counts(subscription.affiliations[it]) }
+            ?: groups.firstOrNull().takeIf { mcdataLastGroup == null })?.let { mcdataLastGroup = it }
         // §9.2.1.2 steps 4 and 5: Expires 0 when no group is wanted.
         val expires = if (groups.isEmpty()) "0" else "4294967295"
         val request = serviceRequest(service, "PUBLISH", "presence", parts).also { it.headers.add("Expires", expires) }

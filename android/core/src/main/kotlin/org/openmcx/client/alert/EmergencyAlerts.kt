@@ -18,6 +18,7 @@ import org.openmcx.client.location.LocationService
 import org.openmcx.client.mcdata.McdataAuthorisation
 import org.openmcx.client.mcdata.McdataGroupRules
 import org.openmcx.client.mcdata.McdataInfo
+import org.openmcx.client.mcdata.McdataProfile
 import org.openmcx.client.mcdata.McdataTransmission
 import org.openmcx.client.mcptt.AdhocPriorityTransitions
 import org.openmcx.client.mcptt.AhMea
@@ -418,8 +419,12 @@ class EmergencyAlerts(
      * TS 24.379 §12.1.1.1 4) a) i): the group of an MCPTT emergency alert the user profile's <EmergencyAlert> sets: A)
      * its "DedicatedGroup", or B) its "UseCurrentlySelectedGroup" entry when no group is [selected]; null when the
      * selected group is the target (ii)).
+     * MCData, TS 24.282 §16.2.1.1 p3: the group the user [selected], else the profile's <GroupEmergencyAlert> <uri-entry>,
+     * else the group of the most recent communication or affiliation request; null when none can be determined.
      */
     fun alertTarget(selected: String?): String? {
+        if (service == LocationService.MCDATA)
+            return selected ?: client.mcdataProfile?.targets?.get(McdataProfile.GROUP_ALERT)?.uri ?: client.mcdataLastGroup
         if (service != LocationService.MCPTT) return null
         val (info, uri) = client.profile?.emergencyAlertEntry ?: return null
         return uri?.takeIf { info == "DedicatedGroup" || (info == "UseCurrentlySelectedGroup" && selected == null) }

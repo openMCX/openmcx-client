@@ -369,7 +369,9 @@ object Engine {
         alertHandlers.forEach { h ->
             h.listener = alertListener
             h.position = { lastPosition() }
-            h.defaultGroup = { center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.282 §16.2.1.5 -> §16.2.1.1 p3: for MCData the user has named no group.
+            h.defaultGroup = { if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.alertTarget(null)
+                else center.groupFor(h.service, selectedGroup.value) }
             // TS 24.379 §6.2.9.1 2) c): the alert's report as the service's location configuration asks for it.
             h.emergencyReport = { locations.firstOrNull { it.service == h.service }?.emergencyAlertReport() }
             if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) mcvideo?.emergencyReport = h.emergencyReport

@@ -684,6 +684,23 @@ class McdataMediaServiceTest {
         assertFalse(refusal(true) == 403); assertFalse(refusal(false) == 403); assertEquals(403, refusal(false, bob))
     }
 
+    /** TS 24.282 §16.2.1.1 p3 (D31): the group of an MCData alert. */
+    @Test fun theGroupOfAnAlert() = runBlocking {
+        val server = FakeServer()
+        val (sds, _) = services(server)
+        val client = lastClient!!
+        val alerts = org.openmcx.client.alert.EmergencyAlerts(client, org.openmcx.client.location.LocationService.MCDATA, "sip:mcdata@mcx.test", alice)
+        assertNull(alerts.alertTarget(null))
+        sds.send(group, "y".repeat(500), group = true)
+        assertEquals(group, alerts.alertTarget(null))
+        // An entry without <uri-entry> names none.
+        client.mcdataProfile = profile()
+        assertEquals(group, alerts.alertTarget(null))
+        client.mcdataProfile = McdataProfile(targets = mapOf(McdataProfile.GROUP_ALERT to McdataProfile.Target("DedicatedGroup", "sip:a@mcx.test")))
+        assertEquals("sip:a@mcx.test", alerts.alertTarget(null))
+        assertEquals("sip:b@mcx.test", alerts.alertTarget("sip:b@mcx.test"))
+    }
+
     private val locationType = "application/vnd.3gpp.mcdata-location-info+xml"
 
     /** TS 24.282 §6.2.7.1 3)a), 7) (D17), §6.2.8.1.3 (D16): an alert with the upgrade of a group session, and cancelled with it. */

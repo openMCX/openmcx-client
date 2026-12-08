@@ -142,7 +142,7 @@ class McdataGroupRules(
  * The transmission control of TS 24.282 §11.1 on the running client: the MCData service configuration's limits and the
  * group document as the GMS has it now (read for each request, as the Linux client: the document may have changed since
  * the login). Each check throws an [SdsError] naming the element that refuses; without a readable document the server
- * decides.
+ * decides. A group communication let through is the most recent one of TS 24.282 §16.2.1.1 p3 ([mcdataLastGroup]).
  */
 internal object McdataTransmission {
     /** The identities a group document may name this user by (its MCData ID, its MCPTT ID, its IMPU; TS 24.481 §7.2.2). */
@@ -158,9 +158,11 @@ internal object McdataTransmission {
 
     /** TS 24.282 §11.1 2), 5), §9.2.2.2.1 3)a), §9.2.3.2.3, §9.2.4.2.3 8)a), a1): a group SDS; returns the document read. */
     suspend fun groupSds(client: org.openmcx.client.client.McxClient, group: String, size: Long, mediaPlane: Boolean, session: Boolean): String? {
-        val text = client.groupDocumentText(group) ?: return null
+        val text = client.groupDocumentText(group)
+        if (text == null) { client.mcdataLastGroup = group; return null }
         val reason = try { McdataGroupRules.parse(text).sdsRefusal(size, mediaPlane, session, identities(client)) }
-            catch (e: Exception) { "unreadable group document: ${e.message}" } ?: return text
+            catch (e: Exception) { "unreadable group document: ${e.message}" }
+        if (reason == null) { client.mcdataLastGroup = group; return text }
         client.event("mcdata: group SDS not allowed on $group: $reason")
         throw SdsError("group SDS not allowed on $group ($reason, TS 24.282 §11.1)")
     }
@@ -177,9 +179,11 @@ internal object McdataTransmission {
             client.event("mcdata: FD of $size octets not allowed: <max-data-size-fd-bytes> $max (TS 24.282 §11.1 4))")
             throw SdsError("FD larger than <max-data-size-fd-bytes> $max (TS 24.282 §11.1 4))")
         }
-        val text = client.groupDocumentText(target) ?: return
+        val text = client.groupDocumentText(target)
+        if (text == null) { client.mcdataLastGroup = target; return }
         val reason = try { McdataGroupRules.parse(text).fdRefusal(size, identities(client)) }
-            catch (e: Exception) { "unreadable group document: ${e.message}" } ?: return
+            catch (e: Exception) { "unreadable group document: ${e.message}" }
+        if (reason == null) { client.mcdataLastGroup = target; return }
         client.event("mcdata: group FD not allowed on $target: $reason")
         throw SdsError("group FD not allowed on $target ($reason, TS 24.282 §10.2.4.2.1, §11.1)")
     }
