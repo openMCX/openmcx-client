@@ -313,6 +313,7 @@ object Engine {
             service.listener = object : VideoCallListener {
                 override fun incoming(call: VideoCall) { notify.incomingVideoCall(call) }
                 override fun alert(alert: org.openmcx.client.mcvideo.VideoAlert) { alertsChanged() }
+                override fun priorityStates() { alertsChanged() }
                 override fun changed(call: VideoCall) {
                     if (call.state != "ringing") notify.cancelIncomingVideo(call)
                     notify.videoCallChanged(call)
@@ -404,13 +405,17 @@ object Engine {
                 // TS 24.281 §11.2.1.5 and §6.2.8.1.27: MCVideo's group alert is the McvideoService's, and so is the
                 // user profile that authorises an ad hoc alert.
                 h.serviceGroupAlert = object : org.openmcx.client.alert.EmergencyAlerts.ServiceGroupAlert {
-                    override fun alerting(): Set<String> = mcvideo?.emergencyState?.value.orEmpty()
+                    override fun alerting(): Set<String> = mcvideo?.emergencyGroups().orEmpty()
                     override suspend fun raise(group: String, location: org.openmcx.client.mcvideo.EmergencyLocation) {
                         (mcvideo ?: throw IllegalStateException("MCVideo not started")).sendAlert(group, true, location)
                         alertsChanged()
                     }
                 }
                 h.authoriseAdhoc = { cancel -> mcvideo?.authoriseAdhocAlert(cancel) }
+                // TS 24.281 annex G: the calls, the group alerts and the ad hoc alert move one set of states.
+                mcvideo?.groupStore = h.groupStore
+                // TS 24.281 §6.2.8.1.1 2) b), §6.2.9.1: where the alert of an emergency call is.
+                mcvideo?.alertLocation = { h.position() }
             }
             c.handlers.add(0, h)
         }

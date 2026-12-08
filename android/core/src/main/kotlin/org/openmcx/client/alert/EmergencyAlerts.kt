@@ -104,10 +104,10 @@ class EmergencyAlerts(
     private val _adhoc = MutableStateFlow<OwnAdhocAlert?>(null)
     /** This user's ad hoc group emergency alert, while it is up: initiated, or its cancellation not confirmed yet (MCPTT: AH-MEA 3, 4). */
     val adhoc: StateFlow<OwnAdhocAlert?> = _adhoc
-    /** TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state (AH-MEA), in the [groupStore]; MCPTT only. */
+    /** TS 24.379 annex G.20, TS 24.281 annex G: the ad hoc group emergency alert state (AH-MEA), in the [groupStore]; MCPTT and MCVideo. */
     val adhocAlertState: StateFlow<AhMea> = groupStore.adhocAlert
-    /** The ad hoc alert states of annex G.20 are the MCPTT client's (TS 24.379 §12.1A.1); the other services keep the alert alone. */
-    private val adhocStates = service == LocationService.MCPTT
+    /** The ad hoc alert states of annex G are the MCPTT client's (TS 24.379 §12.1A.1) and the MCVideo client's (TS 24.281 §12.1A.1). */
+    private val adhocStates = service != LocationService.MCDATA
     val notices: MutableList<AreaNotice> = CopyOnWriteArrayList()
     /** The emergency and imminent peril states of the groups not in their initial states (§12.1.1.3 steps 3 to 6), by group. */
     val groupStates: StateFlow<Map<String, GroupPriorityState>> = groupStore.shown
@@ -181,7 +181,7 @@ class EmergencyAlerts(
             originatedBy = f.originatedBy, adhocAlert = f.adhocAlert, participantCriteria = f.criteria, functionalAlias = f.functionalAlias).encode()
         LocationService.MCDATA -> McdataInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy).encode()
         LocationService.MCVIDEO -> McvideoInfo(requestUri = f.requestUri, clientId = f.clientId, adhocAlert = f.adhocAlert,
-            participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
+            originatedBy = f.originatedBy, participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
     }
 
     private fun decode(text: String): Fields = when (service) {
@@ -484,12 +484,11 @@ class EmergencyAlerts(
 
     /**
      * §12.1A.1.2: cancel this user's ad hoc alert, addressed to the group the server gave it (4) a)); with [originator]
-     * (MCPTT), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
+     * (MCPTT and MCVideo), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
      * group of that user's alerts this client was notified of (§12.1A.1.3 1)). This user's own ad hoc alert state is
      * left as it is (7) applies to a request without <originated-by>). The own cancellation: 4) f), 7) "AH-MEA 4:
      * adhoc-emergency-alert-cancel-pending" as it goes; its 2xx leaves it pending (the alert still shown), the receipt
-     * settles it ([adhoc]); a 4xx to 6xx with <adhoc-alert-ind> "true" or none, "AH-MEA 3". MCData and MCVideo end the
-     * alert at the 2xx, as before.
+     * settles it ([adhoc]); a 4xx to 6xx with <adhoc-alert-ind> "true" or none, "AH-MEA 3".
      */
     suspend fun cancelAdhoc(originator: String? = null, group: String? = null) {
         if (originator != null && originator != userId) return cancelAdhocOf(originator, group)
@@ -511,7 +510,7 @@ class EmergencyAlerts(
     }
 
     private suspend fun cancelAdhocOf(originator: String, named: String?) {
-        if (service != LocationService.MCPTT) throw AlertError("cancelling another user's ad hoc alert is the MCPTT procedure here")
+        if (!adhocStates) throw AlertError("cancelling another user's ad hoc alert is the MCPTT and MCVideo procedure")
         // §12.1A.1.2 1), 2) (§6.2.8.1.19): any cancellation, of this user's alert or of another user's, needs the right.
         if (!adhocAuthorised(cancel = true)) throw AlertError("cancelling ad hoc group emergency alerts is not allowed for this user")
         val group = named ?: _alerts.value.values.filter { it.adhoc && it.user == originator }.mapNotNull { it.group }.distinct().let {
@@ -521,6 +520,7 @@ class EmergencyAlerts(
                 else -> throw AlertError("several ad hoc alerts of $originator: name the ad hoc group")
             }
         }
+        authoriseAdhoc?.invoke(true)
         val response = message(Fields(requestUri = group, clientId = client.config.clientId, adhocAlert = false, originatedBy = originator), null)
         if (!response.isSuccess) throw failure("ad hoc alert $group of $originator cancel", response)
         event("ad hoc alert $group of $originator cancel requested: ${response.status}")
@@ -547,6 +547,12 @@ class EmergencyAlerts(
         val callNotice = groupAlerts && (info.emergency != null || info.imminentPeril != null) && (info.callingGroup ?: info.requestUri) != null
         if (!group && !callNotice && info.adhocAlert == null && info.alertArea == null && info.groupArea == null) return false
         val location = parts.firstOrNull { it.mediaType == service.mime }?.let { runCatching { EmergencyLocation.parse(it.text) }.getOrNull() }
+        // TS 24.281 §12.1A.1.2: an MCVideo receipt for another client of the user is refused, as the Linux client.
+        if (service == LocationService.MCVIDEO && info.adhocAlertReceived == true && info.clientId != null && info.clientId != client.config.clientId) {
+            event("ad hoc alert receipt for client ${info.clientId} refused")
+            tx.respond(403)
+            return true
+        }
         tx.respond(200) // §12.1.1.3 steps 7, 8
         when {
             info.alertArea != null || info.groupArea != null -> area(info)

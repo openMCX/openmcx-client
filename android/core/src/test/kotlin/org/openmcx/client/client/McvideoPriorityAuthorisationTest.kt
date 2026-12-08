@@ -210,7 +210,7 @@ class McvideoPriorityAuthorisationTest {
         alerts.defaultGroup = { a }
         alerts.position = { EmergencyLocation(48.05, 2.05) }
         alerts.serviceGroupAlert = object : EmergencyAlerts.ServiceGroupAlert {
-            override fun alerting() = lab.video.emergencyState.value
+            override fun alerting() = lab.video.emergencyGroups()
             override suspend fun raise(group: String, location: EmergencyLocation) { raised += group; lab.video.sendAlert(group, true, location) }
         }
         alerts.authoriseAdhoc = { cancel -> lab.video.authoriseAdhocAlert(cancel) }
@@ -224,7 +224,7 @@ class McvideoPriorityAuthorisationTest {
         lab.core.message(McvideoInfo.CONTENT_TYPE, McvideoInfo(callingUserId = alice, callingGroupId = a, alert = true).encode(), from = "sip:mcvideo@mcx.test")
         assertEquals(200, lab.core.answer().status)
         waitFor("reported") { lab.video.alerting.value == setOf(a) }
-        assertTrue(lab.video.emergencyState.value.isEmpty())
+        assertTrue(lab.video.emergencyGroups().isEmpty())
         lab.core.message(McvideoInfo.CONTENT_TYPE, notice, from = "sip:mcvideo@mcx.test")
         assertEquals(200, lab.core.answer().status)
         waitFor("the alert") { lab.sent("MESSAGE").isNotEmpty() }

@@ -446,10 +446,13 @@ class DebugControl(private val context: Context) {
         // MCVideo private calls.
         "video-call" -> videoJson(mcvideo().privateCall(Engine.mcvideoId(args[0]),
             if ("manual" in args) Commencement.MANUAL else Commencement.AUTOMATIC, transmissionControl = "notc" !in args,
-            emergency = "emergency" in args, implicit = "implicit" in args))
-        // video-emergency on|off [alert=<MCVideo ID>]: with alert=, the cancellation also cancels that user's emergency alert.
-        "video-emergency" -> { mcvideo().setPriority(emergency = true, enabled = args.firstOrNull() != "off",
-            cancelAlertOf = args.firstOrNull { it.startsWith("alert=") }?.removePrefix("alert=")); mcvideo().active?.priority ?: "none" }
+            emergency = "emergency" in args, implicit = "implicit" in args, alert = "alert" in args))
+        // video-emergency on|off [alert | alert=<MCVideo ID>]: with alert, this user's emergency alert is raised or cancelled
+        // too; with alert=, the cancellation cancels that user's. Off outside a call ends the MCVideo emergency state.
+        "video-emergency" -> if (args.firstOrNull() == "off" && mcvideo().active == null) { mcvideo().clearEmergencyState(); "cleared" }
+        else { mcvideo().setPriority(emergency = true, enabled = args.firstOrNull() != "off",
+            cancelAlertOf = args.firstOrNull { it.startsWith("alert=") }?.removePrefix("alert="), alert = "alert" in args)
+            mcvideo().active?.priority ?: "none" }
         // TS 24.281 §22.2.2.1.1: video-adhoc <MCVideo ID>... | criteria=<criteria> [emergency|imminent] [implicit]
         "video-adhoc" -> videoJson(mcvideo().adhocCall(args.filter { it.startsWith("sip:") }.map { Engine.mcvideoId(it) },
             args.firstOrNull { it.startsWith("criteria=") }?.removePrefix("criteria="),
@@ -475,8 +478,11 @@ class DebugControl(private val context: Context) {
         // §9.2.5.2.1: video-imminent-cancel [group]
         "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.groups.first()))
         "video-imminent" -> { mcvideo().setPriority(emergency = false, enabled = args.firstOrNull() != "off"); mcvideo().active?.priority ?: "none" }
-        "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.chatGroups.first()))
-        // video-alert on|off [latitude longitude] [group]: without coordinates the phone's own location is used.
+        // video-chat [group] [emergency [alert] | imminent]
+        "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.chatGroups.first(),
+            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, alert = "alert" in args))
+        // video-alert on|off [latitude longitude] [group]: without coordinates the phone's own location is used; off ...
+        // emergency: the group's emergency state is cancelled too (§11.2.1.2 5)).
         "video-alert" -> {
             val on = args.firstOrNull() != "off"
             val numbers = args.drop(1).mapNotNull { it.toDoubleOrNull() }
@@ -485,7 +491,7 @@ class DebugControl(private val context: Context) {
             val of = args.indexOf("for").takeIf { it >= 0 }?.let { args[it + 1] }
             val location = if (!on) null else if (numbers.size == 2) org.openmcx.client.mcvideo.EmergencyLocation(numbers[0], numbers[1])
                 else Engine.currentLocation(context)
-            mcvideo().sendAlert(group, on, location, of)
+            mcvideo().sendAlert(group, on, location, of, cancelEmergency = !on && "emergency" in args)
             JSONObject().put("alerting", JSONArray(mcvideo().alerting.value)).put("latitude", location?.latitude).put("longitude", location?.longitude)
         }
         // server-address <ip or host>   or   server-address reset
@@ -494,16 +500,16 @@ class DebugControl(private val context: Context) {
         // The emergency alert of the Call tab: alert on|off [mcptt|mcdata|video]
         "alert" -> JSONObject().put("result", Engine.emergencyAlert(args.firstOrNull() != "off", args.getOrNull(1))).put("state", alertState())
         // adhoc-alert <criteria> [mcptt|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
-        // (TS 24.379 §12.1A.1.2 4) e): another user's MCPTT ad hoc alert)   or   TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
+        // (TS 24.379 §12.1A.1.2 4) e), TS 24.281 §12.1A.1.2: another user's ad hoc alert, MCVideo's for an MCVideo ID)   or   TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
         "adhoc-alert" -> if (args.firstOrNull() == "modify") {
             val video = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }
                 ?: throw IllegalStateException("MCVideo not provisioned")
             video.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
             JSONObject().put("criteria", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel" && args.size > 1) {
-            val mcptt = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
-                ?: throw IllegalStateException("MCPTT not provisioned")
-            mcptt.cancelAdhoc(args[1], args.getOrNull(2))
+            val of = if (".mcvideo@" in args[1]) org.openmcx.client.location.LocationService.MCVIDEO else org.openmcx.client.location.LocationService.MCPTT
+            val handler = Engine.alertHandlers.firstOrNull { it.service == of } ?: throw IllegalStateException("$of not provisioned")
+            handler.cancelAdhoc(args[1], args.getOrNull(2))
             Engine.alertsChanged()
             JSONObject().put("cancel-requested", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel") {
@@ -570,7 +576,8 @@ class DebugControl(private val context: Context) {
         "video-remote" -> { mcvideo().remoteTransmission(args[0], args.getOrNull(1) != "stop"); "requested" }
         "video-recordings" -> JSONArray(mcvideo().recordings.value)
         "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.groups.first(),
-            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args))
+            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args,
+            alert = "alert" in args))
         // TS 24.581 §6.2.4.9.3 and §6.2.5.5.3: the queue position while queued; stop receiving the current transmission.
         "video-queue-position" -> JSONObject().put("sent", mcvideo().queuePosition()).put("position", mcvideo().active?.media?.control?.queuePosition)
         "video-reception-end" -> JSONObject().put("sent", mcvideo().endReception())
@@ -1034,8 +1041,17 @@ class DebugControl(private val context: Context) {
             // TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state ("AH-MEA 3: adhoc-emergency-alert-initiated").
             .put("adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
                 ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
+            // TS 24.281 annex G: MCVideo's emergency state, ad hoc alert state (AH-MEA) and group states (MVEG ... MVEA).
+            .put("video", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }?.let { h ->
+                JSONObject().put("emergency_state", h.inEmergencyState()).put("adhoc_alert_state", h.adhocAlertState.value.text)
+                    .put("groups", JSONObject(h.groupStore.all.value.mapValues { (_, g) -> videoStates(g.states.names()) }))
+            } ?: JSONObject.NULL)
             .put("events", JSONArray(Engine.alertHandlers.flatMap { h -> h.events.toList() }))
     }
+
+    /** Annex G states under their TS 24.281 names: {"mveg": "MVEG 2: in-progress", ...}. */
+    private fun videoStates(names: Map<String, String>) = JSONObject(names.entries.associate { (k, v) ->
+        k.replaceFirst("m", "mv") to org.openmcx.client.mcvideo.McvideoPriority.names(v) })
 
     private fun videoJson(call: VideoCall): JSONObject {
         val media = call.media
@@ -1049,6 +1065,8 @@ class DebugControl(private val context: Context) {
             .put("security_group", call.securityGroup)
             .put("ambient_type", call.ambientType).put("ambient_role", call.ambientRole).put("may_release", call.mayRelease)
             .put("hidden", call.hidden)
+            .put("states", if (call.isAdhoc) videoStates(call.adhocStates.names()) else if (call.sessionType == "private") videoStates(call.privateStates.names())
+                else call.groupId?.let { videoStates(mcvideo().groupStore.of(it).names()) })
             .put("reason", call.releaseReason).put("transmission_control", call.transmissionControl)
             .put("transmission", media?.takeIf { it.isStarted }?.control?.state?.value?.name)
             .put("transmitter", media?.takeIf { it.isStarted }?.control?.transmitter)
