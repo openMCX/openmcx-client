@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -36,6 +37,9 @@ import org.openmcx.client.mcvideo.McvideoAuthorisation
 import org.openmcx.client.mcvideo.McvideoAuthorisationTest
 import org.openmcx.client.mcvideo.McvideoInfo
 import org.openmcx.client.mcvideo.McvideoService
+import org.openmcx.client.body.McService
+import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.Mikey
 import org.openmcx.client.sip.SipRequest
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -49,7 +53,7 @@ class McvideoPriorityAuthorisationTest {
     private val a = "sip:video-a@mcx.test"
     private val b = "sip:video-b@mcx.test"
 
-    private fun config() = ClientConfig.parse("""{
+    private fun config(security: String = "") = ClientConfig.parse("""{ $security
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -240,5 +244,63 @@ class McvideoPriorityAuthorisationTest {
         assertTrue(runCatching { runBlocking { alerts.sendAdhoc("affiliated:$a", null) } }.exceptionOrNull()?.message!!.contains("location"))
         assertEquals(before, lab.core.requests.size)
         lab.client.stop()
+    }
+
+    /** TS 33.180 §9.4 in a running client: `protect_floor` on, with [csk] as the MCVideo CSK (the KMS left out). */
+    private fun protectFloor(client: McxClient, csk: KeyMessage?) {
+        val security = config(""""security": {"kms_uri": "https://kms", "key_parameter_profile": {}},""").security!!.copy(protectMedia = true, protectFloor = true)
+        ClientConfig::class.java.getDeclaredField("security").apply { isAccessible = true }.set(client.config, security)
+        @Suppress("UNCHECKED_CAST")
+        val csks = McxClient::class.java.getDeclaredField("csks").apply { isAccessible = true }.get(client) as MutableMap<McService, KeyMessage>
+        if (csk != null) csks[McService.MCVIDEO] = csk
+    }
+
+    /**
+     * TS 24.581 §13.3.2 2.: a push to or a pull from the MCVideo server has its transmission control under the CSK when
+     * transmission control is protected, its media in the clear (no PCK or GMK); without the CSK it is not sent.
+     */
+    @Test fun serverCallsProtectTheirTransmissionControl() {
+        val lab = start(McvideoAuthorisationTest.profile(alice, emptyMap()))
+        try {
+            protectFloor(lab.client, null)
+            for (call in listOf<suspend () -> Any>({ lab.video.pushToServer() }, { lab.video.pullFromServer("https://video/1") })) {
+                val error = runCatching { runBlocking { call() } }.exceptionOrNull()
+                assertTrue("$error", error?.message?.contains("CSK") == true)
+            }
+            assertTrue(lab.sent("INVITE").isEmpty())
+            protectFloor(lab.client, Mikey.newKey(2, Mikey.nowNtp()))
+            for (call in listOf<suspend () -> Any>({ lab.video.pushToServer() }, { lab.video.pullFromServer("https://video/1") })) {
+                val error = runCatching { runBlocking { call() } }.exceptionOrNull() // the fake core refuses it with 403
+                assertTrue("$error", error?.message?.contains("403") == true)
+                val protection = lab.video.history.last().media!!.protection
+                assertTrue("transmission control in the clear", protection!!.protectsControl)
+                assertFalse(protection.protectsMedia)
+            }
+            for (invite in lab.sent("INVITE")) {
+                val sdp = Multipart.parse(invite.contentType, invite.body).first { it.mediaType == "application/sdp" }.text
+                assertTrue(sdp, sdp.contains("RTP/AVP") && !sdp.contains("RTP/SAVP"))
+            }
+            assertEquals(2, lab.sent("INVITE").size)
+        } finally { lab.client.stop() }
+    }
+
+    /**
+     * TS 24.281 §11.2.1.3 3)-8) and §9.2.5.2.2: a group's emergency or imminent peril notification, or its cancellation,
+     * without <alert-ind>, is answered 200 (OK); it raises no alert. One with no indication is not this procedure's.
+     */
+    @Test fun groupStateNotificationsAreAnswered200() {
+        val lab = start(McvideoAuthorisationTest.profile(alice, emptyMap()))
+        try {
+            lab.client.handlers.add(0, lab.video)
+            val bob = "sip:bob.mcvideo@mcx.test"
+            val base = McvideoInfo(requestUri = alice, callingUserId = bob, callingGroupId = a)
+            for (info in listOf(base.copy(emergency = true), base.copy(emergency = false), base.copy(imminentPeril = true), base.copy(imminentPeril = false))) {
+                lab.core.message(McvideoInfo.CONTENT_TYPE, info.encode(), from = "sip:mcvideo@mcx.test")
+                assertEquals("$info", 200, lab.core.answer().status)
+            }
+            assertTrue(lab.video.alerts.value.isEmpty() && lab.video.alerting.value.isEmpty())
+            lab.core.message(McvideoInfo.CONTENT_TYPE, base.encode(), from = "sip:mcvideo@mcx.test")
+            assertEquals(488, lab.core.answer().status)
+        } finally { lab.client.stop() }
     }
 }

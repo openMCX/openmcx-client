@@ -238,14 +238,15 @@ In a lab created with `androidlab.py create --protected`, video calls are protec
   its MCVideo ID's keys for the current period (Annex D). It checks them before use: the ECCSI signing pair
   (RFC 6507) and the SAKKE receiver key (RFC 6508, by the pairing). It then makes its CSK and sends it to the
   MCVideo server with the MCVideo service authorisation (`application/mikey`, TS 24.281 7.2.5).
-- **Transmission control** of every call with other users is SRTCP under the CSK (CS-ID 8, TS 33.180 9.4).
+- **Transmission control** of every call, with other users or with the server, is SRTCP under the CSK (CS-ID 8, TS 33.180 9.4).
 - **One-to-one calls** (private with or without transmission control, push, pull, ambient viewing): the
   caller makes a PCK for the called MCVideo ID and offers it as a MIKEY-SAKKE I_MESSAGE in `a=key-mgmt`,
   with audio and video as RTP/SAVP. The called phone authenticates it as from the calling MCVideo ID
   (ECCSI), opens it (SAKKE), and refuses a call whose PCK fails with 488 and warning 136. Both then send
   SRTP (AEAD_AES_128_GCM, RFC 7714) under the PCK: the initiator's streams on CS-ID 2, the receiver's on 3,
   MKI the PCK-ID.
-- **Recording and playback** (push to and pull from the server) stay in the clear, as the server requires.
+- **Recording and playback** (push to and pull from the server): the audio and video stay in the clear, as the server
+  requires; transmission control is under the CSK like any other call's (TS 24.581 13.3.2).
 - **Group and chat calls**: once authorised, the phone subscribes at the MCVideo server to each of its groups'
   and chat groups' GMK (SUBSCRIBE `xcap-diff` with the GKTP selector, TS 33.180 5.7). The GMS's I_MESSAGE in the
   NOTIFY is authenticated as from the GMS (`gms_uri`) and must name the group and be neither revoked nor expired.
@@ -288,7 +289,8 @@ clear (87/87).
 The first runs found three problems, now fixed:
 - **Push and pull taken as group calls.** An incoming push or pull was taken as a group call when its
   mcvideo-info carried a request URI. This was an old bug, which the protection check exposed.
-- **Server calls wrongly protected.** Calls with the server were protected, but the server keeps them clear.
+- **Server calls wrongly protected.** Calls with the server were protected, but the server kept them clear. (Since then
+  the server protects their transmission control, and so does the phone; their media are still clear.)
 - **Per-packet cost.** A new AES-GCM cipher object was made for every packet; it is now one per stream.
 
 ### Protected group and chat calls
