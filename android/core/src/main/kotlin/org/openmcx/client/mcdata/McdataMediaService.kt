@@ -177,7 +177,8 @@ class MediaCommunication(
     /** The other user (one-to-one), the originator (terminating) or null. */
     @Volatile var peer: String?,
     @Volatile var group: String?,
-    val conversationId: UUID = UUID.randomUUID(),
+    /** Its conversation: this user's own, or, invited, the first message's of the session (TS 24.282 §6.2.2.1 2), 3)). */
+    @Volatile var conversationId: UUID = UUID.randomUUID(),
     val startedAt: Long = System.currentTimeMillis(),
 ) {
     /** inviting, connecting, open, sent, delivered, offered, receiving, received, released, failed, refused. */
@@ -225,6 +226,8 @@ class MediaCommunication(
     @Volatile internal var unprotected = false
     internal var offeredSdp: String? = null
     internal var localMedia: MsrpMedia? = null
+    /** An invited session has the conversation of the first message received in it. */
+    @Volatile internal var conversationKnown = false
     internal var file: FdMediaOffer? = null
     internal var decision: kotlinx.coroutines.CompletableDeferred<String>? = null
     val open get() = state == "open"
@@ -520,7 +523,7 @@ class McdataMediaService(
         c.msrp?.close()
         hangUp(c, listOf("Reason" to "SIP;cause=200;text=\"transmission succeeded\""))
         event("communication ${c.id}: SDS ${signalling.messageId} sent, session released")
-        return SentSds(signalling.messageId, conversationId, target, group, text, disposition, c.status ?: 200, dppkId = c.key?.csbId,
+        return SentSds(signalling.messageId, conversationId, target, group, text, disposition, c.status ?: 200, dppkId = c.key?.csbId, inReplyTo = inReplyTo,
             plane = if (c.preEstablished) "pre-established" else "media").also { sds.recordSent(it) }
     }
 
@@ -911,6 +914,8 @@ class McdataMediaService(
             }
             MessageType.SDS_SIGNALLING_PAYLOAD -> {
                 val decoded = SdsSignalling.decode(signalling.content)
+                // TS 24.282 §6.2.2.1 2): what this user sends in a session it was invited to goes on in its conversation.
+                if (!c.outgoing && !c.conversationKnown) { c.conversationId = decoded.conversationId; c.conversationKnown = true }
                 // Any participant of a session may send: the Sender IE names them.
                 val info = McdataInfo(callingUserId = decoded.sender ?: c.peer, callingGroupId = c.group,
                     functionalAlias = c.senderAlias, calledFunctionalAlias = c.calledAlias)

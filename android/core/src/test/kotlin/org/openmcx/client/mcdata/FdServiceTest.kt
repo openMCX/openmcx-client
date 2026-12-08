@@ -543,4 +543,21 @@ class FdServiceTest {
         assertEquals("stopped", fd.record(sent.id)!!.release)
         assertEquals("SIP;cause=200;text=\"quota\"", fd.record(sent.id)!!.releaseReason)
     }
+
+    @Test fun filesJoinTheConversationThreads() = runTest {
+        val peer = FakePeer("sip:bob@mcx.test"); val files = FakeFiles()
+        val fd = service(backgroundScope, peer, files)
+        val (file, metadata) = staged()
+        val sent = fd.send("sip:alice@mcx.test", false, file, metadata)
+        val reply = UUID.randomUUID()
+        fd.receive(request(listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingUserId = "sip:alice@mcx.test").encode().toByteArray()),
+            Part(McdataService.SIGNALLING, FdSignalling(1, UUID.fromString(sent.conversationId), reply, sent.url!!, metadata.encode(),
+                inReplyTo = UUID.fromString(sent.id)).encode()))))
+        assertEquals(sent.id, fd.record(reply.toString())!!.inReplyTo)
+        // TS 24.282 §10.2.1.2.3 8)b), c): on acceptance.
+        assertEquals(1, fd.threads.all().values.single().size)
+        fd.download(reply.toString())
+        assertEquals(listOf(UUID.fromString(sent.id), reply), fd.threads.all().values.single().map { it.messageId })
+        assertEquals(sent.id, fd.threads.all().values.single().last().inReplyTo.toString())
+    }
 }

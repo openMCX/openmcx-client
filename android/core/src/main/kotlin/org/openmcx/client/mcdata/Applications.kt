@@ -36,3 +36,39 @@ data class MessageIds(val conversationId: UUID? = null, val inReplyTo: UUID? = n
     /** The conversation, a new one when none is given. */
     fun conversation(): UUID = conversationId ?: UUID.randomUUID()
 }
+
+/**
+ * The conversation threads of TS 24.282 §9.2.1.2 3), 4), §10.2.1.2.2 1), 2) and §10.2.1.2.3 8)b), c), of SDS and files, sent and
+ * received: a new Conversation ID makes a conversation, its message the thread's first; a message in an existing one joins
+ * its thread, associated with the message its InReplyTo names. The last conversations and messages are kept.
+ */
+class McdataThreads {
+    data class Entry(val messageId: UUID, val inReplyTo: UUID?)
+    /** A message's place: whether it began the conversation, the [first] message of it, and whether the one replied to is in the thread. */
+    data class Place(val newConversation: Boolean, val first: UUID, val inReplyTo: UUID?, val inReplyToKnown: Boolean)
+
+    private class Thread(val first: UUID) { val messages = ArrayDeque<Entry>() }
+    private val threads = LinkedHashMap<UUID, Thread>()
+
+    fun add(conversation: UUID, message: UUID, inReplyTo: UUID? = null): Place = synchronized(threads) {
+        val existing = threads[conversation]
+        val thread = existing ?: Thread(message).also {
+            if (threads.size >= MAX_CONVERSATIONS) threads.remove(threads.keys.first())
+            threads[conversation] = it
+        }
+        val known = inReplyTo != null && thread.messages.any { it.messageId == inReplyTo }
+        if (thread.messages.none { it.messageId == message }) {
+            thread.messages += Entry(message, inReplyTo)
+            if (thread.messages.size > MAX_MESSAGES) thread.messages.removeFirst()
+        }
+        Place(existing == null, thread.first, inReplyTo, known)
+    }
+
+    /** The conversations kept and their messages, oldest first. */
+    fun all(): Map<UUID, List<Entry>> = synchronized(threads) { threads.mapValues { it.value.messages.toList() } }
+
+    private companion object {
+        const val MAX_CONVERSATIONS = 64
+        const val MAX_MESSAGES = 50
+    }
+}

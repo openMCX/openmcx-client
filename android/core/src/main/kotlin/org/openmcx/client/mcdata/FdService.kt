@@ -111,6 +111,10 @@ class FdService(
     var onOffer: ((FdRecord) -> Unit)? = null
     /** The applications a file may be for (TS 24.282 §10.2.1.2.2 5), 6), §10.2.1.2.3 2), 2A)). */
     var applications = McdataApplications()
+    /** The conversations, shared with the SDS (TS 24.282 §10.2.1.2.2 1), 2), §10.2.1.2.3 8)b), c)). */
+    var threads = McdataThreads()
+    private fun thread(r: FdRecord) =
+        threads.add(UUID.fromString(r.conversationId), UUID.fromString(r.id), r.inReplyTo?.let(UUID::fromString))
     /** Called for each FD NETWORK NOTIFICATION (§12.4.4 6), 7)), with the file's record and the application it is for (null: the user). */
     var onNetworkNotification: ((FdNetworkNotification, FdRecord?, application: String?) -> Unit)? = null
 
@@ -284,6 +288,7 @@ class FdService(
             keyMessage?.let { parts += Part(McdataProtection.MIKEY, it.toByteArray()) }
             val response = peer.send(parts)
             if (!response.isSuccess) throw FdError("FD request: ${status(response)}")
+            thread(record)
             event("sent ${metadata.name} (${metadata.size} bytes) to $target: ${response.status}")
             update(record.id) { it.copy(state = FdState.SENT) }!!
         } catch (e: CancellationException) {
@@ -324,6 +329,7 @@ class FdService(
             if (!record.accepted) {
                 notify(record, FdNotificationType.ACCEPTED)
                 update(id) { it.copy(accepted = true) }
+                thread(record) // §10.2.1.2.2 1), 2), §10.2.1.2.3 8)b), c)
             }
             update(id) { it.copy(state = FdState.DOWNLOADING, transferred = 0, error = null) }
             val url = record.url!!

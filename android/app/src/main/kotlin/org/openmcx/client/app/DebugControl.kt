@@ -429,6 +429,9 @@ class DebugControl(private val context: Context) {
             if (args.isNotEmpty()) { a.ids = args.mapNotNull { it.toIntOrNull() }.toSet(); a.extended = args.filter { it.toIntOrNull() == null && it != "none" }.toSet() }
             JSONObject().put("applications", JSONArray(a.ids)).put("extended_applications", JSONArray(a.extended))
         }
+        // §9.2.1.2 3), 4): mcdata-threads: the conversations and their messages
+        "mcdata-threads" -> JSONObject(Engine.mcdata!!.threads.all().entries.associate { (conversation, messages) ->
+            conversation.toString() to JSONArray(messages.map { JSONObject().put("message_id", it.messageId.toString()).put("in_reply_to", it.inReplyTo?.toString() ?: JSONObject.NULL) }) })
         "fd-files" -> JSONArray(fd().records.value.map(::fdJson))
         "fd-discover" -> fd().discover(args.firstOrNull())
         // TS 24.282 §6.2.2.4, §13.2.5.3.2.1, §13.2.4.5.2.2, §13.2.6.3.2.1, §13.2.6.3.2.3: the release of an FD over HTTP.
@@ -1239,6 +1242,9 @@ class DebugControl(private val context: Context) {
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
                     .put("plane", m.plane).put("length", m.text.length)
                     .put("application_id", m.applicationId).put("extended_application_id", m.extendedApplicationId?.data)
+                    .put("in_reply_to", m.inReplyTo?.toString())
+                    .put("thread", m.thread?.let { JSONObject().put("new_conversation", it.newConversation).put("first", it.first.toString())
+                        .put("in_reply_to_known", it.inReplyToKnown) })
                     .put("delivered_to", if (m.forApplication) "application" else "user")
             } ?: emptyList<JSONObject>()))
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))

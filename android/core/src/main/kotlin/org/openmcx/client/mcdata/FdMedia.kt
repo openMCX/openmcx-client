@@ -78,6 +78,7 @@ internal object FdMedia {
             s.fail(c, "file not sent: ${e.message}")
             throw SdsError("file not sent: ${e.message}")
         }
+        s.sds.threads.add(c.conversationId, signalling.messageId, signalling.inReplyTo)
         c.state = "delivered"; s.changed(c)
         c.msrp?.close()
         // TS 24.282 §10.2.5.2.3: the BYE once the file is transferred (the Reason of §9.2.3.2.3 is a standalone SDS's).
@@ -109,6 +110,7 @@ internal object FdMedia {
         c.applicationId = signalling.applicationId; c.extendedApplicationId = signalling.extendedApplicationId
         c.file = FdMediaOffer(signalling, metadata, selector)
         c.messageId = signalling.messageId
+        c.conversationId = signalling.conversationId
         c.fileName = metadata.name; c.fileSize = metadata.size; c.sha256 = metadata.sha256
         c.transferredSize = metadata.size; c.transferredSha256 = metadata.sha256
         c.state = "offered"
@@ -131,7 +133,10 @@ internal object FdMedia {
         }
         c.decision = null
         return when (final) {
-            "accept" -> true
+            "accept" -> {
+                s.sds.threads.add(signalling.conversationId, signalling.messageId, signalling.inReplyTo) // §10.2.5.2.4 7)d)viii)
+                true
+            }
             "cancelled" -> {
                 // TS 24.282 §6.2.8.4.1 2): the MDEG, MDIG and MDEPP the invitation changed are restored.
                 c.priorityBefore?.let(service.priority::restore)

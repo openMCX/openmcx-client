@@ -297,6 +297,7 @@ object Engine {
             val files = FdService(scope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
                 AttachmentFiles.fdDirectory(context), AttachmentStore(context))
             files.applications = service.applications
+            files.threads = service.threads
             files.onOffer = { record ->
                 store.put(fileEntry(record))
                 notify.attachment(record)

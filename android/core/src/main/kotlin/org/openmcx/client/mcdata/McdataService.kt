@@ -38,6 +38,7 @@ data class SentSds(
     val dppkId: Long? = null,
     /** "signalling", "media" (standalone over MSRP) or "session" (TS 24.282 §9.2.3, §9.2.4). */
     val plane: String = "signalling",
+    val inReplyTo: UUID? = null,
     /** Notifier MCData ID to the latest notification type from them. */
     val notifications: MutableMap<String, DispositionNotification> = ConcurrentHashMap(),
 )
@@ -66,6 +67,8 @@ data class ReceivedSds(
     val extendedApplicationId: ExtendedApplicationId? = null,
 ) {
     val forApplication get() = applicationId != null || extendedApplicationId != null
+    /** Its place in the conversation (§9.2.1.2 3), 4)). */
+    @Volatile var thread: McdataThreads.Place? = null
     @Volatile var displayed = false
     @Volatile var notified: DispositionNotification? = null
     internal var tdu1: Job? = null
@@ -107,6 +110,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     var media: McdataMediaService? = null
     /** The applications messages and files may be for (§9.2.1.2 7), 8)). */
     val applications = McdataApplications(config.applications, config.extendedApplications)
+    /** The conversations of the messages and files (§9.2.1.2 3), 4)). */
+    val threads = McdataThreads()
 
     private fun event(text: String) = client.event("mcdata: $text")
     private fun now() = System.currentTimeMillis() / 1000
@@ -191,8 +196,9 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
             throw SdsError("${response.status} ${response.reason}$warning", response.status)
         }
-        val sent = SentSds(signalling.messageId, conversationId, target, group, text, disposition, response.status, dppkId = dppk)
-        _outbox.value = (_outbox.value + sent).takeLast(100)
+        val sent = SentSds(signalling.messageId, conversationId, target, group, text, disposition, response.status, dppkId = dppk,
+            inReplyTo = inReplyTo)
+        recordSent(sent)
         event("sent ${if (group) "group" else "one-to-one"} SDS ${sent.messageId} to $target: ${response.status}")
         return sent
     }
@@ -315,8 +321,11 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         return Opened(data, dppk, authenticated)
     }
 
-    /** A message this client sent over the media plane (TS 24.282 §9.2.3, §9.2.4), kept with the others. */
-    internal fun recordSent(sent: SentSds) { _outbox.value = (_outbox.value + sent).takeLast(100) }
+    /** A message this client sent, over the signalling or the media plane (TS 24.282 §9.2.2, §9.2.3, §9.2.4). */
+    internal fun recordSent(sent: SentSds) {
+        threads.add(sent.conversationId, sent.messageId, sent.inReplyTo)
+        _outbox.value = (_outbox.value + sent).takeLast(100)
+    }
 
     internal suspend fun received(info: McdataInfo, signalling: SdsSignalling, data: DataPayload, dppkId: Long? = null, authenticated: Boolean = false,
                           plane: String = "signalling", inBand: (suspend (SdsNotification) -> Boolean)? = null) {
@@ -334,6 +343,8 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             applicationId = signalling.applicationId, extendedApplicationId = signalling.extendedApplicationId)
         message.inBand = inBand
         if (accept?.invoke(message) == false) { event("SDS ${message.messageId} from $sender not delivered"); return }
+        // §9.2.1.2 3), 4): its place in the conversation.
+        message.thread = threads.add(message.conversationId, message.messageId, message.inReplyTo)
         _inbox.value = (_inbox.value + message).takeLast(100)
         event("received SDS ${message.messageId} from $sender${message.group?.let { " on $it" } ?: ""}${if (plane != "signalling") " ($plane)" else ""}: ${message.text}")
         // §9.2.1.2 7)b), d), 8)b), d): a message for an application goes to it, the user is not notified.

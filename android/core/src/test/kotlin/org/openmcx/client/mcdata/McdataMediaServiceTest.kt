@@ -771,4 +771,45 @@ class McdataMediaServiceTest {
         assertEquals(ids, MessageIds(s.conversationId, s.inReplyTo, s.applicationId, s.extendedApplicationId))
         assertEquals(ids.conversationId, c.conversationId)
     }
+
+    /** TS 24.282 §9.2.1.2 3), 4): a new conversation, a new message in it, a reply associated with a message of the thread. */
+    @Test fun receivedMessagesFormConversationThreads() = runBlocking {
+        val (sds, _) = services(FakeServer())
+        val conversation = UUID.randomUUID()
+        val (first, second, third, stray) = List(4) { UUID.randomUUID() }
+        suspend fun receive(id: UUID, reply: UUID?) {
+            sds.received(McdataInfo(callingUserId = bob), SdsSignalling(1, conversation, id, inReplyTo = reply), DataPayload(listOf(Payload.text("x"))))
+        }
+        receive(first, null); receive(second, null); receive(third, first); receive(stray, UUID.randomUUID())
+        assertEquals(listOf(true, false, false, false), sds.inbox.value.map { it.thread!!.newConversation })
+        assertTrue(sds.inbox.value.all { it.thread!!.first == first })
+        assertEquals(listOf(false, false, true, false), sds.inbox.value.map { it.thread!!.inReplyToKnown })
+        assertEquals(listOf(first, second, third, stray), sds.threads.all()[conversation]!!.map { it.messageId })
+    }
+
+    @Test fun threadsAreBounded() {
+        val threads = McdataThreads()
+        val ids = List(65) { UUID.randomUUID() }
+        ids.forEach { threads.add(it, UUID.randomUUID()) }
+        assertEquals(ids.drop(1).toSet(), threads.all().keys)
+        repeat(60) { threads.add(ids.last(), UUID.randomUUID()) }
+        assertEquals(50, threads.all()[ids.last()]!!.size)
+    }
+
+    /** TS 24.282 §6.2.2.1 2), 3): the called party's SDS goes on in the conversation of the first message of the session. */
+    @Test fun theCalledPartysSessionSdsStaysInTheConversation() = runBlocking {
+        val (sds, media) = services(FakeServer())
+        val e = PassiveEndpoint().also { endpoints += it }
+        media.handle(Answer(invite(e, "one-to-one-sds-session")))
+        waitFor("open") { media.session != null }
+        e.next()
+        val signalling = SdsSignalling(1, UUID.randomUUID(), UUID.randomUUID())
+        sdsSend(e, signalling, "hello")
+        waitFor("received") { sds.inbox.value.size == 1 }
+        sdsSend(e, SdsSignalling(1, UUID.randomUUID(), UUID.randomUUID()), "another")
+        waitFor("received") { sds.inbox.value.size == 2 }
+        val sent = media.sessionSend("answer")
+        assertEquals(signalling.conversationId, sent.conversationId)
+        assertEquals(listOf(signalling.messageId, sent.messageId), sds.threads.all()[signalling.conversationId]!!.map { it.messageId })
+    }
 }
