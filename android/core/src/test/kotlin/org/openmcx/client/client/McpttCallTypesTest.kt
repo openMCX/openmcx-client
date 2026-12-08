@@ -89,8 +89,11 @@ class McpttCallTypesTest {
                         "<integrity-protection>false</integrity-protection></signalling-protection><anyExt><adhoc-group-call><allow-adhoc-group-call-support>$adhoc" +
                         "</allow-adhoc-group-call-support></adhoc-group-call></anyExt></on-network></service-configuration-params>" +
                         "</service-configuration-info>").toByteArray())
+            else if ("byGroupID" in url && groupDocument != null) HttpResponse(200, emptyMap(), groupDocument!!.toByteArray())
             else HttpResponse(404, emptyMap(), ByteArray(0))
     }
+    /** The GMS's group document, for the tests that read one. */
+    @Volatile private var groupDocument: String? = null
     private val silence = object : AudioDevices {
         override fun source(duplex: Boolean) = object : AudioSource { override fun read(frame: ShortArray): Boolean { Thread.sleep(20); frame.fill(0); return true }; override fun close() {} }
         override fun sink() = object : AudioSink { override fun write(frame: ShortArray) {}; override fun close() {} }
@@ -435,6 +438,27 @@ class McpttCallTypesTest {
         lab.service.hangup(call)
         waitFor("released") { lab.service.calls.value.none { it.state != "released" } }
         assertEquals(200, lab.service.regroups.request("remove", regroup).status)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.380 §13.3.3 2. A): a group whose document names the temporary group it is in (<on-network-regrouped>, TS 24.481
+     * §7.2.4.2): its calls are keyed with the temporary group's GMK once held, and no longer when that is torn down.
+     */
+    @Test
+    fun aRegroupedGroupUsesTheTemporaryGroupsKey() = runBlocking {
+        val temporary = "sip:temporary-1@mcx.test"
+        val lab = start()
+        groupDocument = "<group xmlns=\"urn:oma:xml:poc:list-service\"><list-service uri=\"$group\"><on-network-regrouped " +
+            "temporary-MCPTT-group-ID=\"$temporary\"/></list-service></group>"
+        lab.client.refreshGroupDocument(group)
+        assertEquals("the temporary group's GMK is not held", group, lab.service.callKeyGroupOf(group))
+        lab.client.mcpttGroupKeys!!.add(temporary, org.openmcx.client.security.KeyMessage(ByteArray(16), ByteArray(16), 0x12345678L,
+            org.openmcx.client.security.Mikey.nowNtp() - 10))
+        assertEquals(temporary, lab.service.callKeyGroupOf(group))
+        lab.core.message(Regroup.CONTENT_TYPE, Regroup("remove", temporary, null).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("torn down") { lab.service.callKeyGroupOf(group) == group }
         lab.client.stop()
     }
 
