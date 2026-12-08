@@ -1112,7 +1112,8 @@ class DebugControl(private val context: Context) {
         val media = call.media
         return JSONObject().put("id", call.id).put("peer", call.peer).put("group", call.groupId).put("session_type", call.sessionType)
             .put("calling_alias", call.callingAlias).put("called_alias", call.calledAlias)
-            .put("outgoing", call.outgoing).put("state", call.state).put("priority", call.priority).put("push_url", call.pushUrl)
+            .put("outgoing", call.outgoing).put("state", call.state).put("pre_established", call.preEstablished)
+            .put("priority", call.priority).put("push_url", call.pushUrl)
             .put("protected", call.media?.local?.protected == true).put("pck_id", call.pckId)
             .put("control_protected", call.media?.protection?.protectsControl == true)
             .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId)

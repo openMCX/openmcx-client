@@ -326,6 +326,9 @@ class SignallingProtection(
     /** The same for an MCPTT REFER's entry (TS 24.379 §6.6.2.1: the MCPTT-Info inside the hname "body" under the CSK). */
     fun mcpttBodies(parts: List<Part>): List<Part> = protectOutgoing(McService.MCPTT, parts)
 
+    /** The same for an MCVideo REFER's entry or Refer-To (TS 24.281 §6.6.2.1). */
+    fun mcvideoBodies(parts: List<Part>): List<Part> = protectOutgoing(McService.MCVIDEO, parts)
+
     /**
      * TS 24.282 clause 6.6.3.2 with TS 33.180 clause 9.5.3 over the media plane: the MCData signalling bodies of an MSRP
      * SEND to the MCData server sealed under the CSK, as those of SIP requests; unchanged while signalling is not
