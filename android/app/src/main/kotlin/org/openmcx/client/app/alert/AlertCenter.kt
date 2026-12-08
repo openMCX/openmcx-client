@@ -50,8 +50,9 @@ class AlertCenter(
     /** The services an ad hoc group emergency alert can go through. */
     fun adhocServices(): List<LocationService> = listOf(LocationService.MCPTT, LocationService.MCVIDEO).filter { handler(it) != null }
 
-    /** [selected] if [service] has it, else the service's first group. */
+    /** The MCVideo group selected for MCVideo (TS 24.281 §9.2.4), [selected] if [service] has it, else the service's first group. */
     fun groupFor(service: LocationService, selected: String?): String? {
+        if (service == LocationService.MCVIDEO) video()?.groupSelection?.state?.value?.selectedGroup?.let { return it }
         val all = groups(service)
         return if (selected != null && selected in all) selected else all.firstOrNull()
     }

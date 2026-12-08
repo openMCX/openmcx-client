@@ -13,12 +13,18 @@ import org.openmcx.client.body.McService
 import org.openmcx.client.body.ResourceLists
 import org.openmcx.client.client.McvideoLab.Companion.A
 import org.openmcx.client.client.McvideoLab.Companion.ALICE
+import org.openmcx.client.client.McvideoLab.Companion.BOB
+import org.openmcx.client.client.McvideoLab.Companion.CAROL
 import org.openmcx.client.mcptt.CallError
 import org.openmcx.client.mcptt.FunctionalAliasPidf
 import org.openmcx.client.mcvideo.McvideoAuthorisation
+import org.openmcx.client.mcvideo.McvideoAuthorisationTest
 import org.openmcx.client.mcvideo.McvideoInfo
 
-/** The MCVideo procedures by MESSAGE: the binding of a functional alias with groups (TS 24.281 §20.4.2.1). */
+/**
+ * The MCVideo procedures by MESSAGE: the binding of a functional alias with groups (TS 24.281 §20.4.2.1) and the remote
+ * change of the selected group (§9.2.4).
+ */
 class McvideoServicesTest {
     private val alias = "sip:control-room.alias@mcx.test"
     private val b = "sip:video-b@mcx.test"
@@ -83,5 +89,70 @@ class McvideoServicesTest {
         assertTrue(runCatching { inactive.video.bindAlias(true, alias, listOf(A)) }.exceptionOrNull() is CallError)
         assertTrue(bindings(inactive).isEmpty())
         inactive.stop()
+    }
+
+    private fun selections(lab: McvideoLab) = lab.sent("MESSAGE").filter { lab.info(it)?.requestType == "group-selection-change-request" }
+    private fun responses(lab: McvideoLab) = lab.sent("MESSAGE").filter { lab.info(it)?.responseType == "group-selection-change-response" }
+
+    /**
+     * §9.2.4.2.1: the MESSAGE with the group in <mcvideo-request-uri> and the target in the resource list; the target's
+     * response gives the outcome. Step 1: a user not in <RemoteGroupSelectionURIList>; nothing is sent.
+     */
+    @Test
+    fun groupSelectionRequested() = runBlocking {
+        val lab = McvideoLab(profile = McvideoAuthorisationTest.profile(ALICE, emptyMap(), remoteSelection = listOf(BOB)))
+        assertTrue(runCatching { lab.video.groupSelection.changeSelectedGroup(CAROL, A) }.exceptionOrNull() is CallError)
+        assertTrue(selections(lab).isEmpty())
+        assertEquals(200, lab.video.groupSelection.changeSelectedGroup(BOB, A).status)
+        val request = selections(lab).single()
+        assertEquals("sip:mcvideo@mcx.test", request.uri)
+        assertEquals(Icsi.MCVIDEO, request.headers["P-Preferred-Service"])
+        assertEquals(A, lab.info(request)!!.requestUri)
+        assertEquals(listOf(BOB), ResourceLists.parse(lab.part(request, ResourceLists.CONTENT_TYPE)!!))
+        assertEquals(200, lab.message(McvideoInfo(callingUserId = BOB, callingGroupId = A, responseType = "group-selection-change-response",
+            groupChangeOutcome = "success")))
+        lab.waitFor("outcome") { lab.video.groupSelection.state.value.outcome?.outcome == "success" }
+        assertEquals(A, lab.video.groupSelection.state.value.outcome?.target)
+        lab.stop()
+    }
+
+    /** §9.2.4.2.1 step 1A: no request for a group with <preconfigured-group-use-only> "true". */
+    @Test
+    fun groupSelectionOfAPreconfiguredGroup() = runBlocking {
+        val lab = McvideoLab(profile = McvideoAuthorisationTest.profile(ALICE, emptyMap(), remoteSelection = listOf(BOB)),
+            groupDocument = McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE))
+                .replace("<cp:ruleset>", "<gi:preconfigured-group-use-only>true</gi:preconfigured-group-use-only><cp:ruleset>"))
+        assertTrue(runCatching { lab.video.groupSelection.changeSelectedGroup(BOB, A) }.exceptionOrNull() is CallError)
+        assertTrue(selections(lab).isEmpty())
+        lab.stop()
+    }
+
+    /**
+     * §9.2.4.2.2: 1) with <affiliation-required> the affiliation first, 2) the group selected, 3) the response "success" to
+     * the requester; the next group call goes to it. A group this client cannot select: "fail", the selected group kept.
+     */
+    @Test
+    fun groupSelectionChanged() = runBlocking {
+        val lab = McvideoLab(groups = listOf(A))
+        assertEquals(A, lab.video.groupSelection.selected)
+        assertEquals(200, lab.message(McvideoInfo(callingUserId = BOB, callingGroupId = b, requestType = "group-selection-change-request",
+            affiliationRequired = true)))
+        lab.waitFor("response", 20) { responses(lab).isNotEmpty() }
+        assertTrue(lab.core.requests.mapNotNull { lab.affiliation(it) }.last().containsAll(setOf(A, b)))
+        val response = responses(lab).single()
+        assertEquals(b, lab.info(response)!!.requestUri)
+        assertEquals("success", lab.info(response)!!.groupChangeOutcome)
+        assertEquals(listOf(BOB), ResourceLists.parse(lab.part(response, ResourceLists.CONTENT_TYPE)!!))
+        assertEquals(b, lab.video.groupSelection.selected)
+        assertEquals(b, lab.video.groupCall().groupId)
+        lab.video.hangup()
+        assertEquals(200, lab.message(McvideoInfo(callingUserId = BOB, callingGroupId = "sip:unknown@mcx.test", requestType = "group-selection-change-request")))
+        lab.waitFor("second response") { responses(lab).size == 2 }
+        assertEquals("fail", lab.info(responses(lab).last())!!.groupChangeOutcome)
+        assertEquals(b, lab.video.groupSelection.selected)
+        // Without a calling user it is refused (the answers to the affiliation NOTIFYs set aside).
+        lab.core.answers.clear()
+        assertEquals(403, lab.message(McvideoInfo(callingGroupId = A, requestType = "group-selection-change-request")))
+        lab.stop()
     }
 }

@@ -240,6 +240,9 @@ class McvideoService(
      */
     val configuredPriority: Int get() = config.priority ?: profile?.priority ?: 0
 
+    /** The selected group, and its remote change (TS 24.281 §9.2.4). */
+    val groupSelection = McvideoGroupSelection(client, this)
+
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
@@ -554,7 +557,7 @@ class McvideoService(
      * [priority] `emergency` or `imminent`, an emergency or imminent peril group call (§6.2.8.1); with [alert], the
      * emergency call raises the user's emergency alert too (§6.2.8.1.1 2)).
      */
-    suspend fun groupCall(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), priority: String = "normal",
+    suspend fun groupCall(group: String = groupSelection.selected ?: throw CallError("no MCVideo group"), priority: String = "normal",
                           implicit: Boolean = false, alert: Boolean = false): VideoCall {
         if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
         val used = priorityOf(group, priority, adhoc = false)
@@ -613,7 +616,7 @@ class McvideoService(
      * state "MVIG 3: cancel-pending" (step 7) until a 2xx ("MVIG 1: no-imminent-peril") or a failure ("MVIG 2: in-progress").
      * With a call on the group, the cancellation is that call's re-INVITE (§9.2.1.2.1.5).
      */
-    suspend fun cancelImminent(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group")): String {
+    suspend fun cancelImminent(group: String = groupSelection.selected ?: throw CallError("no MCVideo group")): String {
         active?.takeIf { it.groupId == group && it.state == "established" }?.let { setPriority(emergency = false, enabled = false, call = it); return "MVIG 1: no-imminent-peril" }
         // Step 1 (§6.2.8.1.10): unauthorised, nothing is sent.
         authorise { requireRight(it, "allow-cancel-imminent-peril", "in-progress imminent peril group state cancellation") }
@@ -657,7 +660,7 @@ class McvideoService(
     }
 
     /** A MESSAGE to the MCVideo PSI with the MCVideo ICSI and feature tags. */
-    private suspend fun sendMessage(parts: List<Part>): org.openmcx.client.sip.SipResponse {
+    internal suspend fun sendMessage(parts: List<Part>): org.openmcx.client.sip.SipResponse {
         val request = ua.newRequest("MESSAGE", config.psi, NameAddr(config.psi))
         request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCVIDEO)}\";require;explicit")
             .add("Accept-Contact", "*;+g.3gpp.mcvideo;require;explicit").add("P-Preferred-Service", Icsi.MCVIDEO)
@@ -1022,7 +1025,7 @@ class McvideoService(
 
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
-        if (request.method == "MESSAGE" && isMcvideo(request) && receiveAlert(tx)) return true
+        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || receiveAlert(tx))) return true
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "xcap-diff") {
             val group = keySubscriptions.group(request.callId) ?: return false
             keyNotify(group, tx)
@@ -1289,7 +1292,7 @@ class McvideoService(
      * to the MCVideo PSI (§11.2.1.1); the server tells the group's other affiliated members. A cancellation ends with the
      * server's receipt (§11.2.1.2); with [cancelEmergency] it asks for the group's emergency state to end too (5)).
      */
-    suspend fun sendAlert(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), on: Boolean,
+    suspend fun sendAlert(group: String = groupSelection.selected ?: throw CallError("no MCVideo group"), on: Boolean,
                           location: EmergencyLocation? = null, originatedBy: String? = null, cancelEmergency: Boolean = false) {
         require(!cancelEmergency || !on) { "only a cancellation cancels the group's emergency state" }
         require(originatedBy == null || !on) { "only a cancellation names another user's alert" }

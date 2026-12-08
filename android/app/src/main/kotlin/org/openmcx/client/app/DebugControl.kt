@@ -490,7 +490,7 @@ class DebugControl(private val context: Context) {
         "video-rejoinable" -> JSONObject().put("session", mcvideo().rejoinable?.first).put("group", mcvideo().rejoinable?.second)
             .put("type", mcvideo().rejoinable?.third)
         // §9.2.5.2.1: video-imminent-cancel [group]
-        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.groups.first()))
+        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: videoGroup()))
         "video-imminent" -> { mcvideo().setPriority(emergency = false, enabled = args.firstOrNull() != "off"); mcvideo().active?.priority ?: "none" }
         // video-chat [group] [emergency [alert] | imminent]
         "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.chatGroups.first(),
@@ -500,7 +500,7 @@ class DebugControl(private val context: Context) {
         "video-alert" -> {
             val on = args.firstOrNull() != "off"
             val numbers = args.drop(1).mapNotNull { it.toDoubleOrNull() }
-            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: Engine.client!!.config.mcvideo!!.groups.first()
+            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: videoGroup()
             // "for <MCVideo ID>": cancel that user's alert (an authorised user).
             val of = args.indexOf("for").takeIf { it >= 0 }?.let { args[it + 1] }
             val location = if (!on) null else if (numbers.size == 2) org.openmcx.client.mcvideo.EmergencyLocation(numbers[0], numbers[1])
@@ -591,7 +591,7 @@ class DebugControl(private val context: Context) {
         "video-pull-server" -> videoJson(mcvideo().pullFromServer(args[0]))
         "video-remote" -> { mcvideo().remoteTransmission(args[0], args.getOrNull(1) != "stop"); "requested" }
         "video-recordings" -> JSONArray(mcvideo().recordings.value)
-        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.groups.first(),
+        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: videoGroup(),
             when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args,
             alert = "alert" in args))
         // TS 24.581 §6.2.4.9.3 and §6.2.5.5.3: the queue position while queued; stop receiving the current transmission.
@@ -611,6 +611,13 @@ class DebugControl(private val context: Context) {
             if ((args.firstOrNull() == "front") != video.useFrontCamera) video.flip()
             JSONObject().put("selected", if (video.useFrontCamera) "front" else "back").put("active", video.activeCamera)
         }
+        // TS 24.281 §9.2.4: video-remote-select <MCVideo ID> <group>; the user's own choice: video-select <group>
+        "video-remote-select" -> {
+            require(args.size == 2) { "usage: video-remote-select <MCVideo ID> <group>" }
+            resultJson(mcvideo().groupSelection.changeSelectedGroup(Engine.mcvideoId(args[0]), args[1]))
+        }
+        "video-select" -> { mcvideo().groupSelection.select(args.single()); args.single() }
+        "video-selection" -> videoSelectionJson()
         "video-status" -> JSONObject().put("active", mcvideo().active?.let(::videoJson)).put("alerting", JSONArray(mcvideo().alerting.value)).put("decoded", Engine.video?.decoded?.get())
             .put("camera", Engine.video?.activeCamera).put("camera_frames", Engine.video?.activeCameraFrames).put("camera_switches", Engine.video?.switches?.get())
             .put("sending", Engine.video?.sending).put("device_orientation", Engine.video?.deviceOrientation)
@@ -888,6 +895,17 @@ class DebugControl(private val context: Context) {
             toAlias = toAlias, payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("plane", sent.plane)
+    }
+
+    /** The MCVideo group calls and alerts go to unless another is named. */
+    private fun videoGroup(): String = mcvideo().groupSelection.selected ?: throw IllegalStateException("no MCVideo group")
+
+    private fun videoSelectionJson(): JSONObject {
+        val s = mcvideo().groupSelection.state.value
+        fun record(r: org.openmcx.client.mcptt.ServiceRecord?): Any = r?.let { JSONObject().put("type", it.type).put("peer", it.peer)
+            .put("target", it.target ?: JSONObject.NULL).put("outcome", it.outcome ?: JSONObject.NULL).put("at", it.at) } ?: JSONObject.NULL
+        return JSONObject().put("selected_group", mcvideo().groupSelection.selected ?: JSONObject.NULL).put("handled", record(s.handled))
+            .put("outcome", record(s.outcome)).put("last_request", s.lastRequest?.let(::resultJson) ?: JSONObject.NULL)
     }
 
     private fun mcpttPreJson(p: org.openmcx.client.mcptt.McpttPreSessionStatus): JSONObject = JSONObject().put("state", p.state)

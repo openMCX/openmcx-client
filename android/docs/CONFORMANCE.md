@@ -403,7 +403,7 @@ Code in `core/…/mcdata/IpConnectivity.kt`, `EnhancedStatus.kt`, `MessageStore.
   a dialog in, so the OpenMCX server, answering for it, names the session's dialog; an announcing call this client
   sends over its own session gets the value in the REFER's 2xx, which the OpenMCX server sends once the target has
   answered; a Replaces naming the target's session replaces the call over it (S91 parts 3 and 4). A hold crossing the server's re-INVITE of the session is retried after 2.1 to 4 s (RFC 3261
-  §14.1); the remote change of a selected group is MCPTT only, judges step 1 c)
+  §14.1); the remote change of a selected group (MCPTT and MCVideo) judges step 1 c)
   from the affiliation status in the NOTIFY rather than by the PUBLISH's `<p-id>`, and a refused affiliation status
   subscription means no PUBLISH and the outcome "fail"; the out-of-call emergency state cancel (§12.1.1.5) has no UI button
   (debug command only); the step 1A check of manual forwarding (`<forwarding-other-list>`)

@@ -330,6 +330,7 @@ object Engine {
                         if (call.outgoing) "out" else "in", call.peer, null, "video call: ${call.releaseReason ?: "ended"}", call.startedAt))
                 }
             }
+            service.groupSelection.listener = { record -> notify.callService(record) }
             mcvideo = service
             // Before MCPTT, which would take any INVITE it does not recognise.
             c.handlers.add(0, service)
