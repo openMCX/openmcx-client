@@ -367,7 +367,11 @@ class TransmissionParticipant(
                 }
                 if (_state.value != TxState.PENDING_REQUEST && _state.value != TxState.QUEUED) {
                     transmitter = null; transmitterAudioSsrc = null; transmitterVideoSsrc = null; transmitterAlias = null
-                    receiving = false; receptionTimer?.cancel(); _reception.value = RxState.IDLE
+                    receiving = false
+                    // Idle is no procedure of the reception control (§6.2.5): an instance with permission to receive keeps it,
+                    // so the transmission's last packets, read after the Idle, are not discarded. A pending request or
+                    // release has nothing left to ask for.
+                    if (_reception.value != RxState.HAS_PERMISSION) { receptionTimer?.cancel(); _reception.value = RxState.IDLE }
                     listener.idle()
                 }
             }

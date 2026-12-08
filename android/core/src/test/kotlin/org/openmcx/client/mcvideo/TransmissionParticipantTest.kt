@@ -85,6 +85,8 @@ class TransmissionParticipantTest {
         participant.receive(TransmissionMessage(TxType.IDLE, 42))
         assertEquals(null, participant.transmitter); assertEquals(null, participant.transmitterVideoSsrc)
         assertFalse(participant.receiving)
+        // The permission to receive stays (Idle is no reception control message, §6.2.5): the last packets may still come.
+        assertEquals(RxState.HAS_PERMISSION, participant.reception.value)
     }
 
     /** With Reception Mode '1' the user accepts with a Receive Media Request (§6.2.5.3.3), automatic here; the answer starts it. */
