@@ -137,14 +137,23 @@ class DebugControl(private val context: Context) {
         }
         // adhoc [broadcast] [emergency|imminent] <MCPTT ID>... | adhoc [broadcast] [emergency|imminent] criteria <criteria>
         // (TS 24.379 §17.2.2.1.1 steps 9, 11, 12; §6.2.8.1.21, §6.2.8.1.25; over the pre-established session §17.2.2.2.1)
+        // | adhoc [emergency|imminent] alert-group [<ad hoc group>]: the call following an ad hoc group emergency alert
+        // (§17.2.2.1.1 step 10 NOTE 1), by default this user's own MCPTT ad hoc alert's group, else a received one's
         "adhoc" -> call {
             val broadcast = args.firstOrNull() == "broadcast"
             var rest = if (broadcast) args.drop(1) else args
             val priority = rest.firstOrNull()?.takeIf { p -> p == "emergency" || p == "imminent" } ?: "normal"
             if (priority != "normal") rest = rest.drop(1)
-            if (rest.firstOrNull() == "criteria") it.adhocCall(emptyList(), rest.drop(1).joinToString(" "), broadcast, priority)
-            else it.adhocCall(rest, broadcast = broadcast, priority = priority)
+            when (rest.firstOrNull()) {
+                "criteria" -> it.adhocCall(emptyList(), rest.drop(1).joinToString(" "), broadcast, priority)
+                "alert-group" -> it.adhocCall(emptyList(), priority = priority, alertGroup = rest.getOrNull(1) ?: adhocAlertGroup())
+                else -> it.adhocCall(rest, broadcast = broadcast, priority = priority)
+            }
         }
+        // conference-subscribe [fetch] | conference-unsubscribe: the conference event package of the current group call
+        // (TS 24.379 §10.1.3.2; made at once with mcptt.conference_auto_subscribe, the default)
+        "conference-subscribe" -> JSONObject().put("status", mcptt().subscribeConference(fetch = args.firstOrNull() == "fetch"))
+        "conference-unsubscribe" -> JSONObject().put("status", mcptt().unsubscribeConference())
         // adhoc-modify add <MCPTT ID>... [remove <MCPTT ID>...] | adhoc-modify remove ... | adhoc-modify criteria <criteria> (§17.2.6.1.1)
         "adhoc-modify" -> {
             if (args.firstOrNull() == "criteria") JSONObject().put("result", mcptt().modifyAdhoc(criteria = args.drop(1).joinToString(" ")))
@@ -991,6 +1000,16 @@ class DebugControl(private val context: Context) {
             .put("voice_volume_max", am.getStreamMaxVolume(android.media.AudioManager.STREAM_VOICE_CALL))
     }
 
+    /** The ad hoc group of this user's own MCPTT ad hoc group emergency alert, else of the one received alert. */
+    private fun adhocAlertGroup(): String {
+        val mcptt = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+        mcptt?.adhoc?.value?.group?.let { return it }
+        val received = Engine.alerts?.received().orEmpty().filter { it.adhoc && org.openmcx.client.location.LocationService.MCPTT in it.services }
+            .mapNotNull { it.group }.distinct()
+        return received.singleOrNull() ?: throw IllegalStateException(if (received.isEmpty()) "no ad hoc emergency alert group known"
+            else "several ad hoc alerts: name the ad hoc group")
+    }
+
     private fun alertState(): JSONObject {
         val center = Engine.alerts ?: return JSONObject()
         return JSONObject()
@@ -1102,6 +1121,9 @@ class DebugControl(private val context: Context) {
         .put("answer_mode", call.answerMode ?: JSONObject.NULL).put("forwarding_sequence", call.forwardingSequence)
         // RFC 5359 §2.1: put on hold by this user (an announced transfer, TS 24.379 §11.1.8.2.3 1)).
         .put("held", call.held)
+        // TS 24.379 §10.1.3.2: the conference event subscription and the participants its notifications list.
+        .put("conference", JSONObject().put("subscribed", call.conferenceSubscribed).put("version", call.conferenceVersion ?: JSONObject.NULL)
+            .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants)))
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)
@@ -1144,6 +1166,7 @@ class DebugControl(private val context: Context) {
         fun service(state: org.openmcx.client.client.ServiceState) =
             JSONObject().put("authorised", state.authorised).put("affiliations", JSONObject(state.affiliations))
                 .put("refused", state.refused ?: JSONObject.NULL).put("next_retry_at", state.nextRetryAt ?: JSONObject.NULL)
+                .put("by_register", state.byRegister)
         return JSONObject().put("phase", s.phase).put("registered", s.registered).put("limited_service", s.limitedService)
             .put("user", client.config.sip.publicUserId)
             .put("mcptt", service(s.mcptt)).put("mcdata", service(s.mcdata)).put("mcvideo", service(s.mcvideo))

@@ -835,4 +835,155 @@ class McpttCallTypesTest {
         assertTrue(answer.headers["Warning"]!!.contains("150"))
         lab.client.stop()
     }
+
+    private fun conferenceInfo(version: Int, state: String, vararg users: Pair<String, String>) =
+        """<?xml version="1.0"?><conference-info xmlns="urn:ietf:params:xml:ns:conference-info" entity="$group" state="$state" version="$version">""" +
+            "<users>" + users.joinToString("") { (id, status) ->
+                """<user entity="$id"><endpoint entity="$id"><status>$status</status></endpoint></user>""" } + "</users></conference-info>"
+
+    private fun conferenceSubscribes(lab: Lab) = lab.core.requests.filter { it.method == "SUBSCRIBE" && it.headers["Event"] == "conference" }
+
+    /**
+     * TS 24.379 §10.1.3.2: once a group call is set up the client subscribes to the conference event package: steps 2) to
+     * 8) of the SUBSCRIBE; its notifications give the participants (RFC 4575: a full document, a partial one as the next
+     * version, a gap answered by a refresh for the full state); the subscription is ended at the user's request and a
+     * fetch (step 6) is a SUBSCRIBE with Expires 0 in a dialog of its own.
+     */
+    @Test
+    fun conferenceSubscriptionOfAGroupCall() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        waitFor("the conference SUBSCRIBE answered") { call.conferenceSubscribed }
+        val subscribe = conferenceSubscribes(lab).single()
+        assertTrue(subscribe.uri, subscribe.uri.startsWith("sip:mcptt@127.0.0.1:5061"))
+        assertNull(subscribe.to.tag)
+        assertEquals("4294967295", subscribe.headers["Expires"])
+        assertEquals("application/conference-info+xml", subscribe.headers["Accept"])
+        assertEquals("urn:urn-7:3gpp-service.ims.icsi.mcptt", subscribe.headers["P-Preferred-Service"])
+        assertTrue(subscribe.headers.all("Accept-Contact").any { "g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcptt\"" in it && "require" in it && "explicit" in it })
+        assertEquals(McpttInfo.CONTENT_TYPE, subscribe.contentType!!.substringBefore(';'))
+        assertEquals(group, McpttInfo.parse(String(subscribe.body)).requestUri)
+        lab.core.notify(subscribe, "conference", "active;expires=3600", "application/conference-info+xml",
+            conferenceInfo(1, "full", alice to "connected", bob to "connected"))
+        waitFor("the participants of the full state") { call.participants.keys == setOf(alice, bob) }
+        lab.core.notify(subscribe, "conference", "active;expires=3600", "application/conference-info+xml",
+            conferenceInfo(2, "partial", bob to "disconnected", carol to "connected"))
+        waitFor("the partial state applied") { call.participants.keys == setOf(alice, carol) }
+        assertEquals(2L, call.conferenceVersion)
+        // A version skipped: not applied, the full state asked for again in the subscription's dialog (RFC 4575 §4.6).
+        lab.core.notify(subscribe, "conference", "active;expires=3600", "application/conference-info+xml",
+            conferenceInfo(4, "partial", bob to "connected"))
+        waitFor("the refresh after a gap") { conferenceSubscribes(lab).size == 2 }
+        val refresh = conferenceSubscribes(lab).last()
+        assertEquals(subscribe.callId, refresh.callId)
+        assertEquals("core", refresh.to.tag)
+        assertEquals("4294967295", refresh.headers["Expires"])
+        assertEquals(setOf(alice, carol), call.participants.keys)
+        // A fetch of the current state only (step 6): a new dialog, Expires 0; its NOTIFY is answered.
+        assertEquals(200, lab.service.subscribeConference(fetch = true))
+        val fetch = conferenceSubscribes(lab).last()
+        assertTrue(fetch.callId != subscribe.callId)
+        assertNull(fetch.to.tag)
+        assertEquals("0", fetch.headers["Expires"])
+        val notifications = call.conferenceNotifications
+        lab.core.notify(fetch, "conference", "terminated;reason=timeout", "application/conference-info+xml",
+            conferenceInfo(4, "full", alice to "connected", bob to "connected", carol to "connected"))
+        waitFor("the fetch's NOTIFY") { call.conferenceNotifications == notifications + 1 }
+        assertTrue(call.conferenceSubscribed)
+        // "When needed the MCPTT client shall terminate the subscription": Expires 0 in its dialog, the mcptt-info again.
+        assertEquals(200, lab.service.unsubscribeConference())
+        val end = conferenceSubscribes(lab).last()
+        assertEquals(subscribe.callId, end.callId)
+        assertEquals("0", end.headers["Expires"])
+        assertEquals(group, McpttInfo.parse(String(end.body)).requestUri)
+        assertFalse(call.conferenceSubscribed)
+        assertTrue(runCatching { lab.service.unsubscribeConference() }.exceptionOrNull() is CallError)
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.3.2 p1: no subscription in a group call initiated as a broadcast group call, nor in a private call; with
+     * `mcptt.conference_auto_subscribe` false only at the user's request, and the subscription ends with the call.
+     */
+    @Test
+    fun conferenceSubscriptionNotInBroadcastOrPrivateCalls() = runBlocking {
+        val lab = start(floorPriority = ", \"conference_auto_subscribe\": false", answer = { r ->
+            if (r.method != "INVITE") null else when (info(r).sessionType) {
+                "private" -> ok(r, McpttInfo(sessionType = "private"))
+                else -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group, broadcast = info(r).broadcast))
+            } })
+        assertFalse(lab.client.config.mcptt!!.conferenceAutoSubscribe)
+        val broadcast = lab.service.broadcastCall(group)
+        val refused = runCatching { lab.service.subscribeConference() }.exceptionOrNull()
+        assertTrue("$refused", refused is CallError)
+        lab.service.hangup(broadcast)
+        val private = lab.service.privateCall(bob)
+        assertTrue(runCatching { lab.service.subscribeConference() }.exceptionOrNull() is CallError)
+        lab.service.hangup(private)
+        val call = lab.service.groupCall(group)
+        Thread.sleep(300)
+        assertTrue(conferenceSubscribes(lab).isEmpty())
+        assertEquals(200, lab.service.subscribeConference())
+        assertTrue(call.conferenceSubscribed)
+        assertEquals(1, conferenceSubscribes(lab).size)
+        lab.service.hangup(call)
+        waitFor("the subscription ended with the call") { conferenceSubscribes(lab).size == 2 }
+        assertEquals("0", conferenceSubscribes(lab).last().headers["Expires"])
+        lab.client.stop()
+    }
+
+    /** The default: `mcptt.conference_auto_subscribe` true; a broadcast group call is still not subscribed to. */
+    @Test
+    fun conferenceAutoSubscribeDefault() = runBlocking {
+        val lab = start(answer = { r -> if (r.method != "INVITE") null
+            else ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group, broadcast = info(r).broadcast)) })
+        assertTrue(lab.client.config.mcptt!!.conferenceAutoSubscribe)
+        val broadcast = lab.service.broadcastCall(group)
+        Thread.sleep(300)
+        assertTrue(conferenceSubscribes(lab).isEmpty())
+        lab.service.hangup(broadcast)
+        lab.client.stop()
+    }
+
+    /**
+     * §17.2.2.1.1 step 10 b) NOTE 1, d) iv): the ad hoc group call that follows an ad hoc group emergency alert names the
+     * alert's ad hoc group in <mcptt-request-uri> with <adhoc-grp-emg-alert-grp-ind> "true", and carries neither a
+     * resource list nor criteria (NOTE 6); step 15: with the MCPTT emergency state the alert set (§12.1A.1.1, G.20) it
+     * is an emergency ad hoc group call (§6.2.8.1.21), when the profile authorises it.
+     */
+    @Test
+    fun adhocCallFollowingAnAdhocEmergencyAlert() = runBlocking {
+        val alertGroup = "sip:adhoc-alert-7@mcx.test"
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "adhoc", callingGroupId = alertGroup)) })
+        lab.client.serviceResourcePriorities = priorities
+        lab.client.profile = adhocPriorityProfile(true)
+        // The alert's 2xx: "AH-MEA 3", the MCPTT emergency state set.
+        lab.service.groupStore.applyEmergencyState(true)
+        val call = lab.service.adhocCall(emptyList(), alertGroup = alertGroup)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val sent = info(invite)
+        assertEquals("adhoc", sent.sessionType)
+        assertEquals(alertGroup, sent.requestUri)
+        assertEquals(true, sent.adhocEmergencyAlertGroup)
+        assertTrue(String(invite.body), "<adhoc-grp-emg-alert-grp-ind>true</adhoc-grp-emg-alert-grp-ind>" in String(invite.body))
+        assertNull(sent.participantCriteria)
+        assertNull(part(invite, ResourceLists.CONTENT_TYPE))
+        assertNull(sent.adhocAlert)
+        assertEquals(true, sent.adhocEmergency)
+        assertEquals("mcpttp.15", invite.headers["Resource-Priority"])
+        assertEquals("emergency", call.priority)
+        assertEquals(alertGroup, call.groupId)
+        assertEquals(AdhocPriorityStates(meag = Meag.IN_PROGRESS, meagc = Meagc.GRANTED), call.adhocStates)
+        lab.service.hangup(call, releaseAll = false)
+        // Without the emergency state (the alert cancelled) and without a priority asked for: a normal call of that group.
+        lab.service.groupStore.applyEmergencyState(false)
+        val normal = lab.service.adhocCall(emptyList(), alertGroup = alertGroup)
+        val second = info(lab.core.requests.last { it.method == "INVITE" && it.to.tag == null })
+        assertEquals(true, second.adhocEmergencyAlertGroup)
+        assertNull(second.adhocEmergency)
+        assertEquals("normal", normal.priority)
+        lab.service.hangup(normal, releaseAll = false)
+        lab.client.stop()
+    }
 }

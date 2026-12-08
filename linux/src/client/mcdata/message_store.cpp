@@ -252,7 +252,7 @@ void Client::msgstore_command(std::istringstream &words) {
     need(1);
     return msgstore_payload(args);
   }
-  if (op == "search") return msgstore_search(args); // TS 24.282 clause 21.2.2.1: name=value attributes, flag=<flag>
+  if (op == "search") return msgstore_search(args); // TS 24.282 clause 21.2.2.1: client_rules::store_search
   if (op == "flag" || op == "unflag") {             // TS 24.282 clause 21.2.3.1 (one object)
     need(2);
     store_request(op == "flag" ? "PUT" : "DELETE", store_url("objects", args[0]) + "/flags/" + url_encode(args[1]));
@@ -279,7 +279,7 @@ void Client::msgstore_command(std::istringstream &words) {
     need(1);
     return msgstore_folder_search(args);
   }
-  if (op == "folder") { // TS 24.282 clause 21.2.18.1: folder <id|root>
+  if (op == "folder") { // TS 24.282 clause 21.2.18.1: folder <id|root> [subfolders|objects|all] [max=] [cursor=]
     need(1);
     return msgstore_folder(args);
   }
@@ -352,26 +352,46 @@ void Client::msgstore_payload(const std::vector<std::string> &args) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 21.2.2.1: search the stored objects by name=value attributes and flag=<flag>.
+// TS 24.282 clause 21.2.2.1 (OMA NMS clause 6.8.5): search the stored objects with the SelectionCriteria the words
+// give (client_rules::store_search): attributes, flags, a date range, text, whole words, file names, their operator,
+// the scope, the sort criteria and a batch; the IDs found, in the order answered, and the cursor of the next batch.
 void Client::msgstore_search(const std::vector<std::string> &args) {
-  Json criteria = Json::array();
-  for (const auto &argument : args) {
-    const auto eq = argument.find('=');
-    if (eq == std::string::npos) throw std::runtime_error("search criterion is name=value or flag=<flag>");
-    if (argument.substr(0, eq) == "flag")
-      criteria.push_back({{"type", "Flag"}, {"value", argument.substr(eq + 1)}});
-    else
-      criteria.push_back({{"type", "Attribute"}, {"name", argument.substr(0, eq)}, {"value", argument.substr(eq + 1)}});
+  const auto search = client_rules::store_search(args);
+  Json selection = Json::object();
+  if (!search.criteria.empty()) {
+    Json criteria = Json::array();
+    for (const auto &criterion : search.criteria) {
+      Json entry = {{"type", criterion.type}, {"value", criterion.value}};
+      if (!criterion.name.empty()) entry["name"] = criterion.name;
+      criteria.push_back(entry);
+    }
+    selection["searchCriteria"] = {{"criterion", criteria}, {"operator", search.logical}};
   }
+  if (!search.sort.empty()) {
+    Json criteria = Json::array();
+    for (const auto &criterion : search.sort) {
+      Json entry = {{"type", criterion.type}, {"order", criterion.order}};
+      if (!criterion.name.empty()) entry["name"] = criterion.name;
+      criteria.push_back(entry);
+    }
+    selection["sortCriteria"] = {{"criterion", criteria}};
+  }
+  if (!search.scope.empty()) selection["searchScope"] = {{"resourceURL", store_url("folders", search.scope)}};
+  if (search.non_recursive) selection["nonRecursiveScope"] = true;
+  if (search.max_entries) selection["maxEntries"] = search.max_entries;
+  if (!search.cursor.empty()) selection["fromCursor"] = search.cursor;
   const auto response =
-      store_request("POST", msgstore_root() + "/objects/operations/search",
-                    {{"selectionCriteria", {{"searchCriteria", {{"criterion", criteria}, {"operator", "And"}}}}}});
+      store_request("POST", msgstore_root() + "/objects/operations/search", {{"selectionCriteria", selection}});
   Json found = Json::array();
-  if (response.status == 200)
-    for (const auto &entry : response.json().at("objectList").value("object", Json::array())) {
+  store_status_.erase("search_cursor");
+  if (response.status == 200) {
+    const auto list = response.json().at("objectList");
+    for (const auto &entry : list.value("object", Json::array())) {
       store_remember(entry);
       found.push_back(last_id(entry.value("resourceURL", std::string{})));
     }
+    if (list.contains("cursor")) store_status_["search_cursor"] = list.at("cursor");
+  }
   store_status_["search"] = found;
 }
 
@@ -397,16 +417,31 @@ void Client::msgstore_folder_search(const std::vector<std::string> &args) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 21.2.18.1: folder <id|root>, the objects of a folder.
+// TS 24.282 clause 21.2.18.1 (OMA NMS clause 6.14.3): folder <id|root> [subfolders|objects|all] [max=<n>]
+// [cursor=<cursor>] [counts]: the content of a folder as the query asks (client_rules::store_folder_query): its
+// subfolders and objects, in batches, its path and its computed attributes.
 void Client::msgstore_folder(const std::vector<std::string> &args) {
-  const auto response = store_request("GET", store_url("folders", args[0]));
+  std::string cursor;
+  for (std::size_t index = 1; index < args.size(); ++index)
+    if (args[index].starts_with("cursor=")) cursor = url_encode(args[index].substr(7));
+  const auto query = client_rules::store_folder_query({args.begin() + 1, args.end()}, cursor);
+  const auto response = store_request("GET", store_url("folders", args[0]) + query);
   if (response.status == 200) {
-    Json objects = Json::array();
-    for (const auto &entry :
-         response.json().at("folder").value("objects", Json::object()).value("objectReference", Json::array()))
+    const auto folder = response.json().at("folder");
+    Json objects = Json::array(), subfolders = Json::array(), attributes = Json::object();
+    for (const auto &entry : folder.value("objects", Json::object()).value("objectReference", Json::array()))
       objects.push_back(last_id(entry.value("resourceURL", std::string{})));
-    store_status_["folder"] = {
-        {"id", args[0]}, {"path", response.json().at("folder").value("path", std::string{})}, {"objects", objects}};
+    for (const auto &entry : folder.value("subFolders", Json::object()).value("folderReference", Json::array()))
+      subfolders.push_back(last_id(entry.value("resourceURL", std::string{})));
+    for (const auto &attribute : folder.value("attributes", Json::object()).value("attribute", Json::array()))
+      if (!attribute.value("value", Json::array()).empty())
+        attributes[attribute.value("name", std::string{})] = attribute.at("value").at(0);
+    store_status_["folder"] = {{"id", args[0]},
+                               {"path", folder.value("path", std::string{})},
+                               {"objects", objects},
+                               {"subfolders", subfolders},
+                               {"attributes", attributes},
+                               {"cursor", folder.value("cursor", std::string{})}};
   }
 }
 

@@ -27,6 +27,17 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   reception control (TS 24.581). Another participant's transmission is announced by the Media Transmission
   Notification (clause 6.2.5.3.2): with automatic reception the client receives at once, with manual reception it
   sends Receive Media Request (unless `mcvideo.auto_receive` is false).
+- **Received speech** (RFC 3550 section 5.1): by unicast a speech packet that comes ahead of a gap waits for the
+  missing ones for `media.reorder_ms` (default 160; 0: off), so the speech is decoded in the order sent; a copy, or a
+  packet that comes after that wait, is dropped; each packet lost (a gap in the sequence numbers whose RTP timestamps
+  advance by one frame for each, whenever the next packet arrives) becomes 20 ms of silence in the received audio
+  (`received_wav`, `media.speech_dir`), which keeps its timing. Status: `rtp_reordered`, `rtp_concealed_frames`,
+  `rtp_late_dropped`, `rtp_duplicates_dropped`, `rtp_out_of_order`.
+- **Behind a NAT** (RFC 6263 sections 4.3 and 4.6; off unless `media.nat_keepalive_s` is set): in an MCPTT call the
+  client sends keepalives on its floor control and speech ports (an RTCP receiver report without report blocks,
+  under the floor key when floor control is protected; an RTP header with a payload type the session does not use),
+  from which a server that latches (openmcx-server `media.latching`, RFC 4961) learns its address.
+  `media.server_source` `port` accepts the server's packets from a rewritten address.
 - **Location** (TS 24.379 clause 13, TS 24.282 clause 17, TS 24.281 clause 18): configurations, triggers, reports and
   requests, for each service.
 - **Key management** (TS 33.180): the KMS, key material and group keys from the GMS. Each MCPTT and MCVideo service
@@ -58,7 +69,21 @@ has it: the lab scenarios run each server feature through this client.
 - Ambient listening (locally and remotely initiated); remotely initiated private and group calls
 - Emergency and imminent-peril calls (group and private), emergency alerts and their cancellation by an authorised
   user, ad hoc group emergency alerts
-- Call-back, call transfer and call forwarding
+- Call-back, call transfer and call forwarding. The announced transfer (TS 24.379 clause 11.1.8.2.3): `transfer
+  <target> announced` holds the call and calls the target (step 2), `transfer <target> complete` sends the transfer
+  request with the target's `<replaces-header-value>`, `transfer <target> cancel` ends the call with the target and
+  resumes the held call. To a user the client is already in a call with (step 3): the client has two calls only
+  during an announced transfer, so `transfer <held user> announced` then announces the transfer of the current call's
+  user to the held user: the current call is held, the held one becomes the current call and is re-INVITEd with
+  `<transfer-announced-ind>` "true" and its media as established; the `<replaces-header-value>` of the 200 (OK) goes
+  to the transfer request (status `announced_transfer` with `existing`). Without the value, or with the re-INVITE
+  refused, the failure is reported and the transfer announced before stays as it was (step 3 d)). `cancel` of a
+  step 3 announcement ends no call (the clause has no step for it): the two calls change places again. Over the
+  pre-established session: the hold and the step 3 re-INVITE of a call over the session go in the session's dialog;
+  an announcing call over the session takes the target's `<replaces-header-value>` from the 2xx to its REFER; a call
+  over the session is left by REFER "BYE" once the transfer is done. Not built: as the target of an announced
+  transfer whose announcing call came over the client's own session, the client refuses the transferred user's
+  INVITE with Replaces naming the session (486)
 - Functional aliases (activation, takeover, calls to an alias, the users of an alias followed with `fa follow <alias>
   [fetch]` and `fa unfollow <alias>`, TS 24.379 clause 9A.2.1.3 step 2a, status `alias_users`); regroups and temporary
   groups
@@ -101,8 +126,16 @@ has it: the lab scenarios run each server feature through this client.
   3) c) ii) E), 11.1.1.2.1.1 14) c) ii) C), 15) b) iii), 11.1.1.2.2.1 8) c) ii) H), 12.1.1.1 4) e), 12.1A.1.1 4) e),
   16.2.1.1 6) c), 16.3.1.1, 17.2.2.1.1 10) d) ii), 17.2.2.2.1 12) c) ii)); the `<used-priority>` the controlling
   function returns is not acted on (clause 17.2.2.1.2: "may perform further actions outside the scope")
-- Location reporting and requests, emergency alert areas and group geographic areas, SEAL location reporting
-  (TS 24.545)
+- Location reporting and requests, emergency alert areas and group geographic areas
+- SEAL location management client (TS 24.545 V19.4.0, over HTTP): the location reporting configuration and its
+  triggers (clauses 6.2.2.2.1 and 7.4: periodic, distance travelled, NR cell and tracking area change, area entry and
+  exit, initial log-on, configuration received) under the minimum-report-interval timer (clause 6.2.2.1), reports
+  naming each trigger met (clause 6.2.2.2.2), answers to the server's on-demand requests (clause 6.2.3.1), the
+  cancellation of the triggers (clause 6.2.5.1), requests for another user's location (clause 6.2.4.1, `seal request
+  <MCPTT ID>`) and history reports (clause 6.2.20.2). The server's requests arrive as the answers of a long poll at
+  the request URI of the configuration (an OpenMCX extension; the client has no HTTP listener). Not followed: the
+  PLMN, MBMS service area and MBSFN area triggers, `<valid-period>`, `<any-other-event>`; a request cannot set
+  another user's triggers; no CoAP and no SIP binding
 - End-to-end protection: media and floor control (GMK, PCK), XML signalling confidentiality and integrity
 - Service settings (TS 24.379 clauses 7.2.3, 7.2.4): the poc-settings with the answer mode and the selected user
   profile's index, the settings-only PUBLISH (`settings-publish [remove]`, also on `answer-mode`), the settings
@@ -129,7 +162,7 @@ has it: the lab scenarios run each server feature through this client.
   group, normal priority) go over it by REFER, the participating function's re-INVITE reporting or offering the
   communication; released by REFER "BYE" or the server's re-INVITE. Not built: ICE connectivity checks (the offer
   carries the MSRP listener's host candidate), emergency and imminent peril communications over the session
-- Functional aliases (status subscription, outcome by NOTIFY, take-over once offered), message store (storage control and notification channels), location
+- Functional aliases (status subscription, outcome by NOTIFY, take-over once offered), message store (storage control, object search with the OMA NMS selection criteria, folder content by `listFilter`, and notification channels), location
 - End-to-end protected payloads and signalling
 
 ### MCVideo (TS 24.281, TS 24.581)
@@ -185,5 +218,8 @@ has it: the lab scenarios run each server feature through this client.
 - Off-network (ProSe) operation
 - Interconnection between MC systems and migration to a partner system: the client works in one MC system
 - MCVideo pre-established sessions (and ambient viewing over them)
+- A jitter buffer with a playout delay, decoder-based loss concealment (the lost speech is silence), and reordering
+  or concealment for multi-talker mixing, live audio (`media.live`) and video
+- NAT keepalives for MCVideo, MCData and pre-established sessions; ICE outside pre-established sessions
 - Whatever the OpenMCX servers do not support either: see their
   [limitations](https://github.com/openMCX/openmcx-server/blob/main/docs/LIMITATIONS.md)

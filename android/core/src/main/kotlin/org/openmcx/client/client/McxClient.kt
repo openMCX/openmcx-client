@@ -148,7 +148,9 @@ interface ServiceHandler {
 data class ServiceState(val authorised: Boolean = false, val affiliations: Map<String, String> = emptyMap(),
     val refused: String? = null, val nextRetryAt: Long? = null,
     /** Successful service authorisations, so each new one (a new registration's) can be followed (pre-established sessions). */
-    val authorisations: Int = 0)
+    val authorisations: Int = 0,
+    /** The last authorisation was by REGISTER (TS 24.379 §7.2.1, `mcptt.authorise_by_register`), not by PUBLISH (§7.2.2). */
+    val byRegister: Boolean = false)
 
 /** What the client reports: its start-up phase and the state of each service. */
 data class ClientStatus(
@@ -636,7 +638,13 @@ class McxClient(
         endDocumentSubscriptions(send = true)
         val answers = mutableMapOf<String, Int>()
         for (service in listOf(McService.MCVIDEO, McService.MCDATA, McService.MCPTT)) {
-            val etag = authEtags.remove(service) ?: continue
+            val etag = authEtags.remove(service)
+            if (etag == null) {
+                // Authorised by REGISTER with no publication (MCData, §7.2.1): the de-registration below is its log-off
+                // (the SIP core's third-party REGISTER with Expires 0, TS 24.282 §7.3.2).
+                if (serviceState(service).byRegister) updateService(service) { ServiceState() }
+                continue
+            }
             val request = ua.newRequest("PUBLISH", psi(service), NameAddr(psi(service)))
             request.headers.add("P-Preferred-Service", icsi(service)).add("Event", "poc-settings")
                 .add("Expires", "0").add("SIP-If-Match", etag)
@@ -1045,12 +1053,28 @@ class McxClient(
     private suspend fun register(expires: Int): Int {
         setPhase("registering")
         imsAka?.let { aka ->
-            val granted = aka.register(expires)
+            val granted = registerLock.withLock { aka.register(expires) }
             registrationDurationS = granted.toLong()
             nextRegisterAt = clock() + RegEventRules.refreshDelayS(granted.toLong(), granted.toLong())
             event("registered with IMS AKA for $granted s, P-Associated-URI ${aka.associatedUris.joinToString(", ")}")
             return granted
         }
+        val (request, response) = sendRegister(expires, null)
+        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        return registered(request, response, expires)
+    }
+
+    /**
+     * One REGISTER at a time ([register], [deregister], the service authorisation by REGISTER): the reregistrations of the
+     * housekeeping and a service's retried authorisation share the registration's Call-ID and CSeq.
+     */
+    private val registerLock = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * A REGISTER on this client's registration (a new one when there is none): RFC 3261 §10.2.4 the same Call-ID, the
+     * next CSeq; with [parts] as its body (TS 24.379, TS 24.281, TS 24.282 §7.2.1: the service authorisation).
+     */
+    private suspend fun sendRegister(expires: Int, parts: List<Part>?): Pair<SipRequest, SipResponse> = registerLock.withLock {
         val previous = registration
         val request = if (previous == null) ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId))
         else ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
@@ -1058,8 +1082,16 @@ class McxClient(
         request.headers.add("Contact", registerContact())
             .add("Supported", "outbound, path")
             .add("Expires", expires.toString())
-        val response = ua.send(request)
-        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        val sent = if (parts == null) request else {
+            val (type, body) = Multipart.encode(parts)
+            request.headers.add("Content-Type", type)
+            SipRequest(request.method, request.uri, request.headers, body)
+        }
+        sent to ua.send(sent)
+    }
+
+    /** A REGISTER answered 2xx: the registration kept, its expiry and the time of the next reregistration; the expiry. */
+    private fun registered(request: SipRequest, response: SipResponse, expires: Int): Int {
         registration = request
         val mine = response.headers.values("Contact").map(NameAddr::parse)
             .firstOrNull { it.params["+sip.instance"]?.contains(config.clientId) == true }
@@ -1074,13 +1106,13 @@ class McxClient(
     }
 
     /** RFC 3261 §10.2.2: remove this registration (its Contact, Expires 0); the final status. */
-    private suspend fun deregister(): Int? {
-        imsAka?.let { return it.deregister() }
-        val previous = registration ?: return null
+    private suspend fun deregister(): Int? = registerLock.withLock {
+        imsAka?.let { return@withLock it.deregister() }
+        val previous = registration ?: return@withLock null
         val request = ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
             callId = previous.callId, cseq = (ua.lastSent[previous.callId] ?: previous).cseq.number + 1)
         request.headers.add("Contact", registerContact()).add("Expires", "0")
-        return ua.send(request).status
+        ua.send(request).status
     }
 
     // The reg event package (TS 24.229 §5.1.1.3, §5.1.1.5A, §5.1.1.7; RFC 3680, RFC 6665).
@@ -1405,11 +1437,12 @@ class McxClient(
         if (keyed(service)) provisionKeys(service, token)
         // TS 24.379 and TS 24.281 clause 7.2.2 step 3: the CSK goes to the server with each authorisation, in
         // application/mikey, a renewal's a new one ([renewalCsk]; MCData: its first authorisation only).
-        val renewal = authEtags[service] != null && serviceState(service).authorised
+        val renewal = serviceState(service).authorised && (authEtags[service] != null || serviceState(service).byRegister)
         if (renewal && service != McService.MCDATA && keyed(service) && csks[service] != null && cskUploads[service] == null)
             // Never one that expires before the CSK it replaces (a token renewal near the end of the key period
             // would otherwise get a CSK the server renews again at once).
             renewalCsk(service, maxOf(cskOutliveUnix, csks[service]?.properties?.expiry ?: 0))
+        if (authorisesByRegister()) return authoriseByRegister(service, token, renewal)
         val parts = { listOfNotNull(infoPart(service, token = token), Part(PocSettings.CONTENT_TYPE, pocSettings(service, answerMode).toByteArray()),
             cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) }) }
         var request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
@@ -1437,6 +1470,50 @@ class McxClient(
         cskUploads.remove(service) // the server has the CSK
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1) }
         event("${service.name} authorised")
+        return true
+    }
+
+    /**
+     * TS 24.379 §7.1 ("based on implementation"), as the Linux client's `mcptt.authorise_by_register`: the services are
+     * authorised in a REGISTER (`mcptt.authorise_by_register`, off by default). Not with IMS AKA, whose reregistrations
+     * the registrar challenges over the security associations ([ImsAkaRegistrar]) without a body: there the PUBLISH.
+     */
+    private fun authorisesByRegister(): Boolean = config.mcptt?.authoriseByRegister == true && imsAka == null
+
+    /**
+     * TS 24.379, TS 24.281 and TS 24.282 §7.2.1 (the SIP core passes the body to the server in a third-party REGISTER,
+     * §7.3.2): a REGISTER on the existing registration whose body is the service's info with the access token and the
+     * client ID (steps 1), 2); with protection enabled encrypted and signed under the CSK, [SignallingProtection]) and
+     * the CSK upload (application/mikey, protection step 1)), one REGISTER per service as the Linux client (§7.1 asks for
+     * a single REGISTER with a body per service; the services are authorised one after the other here). A REGISTER
+     * carries no service settings: after the first authorisation the MCPTT and MCVideo settings are set by the
+     * settings-only PUBLISH of §7.2.3 ("to set ... the MCPTT service settings"), whose entity-tag the log-off names
+     * (§7.2.1A NOTE 3); MCData has none (TS 24.282 §7.2.3 is for its settings only). A renewal (a renewed access token)
+     * is a REGISTER again with a new CSK ([renewalCsk]). The 200 (OK) is the registrar's: a server that refuses the
+     * third-party REGISTER cannot tell the client (TS 24.229 §5.4.1.7).
+     */
+    private suspend fun authoriseByRegister(service: McService, token: String, renewal: Boolean): Boolean {
+        val parts = listOfNotNull(infoPart(service, token = token), cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) })
+        event("${service.name} service authorisation by REGISTER (§7.2.1)")
+        val (request, response) = sendRegister(registerExpires(), parts)
+        cskReplaced.remove(service)
+        if (!response.isSuccess && cskUploads[service] != null) csks.remove(service)
+        if (!response.isSuccess) throw AuthorisationRefused("${service.name} service authorisation by REGISTER: ${response.status} ${response.reason}" +
+            (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
+        registered(request, response, registerExpires())
+        cskUploads.remove(service)
+        updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1, byRegister = true) }
+        event("${service.name} authorised by REGISTER")
+        if (!renewal) proceduresOf(service)?.let { procedures ->
+            // The registrar's 200 (OK) may come before the server has the third-party REGISTER: a refused PUBLISH is
+            // sent again, a few times.
+            for (attempt in 1..SETTINGS_AFTER_REGISTER_ATTEMPTS) {
+                val outcome = procedures.settingsPublish()
+                event("${service.name} service settings after the authorisation by REGISTER (§7.2.3): ${outcome.status}")
+                if (outcome.status in 200..299 || attempt == SETTINGS_AFTER_REGISTER_ATTEMPTS) break
+                delay(SETTINGS_AFTER_REGISTER_RETRY_MS)
+            }
+        }
         return true
     }
 
@@ -2310,3 +2387,7 @@ const val MAX_MONITORED = 16
 
 /** TS 24.229 §5.1.1.2.1: "the value of 600 000 seconds as the value desired for the duration of the registration". */
 private const val IMS_AKA_REGISTER_EXPIRES = 600_000
+
+/** The service settings PUBLISH after an authorisation by REGISTER (TS 24.379 §7.2.3): how often, and how far apart. */
+private const val SETTINGS_AFTER_REGISTER_ATTEMPTS = 3
+private const val SETTINGS_AFTER_REGISTER_RETRY_MS = 1_000L

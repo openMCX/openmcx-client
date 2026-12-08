@@ -1068,3 +1068,44 @@ takes a Replaces naming a target's session. S90 and S91 now expect the full anno
 |---|---|---|
 | `private-services` | S1, S32-S39, S86, S87, S90, S91 | 13 of 13, 210 of 210 checks, 2.1 min |
 | `pre-established` | S1, S70-S79, S85 | 12 of 12, 121 of 121 checks, 2.5 min |
+
+## Service authorisation by REGISTER, MCPTT conference subscription, the call after an ad hoc alert (branch `test/b7-android-sip`, 2026-12-07)
+
+Three additions (docs/CONFORMANCE.md): the service authorisation by REGISTER (`mcptt.authorise_by_register`, TS 24.379,
+TS 24.281 and TS 24.282 §7.2.1), the conference event package of MCPTT group calls (TS 24.379 §10.1.3.2,
+`mcptt.conference_auto_subscribe`, on by default) and the ad hoc group call that follows an ad hoc group emergency
+alert (§17.2.2.1.1 step 10, `<adhoc-grp-emg-alert-grp-ind>`).
+
+| Suite | Result |
+|---|---|
+| JVM unit tests (`:core:test`) | 757 passed, 0 failed, 2.0 min (new: `RegisterAuthorisationTest` (4), `McpttCallTypesTest.conferenceSubscriptionOfAGroupCall`, `conferenceSubscriptionNotInBroadcastOrPrivateCalls`, `conferenceAutoSubscribeDefault`, `adhocCallFollowingAnAdhocEmergencyAlert`, `McpttInfoTest.adhocEmergencyAlertGroupIndication`) |
+| App unit tests (`:app:testDebugUnitTest`) | 15 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 23 of 24: `test_peer_units_name_the_reference_client` fails for `pre-established-split` (no `peer` tag), as on main (f74dbd7) |
+
+Lab: new scenario S93 in two new units, `register-auth` (`--mcvideo --fixture-arg=--register-auth`) and
+`register-auth-prot` (the same with `--protected --xml-protection --integrity-protection`); S4 and S5 extended with the
+conference event package (every client subscribed and notified of the three participants, alice's SUBSCRIBE and NOTIFY
+on the wire, bob's fetch, unsubscribe and new subscription); S88 extended with the call to the alert's ad hoc group
+(alice's, an emergency ad hoc group call that reaches bob and client-c; then bob's, from the alert he received).
+
+| Lab (`tools/regress.py`, server `openmcx-all:b6`, server tree main 2bae135, peer `openmcx-client:b6`, 2 jobs) | Scenarios | Result |
+|---|---|---|
+| `register-auth` | S1, S93, S2, S4, S6, V6 | 6 of 6, 118 of 118 checks |
+| `base` | S1-S6, S11, S12 | 8 of 8 |
+| `call-types` | S1, S16, S25-S27, S29, S88 | 7 of 7 (S88: 36 of 36 checks); the three units: 21 of 21, 347 of 347 checks, 3.6 min |
+| `register-auth-prot` | S1, S93, S4, S6 | 4 of 4; S93 once 39 of 40 (alice's 2 s talk burst had 89 frames, the check asks for 90), 40 of 40 on the re-run |
+| `protected` | S1-S6, S12, S16, V1-V6, S60-S66, S80, S81, S83, S84 | 25 of 25; S4 once 24 of 25 (the new check looked for the group in the clear in the SUBSCRIBE's encrypted mcptt-info: the check was corrected), 25 of 25 on the re-run |
+| `pre-established` | S1, S70-S79, S85 | 12 of 12 |
+| `registration` | S1, S20-S22, S24, S28 | 6 of 6; the four units: 47 scenario runs, 570 of 570 checks, 7.2 min |
+
+Seen in the logs: each client's REGISTERs with the mcptt-info, mcdata-info and mcvideo-info on the Call-ID of its
+registration (CSeq 3 for alice's MCPTT one), no poc-settings PUBLISH with a token, the settings PUBLISHes answered 200;
+the MCPTT and MCVideo servers' `service_authorized_by_register` and the MCData server's `mcdata_authorised_by_register`
+for the three users, and again for bob after his log-off and log-on. alice's conference SUBSCRIBE to
+`sip:mcptt@mcx.test;mcptt-session=…` with Expires 4294967295 and the server's NOTIFY with the conference-info. alice's
+INVITE after her ad hoc alert: `<mcptt-request-uri>` the alert's ad hoc group, `<adhoc-emergency-ind>` and
+`<adhoc-grp-emg-alert-grp-ind>` "true", no resource list; the server's `adhoc_call_created` for that group inviting bob
+and client-c, then (bob's call) client-c and alice.
+
+Not run: the units not listed (network, remote-affiliation, mcdata, pre-established-split, regroup, floor-queue,
+location, private-services, csk-renewal), real phones, a token renewal by REGISTER.

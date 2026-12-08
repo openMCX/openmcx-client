@@ -205,6 +205,7 @@ class Lab:
         for c in (B, C):
             got = self.established(c)
             self.check(f"{c} joined the group call", got["type"] == "prearranged" and got["group"] == GROUP, call=got)
+        self.conference_of_group_call()
         self.talk_and_verify(A, [B, C])
         self.talk_and_verify(B, [A, C])
         self.talk_and_verify(C, [A, B])
@@ -219,6 +220,59 @@ class Lab:
         self.hangup(A)
         self.idle_everywhere([A, B, C])
 
+    def conference_of_group_call(self) -> None:
+        """TS 24.379 §10.1.3.2 in the group call of alice, bob and client-c: each client subscribed to the conference
+        event package of the group session once its call was set up (`mcptt.conference_auto_subscribe`, the default) and
+        the notifications (RFC 4575) name the three participants; alice's SUBSCRIBE has the Request-URI of the MCPTT
+        session identity, Expires 4294967295, the Accept and the mcptt-info with the group (steps 2 to 8); bob fetches the
+        state (step 6) and ends his subscription (Expires 0 in its dialog), and takes it up again."""
+        everyone = sorted(MCPTT[c] for c in (A, B, C))
+        conference = lambda c: (self.call(c) or {}).get("conference") or {}
+        for c in (A, B, C):
+            try:
+                got = self.wait(f"{c}'s conference notification names the three participants",
+                                lambda c=c: (x := conference(c)).get("subscribed") and sorted(x.get("participants", {})) == everyone and x,
+                                timeout=15)
+            except Failed:
+                got = conference(c)
+            self.check(f"{c} subscribed to the conference event package and knows the three participants (§10.1.3.2)",
+                       bool(got.get("subscribed")) and sorted(got.get("participants", {})) == everyone
+                       and all(v == "connected" for v in got["participants"].values()), conference=got)
+        subscribe = self.last_sent(A, "SUBSCRIBE ", "Event: conference") or ""
+        session = (self.call(A) or {}).get("session_uri") or ""
+        first = subscribe.split("\n", 2)[1] if subscribe.count("\n") > 1 else ""
+        self.check("alice's SUBSCRIBE: the session identity, Expires 4294967295, Accept conference-info, the group in the mcptt-info",
+                   first.startswith("SUBSCRIBE sip:") and (not session or first.split()[1] == session)
+                   and re.search(r"(?mi)^Expires:\s*4294967295\s*$", subscribe) is not None
+                   and re.search(r"(?mi)^Accept:\s*application/conference-info\+xml\s*$", subscribe) is not None
+                   and re.search(r"(?mi)^P-Preferred-Service:\s*urn:urn-7:3gpp-service\.ims\.icsi\.mcptt\s*$", subscribe) is not None
+                   # (under XML confidentiality protection the group is encrypted in <mcptt-request-uri>)
+                   and (GROUP in subscribe or self.protected) and "mcptt-request-uri" in subscribe, subscribe=subscribe[:1500], session=session)
+        notify = next(iter(reversed(self.received_all(A, "NOTIFY ", "conference-info"))), "")
+        self.check("alice's NOTIFY carries a conference-info document of the group", "Event: conference" in notify
+                   and "application/conference-info+xml" in notify and (GROUP in notify or self.protected), notify=notify[:1500])
+        before = conference(B).get("notifications", 0)
+        r = self.cmd(B, "conference-subscribe", "fetch")
+        try:
+            self.wait("bob's fetch is notified", lambda: conference(B).get("notifications", 0) > before, timeout=10)
+        except Failed:
+            pass
+        fetch = self.last_sent(B, "SUBSCRIBE ", "Event: conference") or ""
+        self.check("bob fetches the state: a SUBSCRIBE with Expires 0, accepted and notified (step 6)", r.get("status") in (200, 202)
+                   and re.search(r"(?mi)^Expires:\s*0\s*$", fetch) is not None and conference(B).get("notifications", 0) > before
+                   and conference(B).get("subscribed") is True, result=r, conference=conference(B))
+        r = self.cmd(B, "conference-unsubscribe")
+        self.check("bob ends his subscription (Expires 0 in its dialog)", r.get("status") == 200 and conference(B).get("subscribed") is False,
+                   result=r, conference=conference(B))
+        r = self.cmd(B, "conference-subscribe")
+        try:
+            got = self.wait("bob's new subscription is notified", lambda: (x := conference(B)).get("subscribed")
+                            and sorted(x.get("participants", {})) == everyone and x, timeout=10)
+        except Failed:
+            got = conference(B)
+        self.check("bob subscribes again at his request and has the participants", r.get("status") in (200, 202)
+                   and sorted(got.get("participants", {})) == everyone, result=r, conference=got)
+
     def s5_adhoc(self) -> None:
         """TS 24.379 §17.2.2.1.1, §17.2.2.1.2: an ad hoc call to listed users. On a protected lab end-to-end protected
         (step 10 c) iii), 2xx step 3, §17.2.2.1.2 step 7; TS 33.180 §5.7, §7.3): every participant keys the speech with the
@@ -230,6 +284,15 @@ class Lab:
         for c in (B, C):
             got = self.established(c)
             self.check(f"{c} joined the ad hoc call", got["type"] == "adhoc" and got.get("group") == group, call=got)
+        # §17.2.2.1.1 2xx step 5: the conference event package of the ad hoc group session.
+        everyone = sorted(MCPTT[c] for c in (A, B, C))
+        try:
+            got = self.wait("alice's conference notification names the ad hoc participants", lambda: (x := (self.call(A) or {}).get("conference") or {})
+                            .get("subscribed") and sorted(x.get("participants", {})) == everyone and x, timeout=15)
+        except Failed:
+            got = (self.call(A) or {}).get("conference")
+        self.check("alice knows the ad hoc call's participants from the conference event package (§17.2.2.1.1 2xx 5))",
+                   bool(got) and sorted(got.get("participants", {})) == everyone, conference=got)
         if meta(self.name).get("protected"):
             for c in (A, B, C):
                 got = self.call(c)
@@ -2943,9 +3006,10 @@ class Lab:
         m = re.search(rf"<(?:[\w-]+:)?{element}(?:\s[^>]*)?>\s*(?:<(?:[\w-]+:)?mcpttBoolean(?:\s[^>]*)?>\s*)?(true|false)", message or "")
         return None if m is None else m.group(1) == "true"
 
-    def server_events(self, kind: str) -> list[dict]:
-        """The MCPTT server's events of [kind] (the JSON lines it writes on its standard output), oldest first."""
-        container = f"{self.meta['project']}-{self.meta.get('mcptt_server') or 'mcptt-server'}-1"
+    def server_events(self, kind: str, server: str | None = None) -> list[dict]:
+        """The MCPTT server's events of [kind] (the JSON lines it writes on its standard output), oldest first; or
+        those of another [server] of the lab (mcdata-server, mcvideo-server)."""
+        container = f"{self.meta['project']}-{server or self.meta.get('mcptt_server') or 'mcptt-server'}-1"
         out = subprocess.run(["docker", "logs", container], capture_output=True, text=True, timeout=60)
         events = []
         for line in out.stdout.splitlines():
@@ -3180,6 +3244,47 @@ class Lab:
             self.cmd(A, "adhoc-release")
             self.idle_everywhere([A, B])
             self.check("its release leaves the emergency state set: the ad hoc alert is outstanding (G.1)", emergency_state(A) is True)
+            # The call that follows the ad hoc group emergency alert (§17.2.2.1.1 step 10 b) NOTE 1, d) iv)): to the
+            # alert's ad hoc group, with <adhoc-grp-emg-alert-grp-ind>, no list and no criteria; an emergency ad hoc
+            # group call in the emergency state the alert set (step 15, G.20); the server invites the alert's
+            # participants (§17.4.2.2 12) d)): bob and client-c, affiliated to the group of the criteria.
+            alert_group = ((self.alerts(A).get("adhoc") or {}).get("mcptt") or {}).get("group") or ""
+            call = self.cmd(A, "adhoc", "alert-group", timeout=30)
+            invite = self.last_sent(A, "INVITE ", "adhoc-grp-emg-alert-grp-ind") or ""
+            self.check("alice's call following her ad hoc alert names the alert's ad hoc group with <adhoc-grp-emg-alert-grp-ind> true",
+                       alert_group.startswith("sip:") and call["state"] == "established" and call.get("group") == alert_group
+                       and self.mcptt_bool(invite, "adhoc-grp-emg-alert-grp-ind") is True
+                       and re.search(rf"mcptt-request-uri[^>]*>\s*(?:<[^>]*>)?\s*{re.escape(alert_group)}", invite) is not None,
+                       group=alert_group, call=call, invite=invite[-1500:])
+            self.check("it carries no resource list and no criteria (NOTE 6), and is an emergency ad hoc group call (step 15)",
+                       "resource-lists" not in invite and "call-participants-criteria" not in invite
+                       and self.mcptt_bool(invite, "adhoc-emergency-ind") is True and "Resource-Priority:" in invite
+                       and call["priority"] == "emergency" and self.mcptt_bool(invite, "adhoc-alert-ind") is None, call=call)
+            for c in (B, C):
+                try:
+                    got = self.established(c)
+                except Failed:
+                    got = self.call(c) or {}
+                self.check(f"{c}, a participant of the alert, is invited to the alert's ad hoc group call (§17.4.2.2 12) d))",
+                           got.get("type") == "adhoc" and got.get("group") == alert_group and got.get("priority") == "emergency", call=got)
+            self.talk_and_verify(A, [B, C], seconds=2)
+            self.cmd(A, "adhoc-release")
+            self.idle_everywhere([A, B, C])
+            # A receiver of the alert calls its ad hoc group the same way (the group learned in §12.1A.1.3).
+            received = (self.alert_from(B, "alice") or {}).get("group")
+            call = self.cmd(B, "adhoc", "alert-group", timeout=30)
+            invite = self.last_sent(B, "INVITE ", "adhoc-grp-emg-alert-grp-ind") or ""
+            self.check("bob, who received the alert, calls its ad hoc group", received == alert_group and call["state"] == "established"
+                       and call.get("group") == alert_group and self.mcptt_bool(invite, "adhoc-grp-emg-alert-grp-ind") is True,
+                       received=received, call=call)
+            try:
+                got = self.established(A)
+            except Failed:
+                got = self.call(A) or {}
+            self.check("alice is invited to bob's call of her alert's ad hoc group", got.get("type") == "adhoc" and got.get("group") == alert_group, call=got)
+            self.cmd(B, "adhoc-release")
+            self.idle_everywhere([A, B, C])
+            self.check("the emergency state is still set after the calls: the alert is outstanding (G.1)", emergency_state(A) is True)
             self.cmd(A, "adhoc-alert", "cancel")
             got = self.wait("alice's ad hoc alert ended by the receipt (AH-MEA 1)",
                             lambda: adhoc_alert(A) == "AH-MEA 1: no-adhoc-alert" or None, timeout=15)
@@ -3190,6 +3295,75 @@ class Lab:
             self.wait("the ad hoc alert leaves bob's phone", lambda: self.alert_from(B, "alice") is None)
         finally:
             self.cmd(A, "location-position", "clear", ok=False)
+
+    def s93_register_authorisation(self) -> None:
+        """TS 24.379, TS 24.281 and TS 24.282 §7.2.1 with §7.3.2 on a lab made with --fixture-arg=--register-auth
+        (`mcptt.authorise_by_register` for every client): each service is authorised by a REGISTER on the client's
+        registration that carries the service's info body with the access token and the client ID, which the SIP core
+        passes to the service's server in a third-party REGISTER (TS 24.229 §5.4.1.7); no poc-settings PUBLISH carries
+        a token (§7.2.2); the MCPTT and MCVideo service settings go by the PUBLISH of §7.2.3. The servers authorised the
+        users from the third-party REGISTERs. A log-off (the settings removed, then the de-registration) and a log-on
+        authorise by REGISTER again, and a group call reaches everyone."""
+        if "--register-auth" not in (self.meta.get("fixture_args") or []):
+            print("  [SKIP] S93 needs a lab made with --fixture-arg=--register-auth")
+            self.skipped_parts.append("S93 (no --fixture-arg=--register-auth)")
+            return
+        services = [s for s in ("mcptt", "mcdata", "mcvideo") if s in self.status(A)]
+        for c in self.devices:
+            s = self.ready(c)
+            for service in services:
+                self.check(f"{c} {service} authorised by REGISTER", s[service]["authorised"] and s[service].get("by_register") is True,
+                           state=s[service])
+        sent = lambda c: [b for b in self.sip_trace(c).split("----- ") if " send\n" in b.split("\n", 1)[0] + "\n"]
+        for c in self.devices:
+            blocks = sent(c)
+            registers = [b for b in blocks if b.split("\n", 1)[1].startswith("REGISTER ")]
+            ids = {self.call_id_of(b) for b in registers}
+            for service in services:
+                body = [b for b in registers if f"application/vnd.3gpp.{service}-info+xml" in b]
+                self.check(f"{c} sent a REGISTER with the {service}-info: the access token and the client ID (§7.2.1 1), 2))",
+                           bool(body) and f"{service}-access-token" in body[-1] and f"{service}-client-id" in body[-1]
+                           and "poc-settings" not in body[-1], count=len(body), register=(body[-1] if body else "")[:1200])
+            self.check(f"{c}'s REGISTERs are on one registration (one Call-ID)", len(ids) == 1, call_ids=sorted(ids))
+            publishes = [b for b in blocks if b.split("\n", 1)[1].startswith("PUBLISH ") and "poc-settings" in b]
+            self.check(f"{c} sent no poc-settings PUBLISH with an access token (§7.2.2 not used)",
+                       not any("access-token" in b for b in publishes), count=len(publishes))
+            settings = [e for e in self.cmd(c, "events", "400") if "service settings after the authorisation by REGISTER" in e]
+            self.check(f"{c} set the MCPTT and MCVideo service settings by PUBLISH after it (§7.2.3)",
+                       any("MCPTT" in e and e.rstrip().endswith("200") for e in settings)
+                       and ("mcvideo" not in services or any("MCVIDEO" in e and e.rstrip().endswith("200") for e in settings)),
+                       events=settings[-6:])
+        # The servers: each authorised the users from the SIP core's third-party REGISTERs (§7.3.2).
+        # (the events name the public user identity, the To of the third-party REGISTER, §7.3.2 1)).
+        users = lambda events: {e.get("user") for e in events}
+        impu = {c: self.status(c)["user"] for c in self.devices}
+        got = users(self.server_events("service_authorized_by_register"))
+        self.check("the MCPTT server authorised alice, bob and client-c from third-party REGISTERs (§7.3.2)",
+                   set(impu.values()) <= got, users=sorted(u for u in got if u))
+        for service, server, kind in (("mcdata", "mcdata-server", "mcdata_authorised_by_register"),
+                                      ("mcvideo", "mcvideo-server", "service_authorized_by_register")):
+            if service not in services:
+                continue
+            got = users(self.server_events(kind, server))
+            self.check(f"the {service} server authorised the three users from third-party REGISTERs", set(impu.values()) <= got,
+                       users=sorted(u for u in got if u))
+        # Log-off and log-on: by REGISTER again.
+        before = len([e for e in self.server_events("service_authorized_by_register") if e.get("user") == impu[B]])
+        off = self.cmd(B, "log-off", timeout=90)
+        self.check("bob logs off: the settings publications removed, then the de-registration",
+                   off.get("logged_off") is True and off.get("deregistered") == 200
+                   and all(v == 200 for v in (off.get("log_off") or {}).values()) and "mcptt" in (off.get("log_off") or {}), status=
+                   {k: off.get(k) for k in ("logged_off", "log_off", "deregistered")})
+        self.check("bob's services are no longer authorised", not any(off[s]["authorised"] for s in services))
+        self.cmd(B, "log-on")
+        s = self.wait("bob is ready after the log-on", lambda: (s := self.status(B))["phase"] == "ready" and all(
+            s[x]["authorised"] for x in services) and s["mcptt"]["affiliations"].get(GROUP) == "affiliated" and s, timeout=90)
+        self.check("bob is authorised by REGISTER again after the log-on, and affiliated",
+                   all(s[x].get("by_register") is True for x in services), mcptt=s["mcptt"])
+        after = self.wait("the MCPTT server authorises bob again", lambda: (n := len(
+            [e for e in self.server_events("service_authorized_by_register") if e.get("user") == impu[B]])) > before and n, timeout=15)
+        self.check("the MCPTT server authorised bob again from a third-party REGISTER", after > before, before=before, after=after)
+        self.group_call_reaches(A, [B, C])
 
     # The announced private call transfer (TS 24.379 §11.1.8.2.3, §11.1.8.2.2, §11.1.1.2.1.3 5A)): to a user the
     # requester is already in a call with (S90), and with the calls over pre-established sessions (S91). The lab needs
@@ -3499,7 +3673,7 @@ class Lab:
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal}
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.

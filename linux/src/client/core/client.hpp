@@ -751,6 +751,9 @@ class Client {
   // held_ is the transferred user's call with the requester, kept during a transfer (TS 24.379 clause 11.1.8.2.2).
   bool transfer_kept_ = false;
   std::string announced_target_, announced_replaces_, next_call_replaces_;
+  // TS 24.379 clause 11.1.8.2.3 step 3: set while the announced transfer is one by re-INVITE (the roles of the calls
+  // swapped), the <replaces-header-value> of the transfer before it (of the call now held).
+  std::optional<std::string> announced_existing_;
   // TS 24.379 clause 11.1.1.2.1.1 14A) a), 14C) a), a1): the answer mode ("Auto" or "Manual") and the
   // <forwarding-sequence-number> of the latest private call, which a transfer or forwarding of it carries on in its
   // Priv-Answer-Mode and increments; next_priv_answer_mode_ is that Priv-Answer-Mode for the call being placed.
@@ -1408,7 +1411,11 @@ private:
 
   bool location_emergency() const { return emergency_ || imminent_ || mepp_ == 2 || own_alert_initiated_; }
 
-  void location_signal(location::Event event) { location_.signal(event, monotonic_ms()); }
+  void location_signal(location::Event event) {
+    location_.signal(event, monotonic_ms());
+    // TS 24.545 clause 7.4 <initial-log-on>: the log-on to the MCPTT service counts for the SEAL triggers too.
+    if (event == location::Event::InitialLogOn) seal_reporter_.signal(event, monotonic_ms());
+  }
 
   void send_location_report(location::Report report);
   // The location sent with an implicit floor request (core/location.cpp).
@@ -1420,34 +1427,61 @@ private:
 
   void area_notice(const McpttInfo &info);
 
-  // ---- SEAL location management client, core/seal_location.cpp (TS 24.545 V19.4.0 clauses 6.2.2, 6.2.20) ----
+  // ---- SEAL location management client, core/seal_location.cpp (TS 24.545 V19.4.0 clauses 6.2.2 to 6.2.5, 6.2.20) ----
   // Besides the MCPTT location procedures, the client reports its position to the
   // SEAL location management server over HTTP, as that server configures it: it
-  // reads its configuration (clause 6.2.2.2.1) and reports on the periodic trigger
-  // (clause 6.2.2.2.2). While offline (a test aid standing in for a loss of connectivity)
-  // it stores the positions the trigger produces, and when it is back it sends
-  // them in a history location result report (clause 6.2.20.2).
+  // reads its configuration (clause 6.2.2.2.1) and reports when a trigger of its <triggering-criteria> is met and
+  // the minimum-report-interval timer allows it (clauses 6.2.2.1 and 6.2.2.2.2): periodically, on a change of the
+  // serving NR cell or tracking area, on the distance travelled, on entering or leaving an area and on the
+  // configuration's arrival. It answers the server's on-demand requests (clause 6.2.3.1), stops reporting when the
+  // server cancels its triggers (clause 6.2.5.1) and asks for another user's location (clause 6.2.4.1). While
+  // offline (a test aid standing in for a loss of connectivity) it stores the positions its triggers produce, and
+  // when it is back it sends them in a history location result report (clause 6.2.20.2).
 
   //------------------------------------------------------------------------------
-  // TS 24.545 clauses 6.2.2 and 6.2.20: the state of the SEAL location management client.
+  // The long-poll channel on which the requests of the location management server arrive (TS 24.545 clauses 6.2.3.2
+  // and 6.2.5.2), shared with the thread that polls it.
+  struct SealChannel {
+    std::mutex mutex;
+    std::deque<std::string> received;
+    std::string authorization; // the Authorization header field of the next poll
+    std::atomic<bool> running{true}, offline{false};
+  };
+
+  //------------------------------------------------------------------------------
+  // TS 24.545 clauses 6.2.2 to 6.2.5 and 6.2.20: the state of the SEAL location management client.
   struct SealClient {
     seal::Configuration config;
-    bool started = false, offline = false;
+    bool started = false, offline = false, cancelled = false;
     std::vector<seal::Fix> stored;
-    std::uint64_t next = 0;
-    unsigned sent = 0, history_sent = 0, stored_total = 0;
+    unsigned sent = 0, history_sent = 0, stored_total = 0, answered = 0;
     int last_status = 0;
+    std::vector<std::string> last_triggers; // the trigger IDs of the last report sent
+    Json by_trigger = Json::object();       // trigger ID -> reports that named it
+    Json requested = Json::object();        // user -> the answer to "seal request"
+    std::shared_ptr<SealChannel> channel;
   };
 
   SealClient seal_;
-
-  std::optional<seal::Fix> seal_fix() const;
+  // The triggers of the SEAL configuration, followed with the reporter of the MC location reporting: the trigger
+  // criteria of TS 24.545 clause 7.4 mirror those of TS 24.379 annex F.3.3.
+  location::Reporter seal_reporter_;
 
   void seal_status();
 
   void seal_start();
 
+  void seal_open_channel();
+
+  void seal_close_channel();
+
+  void seal_send(const location::Report &report);
+
+  void seal_demand(const std::string &document, std::uint64_t now);
+
   void seal_tick(std::uint64_t now);
+
+  void seal_request(const std::string &target);
 
   void seal_online();
 
@@ -1610,6 +1644,14 @@ private:
   void service_response_received(const McpttInfo &info, const std::string &type);
 
   void announced_transfer(const std::string &target, const std::string &action);
+  // TS 24.379 clause 11.1.8.2.3 step 3: the transfer announced by re-INVITE to the held user.
+  void announce_to_held();
+  // The current and the held call change places; replaces is the new current call's target dialog.
+  void swap_held_call(std::string replaces, const std::string &state);
+
+  // Ends the current call of a transfer (BYE, or REFER "BYE" over the pre-established session), and its held call.
+  void end_transfer_call();
+  void end_held_call(const CallSnapshot &held);
 
   void resume_held();
 
@@ -1628,6 +1670,8 @@ private:
   void private_call_response(const std::string &target, const SipResponse &response);
   // 2xx to a private call request: announced transfer, call-back and emergency state.
   void private_call_answered(const std::string &target, const SipResponse &response);
+  // TS 24.379 clause 11.1.8.2.3 step 2 b): the target's <replaces-header-value> in the 2xx to the announcing call.
+  void announced_target_answered(const std::string &target, const SipResponse &response);
   // 300 for a functional alias: call the selected MCPTT ID.
   void private_call_alias_redirect(const SipResponse &response);
   // 488 with a KMS Redirect Response (TS 33.180 clause 5.2.8.2.5): key the PCK again.
@@ -3169,6 +3213,25 @@ private:
 
   [[nodiscard]] bool duplicate_rtp(std::span<const std::uint8_t> packet, bool multicast);
 
+  // Reordering and loss concealment of the speech received by unicast (media.reorder_ms, default 160; 0: off): how
+  // long a packet that comes ahead of a gap waits for the missing ones, the last packet decoded, and the silence in
+  // place of the lost ones.
+  [[nodiscard]] std::uint64_t unicast_reorder_ms() const;
+  struct DecodedRtp {
+    std::uint32_t ssrc;
+    std::uint16_t sequence;
+    std::uint32_t timestamp;
+  };
+  std::optional<DecodedRtp> last_decoded_rtp_;
+  void conceal_lost_speech(std::span<const std::uint8_t> packet, const std::string &sender, std::uint64_t now);
+
+  // RFC 6263 keepalives of a client behind a NAT (media.nat_keepalive_s, off unless configured), which open and keep
+  // the NAT's bindings of its speech and floor control ports, for a server that latches to them (RFC 4961).
+  std::string keepalive_dialog_;
+  std::uint64_t next_keepalive_ = 0;
+  unsigned keepalives_sent_ = 0;
+  void nat_keepalive_tick(std::uint64_t now);
+
   [[nodiscard]] bool hold_rtp(const Datagram &datagram, bool multicast);
 
   void release_held_rtp(std::uint64_t now, bool all = false);
@@ -3295,6 +3358,8 @@ private:
   // TS 24.379 clause 6.2.4.2 (leave) and, release_for_all, clause 6.2.5.2 with the Reason of clause 17.2.3.2.1 1)
   // (the release of an ad hoc group session for all).
   void pre_session_leave(bool release_for_all = false, const std::string &release_reason = {});
+  // The same REFER "BYE" for the held call of a transfer (TS 24.379 clause 11.1.8.2.1), which was over the session.
+  void pre_session_leave_held(const CallSnapshot &held);
   // TS 24.379 clauses 17.2.2.2.1 and 17.2.5.2.1: an ad hoc group call over the pre-established session (REFER), set
   // up from a list, criteria or an emergency alert's group, or rejoined by its session identity. Returns the call's
   // local identifier ("pre-call-...").

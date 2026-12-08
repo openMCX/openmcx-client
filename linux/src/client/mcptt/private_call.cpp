@@ -264,23 +264,30 @@ void Client::private_call_response(const std::string &target, const SipResponse 
 void Client::private_call_answered(const std::string &target, const SipResponse &response) {
   krr_retries_ = 0;
   remember_session(response.headers);
-  // TS 24.379 clause 11.1.8.2.3 steps 2b to 2d: the target's dialog for the transferred user's call.
-  if (held_ && target == announced_target_) {
-    for (const auto &part : response.parts)
-      if (part.content_type == mcptt_mime) {
-        const auto answer = parse_mcptt_info(part.body);
-        if (const auto value = answer.service.find("replaces-header-value"); value != answer.service.end())
-          announced_replaces_ = value->second;
-      }
-    status_["announced_transfer"] = {{"state", "announcing"},
-                                     {"target", target},
-                                     {"transferred", held_->private_peer},
-                                     {"replaces", !announced_replaces_.empty()}};
-    event("announced_transfer_target_answered", {{"target", target}, {"replaces", announced_replaces_}});
-  }
+  announced_target_answered(target, response); // TS 24.379 clause 11.1.8.2.3 steps 2b to 2d
   // TS 24.379 clause 11.1.5.2.3: a fulfilled call-back removes the target entry.
   if (pccb_target_.contains(target)) pccb_target_.erase(target);
   private_emergency_granted(response); // TS 24.379 clause 6.2.8.3.4
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.3 steps 2 b) to 2 d): the 2xx to the call announcing a transfer, or over the
+// pre-established session the 2xx to its REFER, which the participating function holds until the target's answer and
+// gives its MCPTT-Info (openmcx-server docs/LIMITATIONS.md): the target's dialog (<replaces-header-value>) for the
+// transferred user's call. A 2xx without one leaves a value an earlier 2xx of the same call gave.
+void Client::announced_target_answered(const std::string &target, const SipResponse &response) {
+  if (!held_ || target != announced_target_) return;
+  for (const auto &part : response.parts)
+    if (part.content_type == mcptt_mime) {
+      const auto answer = parse_mcptt_info(part.body);
+      if (const auto value = answer.service.find("replaces-header-value"); value != answer.service.end())
+        announced_replaces_ = value->second;
+    }
+  status_["announced_transfer"] = {{"state", "announcing"},
+                                   {"target", target},
+                                   {"transferred", held_->private_peer},
+                                   {"replaces", !announced_replaces_.empty()}};
+  event("announced_transfer_target_answered", {{"target", target}, {"replaces", announced_replaces_}});
 }
 
 //------------------------------------------------------------------------------

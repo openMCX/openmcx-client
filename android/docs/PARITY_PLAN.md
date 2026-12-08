@@ -15,7 +15,7 @@ State on `android-final` (2026-11-26), all phases merged; the "Status" section b
 
 | Area | Linux | Android | Gap |
 |---|---|---|---|
-| Start-up, registration, reg event, log-off, recovery | yes | yes (Retry-After of a refused authorisation in phase 0) | `authorise_by_register`, P-Access-Network-Info (planned in CONFORMANCE.md) |
+| Start-up, registration, reg event, log-off, recovery | yes | yes (Retry-After of a refused authorisation in phase 0) | P-Access-Network-Info (planned in CONFORMANCE.md) (`authorise_by_register`: done, branch `test/b7-android-sip`) |
 | Service settings (TS 24.379 7.2.3, 7.2.4) | settings-only PUBLISH, settings subscription | the same, MCPTT and MCVideo (phases 1, 7) | none |
 | Affiliation | own groups, `monitor` groups, remote affiliation (9.2.1.2-9.2.1.5), GDD subscription (9.2.1.6), rules based affiliation (9.2.1.7) | the same (phases 1, 6; MCVideo in phase 7) | a received negotiated-mode request is unit-tested only (the servers do not pass it on) |
 | MCPTT private calls | automatic, manual, forced, with and without floor control, first-to-answer | the same | originating protected first-to-answer calls |
@@ -67,7 +67,7 @@ from the group document read for each request, `<associated-group-id>` to a temp
 machines on demand and over the pre-established session with the SIP INFO of §6.2.8.1.13, the functional alias in an FD
 over HTTP, one MIME body sent as it is (§6.4).
 
-Also open outside the phases: P-Access-Network-Info (planned), `authorise_by_register`, MCData data streaming, the
+Also open outside the phases: P-Access-Network-Info (planned), MCData data streaming, the
 per-alias user status subscription and FD over HTTP to an alias.
 
 Server faults found on the Android labs in `mcdpre-800c657` (CONFORMANCE.md "Deviations and limits", TEST_REPORT.md),

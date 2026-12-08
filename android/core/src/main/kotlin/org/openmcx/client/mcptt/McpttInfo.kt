@@ -54,6 +54,11 @@ data class McpttInfo(
      */
     val adhocEmergency: Boolean? = null,
     /**
+     * In `<anyExt>` (annex F.1.3 ao)): <adhoc-grp-emg-alert-grp-ind>, an ad hoc group call that follows an ad hoc group
+     * emergency alert, to the alert's ad hoc group (§17.2.2.1.1 step 10 b) NOTE 1, d) iv)).
+     */
+    val adhocEmergencyAlertGroup: Boolean? = null,
+    /**
      * In `<anyExt>` (TS 24.379 Annex F.1.3), functional aliases (§9A): the alias presented by the caller, the alias
      * called, the call to an alias (§11.1.1.2.1.1 step 14c), and the request type of the alias status subscription
      * (`functional-alias-status-determination`, §9A.2.1.3).
@@ -111,7 +116,7 @@ data class McpttInfo(
             wrapped("mcptt-client-id", clientId, "mcpttString")
             alertReceived?.let { wrapped("alert-ind-rcvd", it.toString(), "mcpttBoolean") }
             if (participantCriteria != null || emergencyAlertArea != null || groupGeoArea != null || adhocAlert != null ||
-                adhocAlertReceived != null || adhocEmergency != null || functionalAlias != null || calledFunctionalAlias != null ||
+                adhocAlertReceived != null || adhocEmergency != null || adhocEmergencyAlertGroup != null || functionalAlias != null || calledFunctionalAlias != null ||
                 callToFunctionalAlias != null || requestType != null || forwardingSequenceNumber != null || releaseReason != null ||
                 preconfiguredGroupId != null || ambientListeningType != null || service.isNotEmpty() ||
                 remotelyInitiatedCallRequest != null || endToEndSecurity != null || forwardingLists != null || emergencyReceived != null) element("anyExt") {
@@ -122,6 +127,7 @@ data class McpttInfo(
                 leaf("adhoc-alert-ind", adhocAlert?.toString())
                 leaf("adhoc-alert-ind-rcvd", adhocAlertReceived?.toString())
                 leaf("adhoc-emergency-ind", adhocEmergency?.toString())
+                leaf("adhoc-grp-emg-alert-grp-ind", adhocEmergencyAlertGroup?.toString())
                 leaf("end-to-end-security", endToEndSecurity?.toString())
                 wrapped("functional-alias-URI", functionalAlias, "mcpttURI")
                 wrapped("called-functional-alias-URI", calledFunctionalAlias, "mcpttURI")
@@ -204,6 +210,7 @@ data class McpttInfo(
                 adhocAlert = flag("adhoc-alert-ind"),
                 adhocAlertReceived = flag("adhoc-alert-ind-rcvd"),
                 adhocEmergency = flag("adhoc-emergency-ind"),
+                adhocEmergencyAlertGroup = flag("adhoc-grp-emg-alert-grp-ind"),
                 functionalAlias = ext("functional-alias-URI"),
                 calledFunctionalAlias = ext("called-functional-alias-URI"),
                 callToFunctionalAlias = flag("call-to-functional-alias-ind"),

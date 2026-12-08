@@ -59,7 +59,7 @@ void Client::report_followup(bool success) {
 
   // TS 24.379 clause 11.1.8.2.2: a failed transfer leaves the transferred user in its call with the requester.
   if (followup.kind == "transfer" && !success && transfer_kept_ && held_) {
-    if (!dialog_.empty()) sip_.bye(dialog_);
+    if (!dialog_.empty()) end_transfer_call();
     resume_call(std::move(*held_));
     held_.reset();
     transfer_kept_ = false;
@@ -434,17 +434,18 @@ void Client::service_response_received(const McpttInfo &info, const std::string 
     // TS 24.379 clause 11.1.8.2.1 (on the response) step 2a: an announced transfer ends the call with the transferred
     // user (unless it has already left it) and, below, the call with the target.
     if (held_) {
-      const auto held = held_->dialog;
+      const auto held = std::move(*held_);
       held_.reset();
-      sip_.bye(held);
+      end_held_call(held);
     }
     announced_target_.clear();
     announced_replaces_.clear();
+    announced_existing_.reset();
     status_["announced_transfer"]["state"] = "completed";
   }
   if (transferred && !dialog_.empty() && call_type_ == "private") {
     event("transferred_call_ended", {{"dialog", dialog_}});
-    sip_.bye(dialog_);
+    end_transfer_call();
   }
 }
 
@@ -453,8 +454,15 @@ void Client::service_response_received(const McpttInfo &info, const std::string 
 //   transfer <target> announced: hold the call (RFC 5359 section 2.1) and call the target
 //   transfer <target> complete:  ask the held user to call the target, replacing our call
 //   transfer <target> cancel:    end the call with the target and resume the held call
+// "transfer <held user> announced" during an announced transfer is step 3, the requesting user already in a call with
+// the target (announce_to_held).
 void Client::announced_transfer(const std::string &target, const std::string &action) {
   require_profile({"allow-call-transfer"});
+  if (action == "announced" && held_ && !transfer_kept_ && !announced_target_.empty() &&
+      target == held_->private_peer) {
+    announce_to_held();
+    return;
+  }
   if (action == "announced") {
     if (held_) throw std::runtime_error("an announced transfer is already in progress");
     if (call_type_ != "private" || private_peer_.empty() || status_.value("call_state", "") != "active" || !remote_)
@@ -491,12 +499,18 @@ void Client::announced_transfer(const std::string &target, const std::string &ac
     return;
   }
   if (!held_ || target != announced_target_) throw std::runtime_error("no announced transfer to that target");
+  if (action == "cancel" && announced_existing_) {
+    // Step 3 has no cancel of its own: the call with the target was established before this announcement and is not
+    // ended (step 2 e) ends only the call step 2 a) placed). The announcement is withdrawn: the roles swap back.
+    swap_held_call(std::move(*announced_existing_), "cancelled");
+    return;
+  }
   if (action == "cancel") {
     resume_held();
     return;
   }
   // TS 24.379 clause 11.1.8.2.3 step 2d: without a <replaces-header-value> the call with the target ends first.
-  if (announced_replaces_.empty() && !dialog_.empty()) sip_.bye(dialog_);
+  if (announced_replaces_.empty() && !dialog_.empty()) end_transfer_call();
   McpttInfo info;
   info.called_party = target;
   info.call_to_functional_alias = false;
@@ -507,19 +521,153 @@ void Client::announced_transfer(const std::string &target, const std::string &ac
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.3 step 3, the requesting user already in a call with the target: during an announced
+// transfer of the held user to the user of the current call, the transfer of the current call's user to the held
+// user (this client's only other call). Step 1: the current call put on hold (RFC 5359 section 2.1, as for step 2).
+// Step 3 a), b): a re-INVITE in the held call (in the session's dialog for a call over the pre-established session,
+// call_reinvite_dialog) with <transfer-announced-ind> "true" (i)) and the media as currently established, on hold
+// (ii)). Step 3 c): the <replaces-header-value> of its 200 (OK) goes to the transfer request ("transfer <held user>
+// complete", clause 11.1.8.2.1), the roles of the two calls swapped. Step 3 d): without one, or with the re-INVITE
+// refused, the failure is indicated and the rest skipped: the current call taken off hold, the announced transfer
+// before it as it was.
+void Client::announce_to_held() {
+  if (status_.value("call_state", "") != "active" || call_type_ != "private" || !remote_)
+    throw std::runtime_error("an announced transfer requires an active private call");
+  auto media = call_reinvite_offer();
+  media.direction = "sendonly";
+  McpttInfo hold;
+  hold.session_type = "private";
+  sip_.reinvite(call_reinvite_dialog(), media, info_parts(hold), [this, dialog = dialog_](const SipResponse &response) {
+    if (response.status_code < 200) return;
+    if (response.status_code >= 300 || dialog != dialog_ || !held_) {
+      failure("hold for announced transfer: " + std::to_string(response.status_code));
+      return;
+    }
+    schedule([this, dialog] {
+      if (dialog != dialog_ || !held_) return;
+      const auto previous_replaces = announced_replaces_;
+      auto current = suspend_call();
+      resume_call(std::move(*held_));
+      held_ = std::move(current);
+      event("private_call_held", {{"dialog", dialog}, {"transferred", held_->private_peer}});
+      status_["announced_transfer"] = {{"state", "announcing-reinvite"},
+                                       {"target", private_peer_},
+                                       {"transferred", held_->private_peer},
+                                       {"existing", true}};
+      auto offer = call_reinvite_offer();
+      offer.direction = "sendonly";
+      McpttInfo announce;
+      announce.session_type = "private";
+      announce.service = {{"transfer-announced-ind", "true"}};
+      const auto announced = dialog_;
+      const auto fail = [this, previous_replaces](const std::string &why) {
+        failure("announced transfer by re-INVITE: " + why);
+        swap_held_call(previous_replaces, "failed");
+        event("announced_transfer_failed", {{"reason", why}});
+      };
+      try {
+        sip_.reinvite(call_reinvite_dialog(), offer, info_parts(announce),
+                      [this, announced, previous_replaces, fail](const SipResponse &answer) {
+                        if (answer.status_code < 200) return;
+                        schedule([this, announced, previous_replaces, fail, answer] {
+                          if (announced != dialog_ || !held_) return; // a call gone meanwhile (call_media.cpp)
+                          if (answer.status_code >= 300) {
+                            fail(std::to_string(answer.status_code));
+                            return;
+                          }
+                          std::string replaces;
+                          for (const auto &part : answer.parts)
+                            if (part.content_type == mcptt_mime)
+                              if (const auto info = parse_mcptt_info(part.body);
+                                  info.service.contains("replaces-header-value"))
+                                replaces = info.service.at("replaces-header-value");
+                          if (replaces.empty()) {
+                            fail("no <replaces-header-value> in the 200 (OK)");
+                            return;
+                          }
+                          announced_target_ = private_peer_;
+                          announced_replaces_ = replaces;
+                          announced_existing_ = previous_replaces;
+                          status_["announced_transfer"] = {{"state", "announcing"},
+                                                           {"target", announced_target_},
+                                                           {"transferred", held_->private_peer},
+                                                           {"replaces", true},
+                                                           {"existing", true}};
+                          event("announced_transfer_target_answered",
+                                {{"target", announced_target_}, {"replaces", replaces}, {"existing", true}});
+                        });
+                      });
+      } catch (const std::exception &error) {
+        fail(error.what());
+      }
+    });
+  });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.3 step 3: the current call and the held one change places again (a failed or withdrawn
+// announcement by re-INVITE): the current call stays on hold, the held one is taken off hold (RFC 5359 section 2.1)
+// and is again the announcing call of the transfer before, whose target's dialog was replaces.
+void Client::swap_held_call(std::string replaces, const std::string &state) {
+  if (!held_) return;
+  auto current = suspend_call();
+  resume_call(std::move(*held_));
+  held_ = std::move(current);
+  announced_target_ = private_peer_;
+  announced_replaces_ = std::move(replaces);
+  announced_existing_.reset();
+  status_["announced_transfer"] = {{"state", "announcing"},
+                                   {"target", announced_target_},
+                                   {"transferred", held_->private_peer},
+                                   {"replaces", !announced_replaces_.empty()},
+                                   {"reinvite", state}};
+  local_.direction = "sendrecv";
+  McpttInfo resume;
+  resume.session_type = "private";
+  sip_.reinvite(call_reinvite_dialog(), call_reinvite_offer(), info_parts(resume));
+  event("private_call_resumed", {{"dialog", dialog_}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 11.1.8.2.1 (on the response, steps 2 and 2 a)) and 11.1.8.2.3 steps 2 d) and 2 e): the current
+// call of a transfer is ended as clause 11.1.3 has it: by BYE (clause 11.1.3.1.1.1), or over the pre-established
+// session by REFER "BYE" (clauses 11.1.3.1.2.1 and 6.2.5.2), the call having no dialog of its own.
+void Client::end_transfer_call() {
+  if (!call_over_pre_session()) {
+    sip_.bye(dialog_);
+    return;
+  }
+  talking_ = requesting_ = live_talk_ = false;
+  transmit_.clear();
+  transmit_offset_ = 0;
+  floor_timers_ = participant_timers();
+  pre_session_leave();
+}
+
+//------------------------------------------------------------------------------
+// The same for the held call of a transfer, no longer in held_.
+void Client::end_held_call(const CallSnapshot &held) {
+  if (held.dialog.starts_with("pre-call-"))
+    pre_session_leave_held(held);
+  else
+    sip_.bye(held.dialog);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 11.1.8.2.3: the announced transfer is cancelled: leave the call with the target and take the held
 // call off hold (RFC 5359 section 2.1).
 void Client::resume_held() {
   if (!held_) return;
   if (!dialog_.empty()) {
     const auto current = dialog_;
-    sip_.bye(current);
+    end_transfer_call();
     call_state(current, SipCallState::disconnected, 200);
   }
   resume_call(std::move(*held_));
   held_.reset();
   announced_target_.clear();
   announced_replaces_.clear();
+  announced_existing_.reset();
   status_["announced_transfer"]["state"] = "cancelled";
   local_.direction = "sendrecv";
   McpttInfo resume;

@@ -94,6 +94,16 @@ UNITS = [
     # The reg event package, implicit floor, service settings, monitoring, group dynamic data and ad hoc criteria.
     unit("registration", ["mcptt", "mcdata", "default"], ["--monitor-group"], keys("S", 1, (20, 22), 24, 28),
          also=["S1"]),
+    # The service authorisation by REGISTER (TS 24.379, TS 24.281 and TS 24.282 clause 7.2.1; the SIP core's third-party
+    # REGISTER, clause 7.3.2): the fixture's --register-auth sets mcptt.authorise_by_register for every client. The
+    # calls and the SDS run again on services authorised that way.
+    unit("register-auth", ["mcptt", "mcdata", "mcvideo"], ["--mcvideo", "--monitor-group", "--fixture-arg=--register-auth"],
+         ["S1", "S93", "S2", "S4", "S6", "V6"], also=["S1", "S2", "S4", "S6", "V6"]),
+    # The same under XML confidentiality and integrity protection: the info body of each REGISTER encrypted and signed
+    # under the service's CSK, uploaded in that REGISTER (TS 24.379 clause 7.2.1 with protection, TS 33.180 clause 9.2.1.3).
+    unit("register-auth-prot", ["mcptt", "mcdata", "mcvideo"],
+         ["--mcvideo", "--monitor-group", "--protected", "--xml-protection", "--integrity-protection",
+          "--fixture-arg=--register-auth"], ["S1", "S93", "S4", "S6"], also=["S1", "S93", "S4", "S6"]),
     # Negotiated-mode remote affiliation (TS 24.379 clause 9.2.1.4) needs the fixture's rights; with them S23 has
     # 17 checks (12 without). S19's third-party deregistration runs here too.
     unit("remote-affiliation", ["mcptt", "mcvideo", "affiliation"],

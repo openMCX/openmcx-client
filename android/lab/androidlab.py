@@ -138,7 +138,10 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                   **({"floor_priority": int(mcptt["maximum_floor_priority"])} if "maximum_floor_priority" in mcptt else {}),
                   # TS 24.379 clause 17.1 (TS 33.180 clause 5.7): the preconfigured groups of end-to-end protected ad hoc
                   # calls, as the reference client has them (the fixture's --protected --adhoc).
-                  **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])} if mcptt.get("adhoc_security_groups") else {})},
+                  **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])} if mcptt.get("adhoc_security_groups") else {}),
+                  # TS 24.379 clause 7.2.1: the services authorised by REGISTER, as the reference client is set (the
+                  # fixture's --register-auth, --fixture-arg=--register-auth).
+                  **({"authorise_by_register": True} if mcptt.get("authorise_by_register") else {})},
         "media": {"port_range": [20000, 20400], "amr_wb_mode": 2},
     }
     if mcdata:

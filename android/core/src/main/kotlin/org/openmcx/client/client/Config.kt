@@ -141,6 +141,17 @@ data class ClientConfig(
          * (§17.2.2.1.1 2xx step 3, §17.2.2.1.2 step 7) is keyed at once. Another group named is subscribed to then.
          */
         val adhocSecurityGroups: List<String> = emptyList(),
+        /**
+         * TS 24.379, TS 24.281 and TS 24.282 §7.2.1: authorise the services in a REGISTER, which the SIP core passes to
+         * the servers in a third-party REGISTER (§7.3.2), not by PUBLISH (§7.2.2) (`authorise_by_register`, off by
+         * default, as the Linux client's `mcptt.authorise_by_register`; for every service, as there).
+         */
+        val authoriseByRegister: Boolean = false,
+        /**
+         * TS 24.379 §10.1.3.2: subscribe to the conference event package of each group call once it is set up ("may")
+         * (`conference_auto_subscribe`, on by default, as the Linux client's `mcptt.conference_auto_subscribe`).
+         */
+        val conferenceAutoSubscribe: Boolean = true,
     )
 
     data class Mcdata(
@@ -284,7 +295,8 @@ data class ClientConfig(
                         it.optStr("gms_subscription_psi")?.also(::sipUri), it.optStr("ue_id"),
                         it.flag("implicit_floor_request"), it.flag("offer_granted"),
                         (it["floor_priority"] as? JsonPrimitive)?.intOrNull?.takeIf { p -> p in 0..255 },
-                        it.strings("adhoc_security_groups").onEach(::sipUri))
+                        it.strings("adhoc_security_groups").onEach(::sipUri), it.flag("authorise_by_register"),
+                        it.bool("conference_auto_subscribe", true))
                 },
                 mcdata = (root["mcdata"] as? JsonObject)?.let {
                     Mcdata(it.str("user_id"), it.str("psi"), it.strings("groups"), it.int("max_payload_size_sds_cplane_bytes", 1000),

@@ -984,6 +984,7 @@ void Client::audio_packet(const Datagram &datagram, bool multicast) {
     status_["received_packets"] = status_["received_packets"].get<unsigned>() + 1;
     return;
   }
+  conceal_lost_speech(datagram.bytes, sender, monotonic_ms()); // media.reorder_ms: silence for the frames lost
   auto pcm = codec_.decode(unpack_amr_wb(rtp.payload, local_.octet_aligned));
   capture_speech(pcm, receive_ssrc_, sender, monotonic_ms()); // media.speech_dir: for an agent
   deliver_received_audio(pcm);

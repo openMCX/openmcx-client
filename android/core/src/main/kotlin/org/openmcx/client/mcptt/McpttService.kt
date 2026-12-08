@@ -184,6 +184,18 @@ class Call internal constructor(
     @Volatile var transferReplaces: String? = null
     /** RFC 5359 §2.1: this user put the call on hold (a re-INVITE offering "sendonly"), for an announced transfer (§11.1.8.2.3 1)). */
     @Volatile var held: Boolean = false
+    /**
+     * A group call's participants, MCPTT ID to endpoint status, from the conference event package (TS 24.379 §10.1.3.2,
+     * RFC 4575; [McpttConference]); the version of the last notification applied (§4.6), the notifications applied.
+     */
+    @Volatile var participants: Map<String, String> = emptyMap()
+    @Volatile var conferenceVersion: Long? = null
+    @Volatile var conferenceNotifications: Int = 0
+    /** The conference subscription: its Call-ID (a NOTIFY may beat its 2xx) and, once answered, its dialog. */
+    @Volatile internal var conferenceCallId: String? = null
+    @Volatile internal var conference: Dialog? = null
+    /** The conference subscription is held (its 2xx in). */
+    val conferenceSubscribed: Boolean get() = conference != null
 }
 
 /**
@@ -277,6 +289,23 @@ class McpttService(
 
     /** The pre-established session (TS 24.379 §8): calls go over it while it is usable (McpttPreSession.kt). */
     val preSession = McpttPreSession(this)
+
+    /** The conference event package subscriptions of the group calls (TS 24.379 §10.1.3.2, McpttConference.kt). */
+    internal val conference = McpttConference(this)
+
+    /** §10.1.3.2 at the user's request: subscribe to the conference event package of [call] (or [fetch] its state once). */
+    suspend fun subscribeConference(call: Call? = active, fetch: Boolean = false): Int {
+        call ?: throw CallError("no call")
+        if (!ConferenceRules.groupSession(call.type, call.broadcast)) throw CallError("the conference event package is for group calls that are not broadcast (§10.1.3.2)")
+        return conference.subscribe(call, fetch)
+    }
+
+    /** §10.1.3.2 ("When needed the MCPTT client shall terminate the subscription"): end [call]'s conference subscription. */
+    suspend fun unsubscribeConference(call: Call? = active): Int {
+        call ?: throw CallError("no call")
+        if (call.conference == null) throw CallError("no conference event subscription")
+        return conference.end(call) ?: 0
+    }
 
     /**
      * The annex G group states (TS 24.379 G.3 to G.8: MEG, MEGC, MIG, MIGC) this client's group calls move; the app
@@ -600,14 +629,34 @@ class McpttService(
      * Ad hoc group call (TS 24.379 §17.2.2.1.1): the participants are chosen here (step 11), or the criteria the
      * server determines them by (step 12, <call-participants-criterias>); [broadcast] makes it a broadcast ad hoc group
      * call (step 9). [priority] "emergency" or "imminent": an MCPTT emergency (§6.2.8.1.21) or imminent peril
-     * (§6.2.8.1.25) ad hoc group call, authorised by the user profile (§6.2.8.1.24).
+     * (§6.2.8.1.25) ad hoc group call, authorised by the user profile (§6.2.8.1.24). [alertGroup]: the call follows the
+     * ad hoc group emergency alert of that ad hoc group ([alertGroupCall]).
      */
-    suspend fun adhocCall(participants: List<String>, criteria: String? = null, broadcast: Boolean = false, priority: String = "normal"): Call {
+    suspend fun adhocCall(participants: List<String>, criteria: String? = null, broadcast: Boolean = false, priority: String = "normal",
+                          alertGroup: String? = null): Call {
+        if (alertGroup != null) return alertGroupCall(alertGroup, priority)
         if (participants.isEmpty() == (criteria == null)) throw CallError("an ad hoc call names its participants or the criteria for them")
         requireAdhocSupport()
         client.profile?.let { if (!AdhocRules.priorityAuthorised(priority, it::allows)) throw CallError("the user profile does not allow $priority ad hoc group calls") }
         return originate(CallType.ADHOC, null, null, participants, null, criteria = criteria?.let(GroupCallRules::adhocCriteria),
             broadcast = broadcast, priority = adhocPriority(priority))
+    }
+
+    /**
+     * §17.2.2.1.1 for "the call setup request follows an emergency alert for an adhoc group" (as the Linux client's
+     * `adhoc alert-group`): step 10 b) <mcptt-request-uri> the ad hoc group learned in the ad hoc group emergency alert
+     * procedures ([group]: this user's own alert's, §12.1A.1.1 2xx, or a received alert's, §12.1A.1.3), d) iv)
+     * <adhoc-grp-emg-alert-grp-ind> "true", no resource list and no criteria (steps 11, 12, NOTE 6): the server invites
+     * the alert's participants (§17.4.2.2 step 12 d)), or joins the user to the ongoing session of that group (step 7B).
+     * Step 15: the MCPTT emergency state the alert set (§12.1A.1.1 6), G.20 "AH-MEA 2", "AH-MEA 3") makes it an emergency
+     * ad hoc group call (§6.2.8.1.21: <adhoc-emergency-ind>, Resource-Priority, "MEAGC 2", "MEAG 4"), when authorised.
+     * This is the alert's emergency group call of annex G.20 (see docs/CONFORMANCE.md). On demand only: the REFER of
+     * §17.2.2.2.1 step 9 over the pre-established session is not made.
+     */
+    private suspend fun alertGroupCall(group: String, priority: String): Call {
+        requireAdhocSupport()
+        client.profile?.let { if (!AdhocRules.priorityAuthorised(priority, it::allows)) throw CallError("the user profile does not allow $priority ad hoc group calls") }
+        return originate(CallType.ADHOC, null, group, emptyList(), null, priority = adhocPriority(priority), alertGroup = true)
     }
 
     /**
@@ -690,7 +739,7 @@ class McpttService(
                                   calledAlias: String? = null, implicit: Implicit? = null, broadcast: Boolean = false,
                                   firstToAnswer: Boolean = false, criteria: String? = null, requestUriOverride: String? = null,
                                   extra: ServiceCall? = null, ambientType: String? = null, rejoined: Call? = null,
-                                  privateAlert: Boolean = false): Call {
+                                  privateAlert: Boolean = false, alertGroup: Boolean = false): Call {
         if (active != null && extra?.alongside != true) throw CallError("already in a call")
         // TS 23.379 §10.14.3.3: a call request of the listened-to user ends a hidden ambient listening call; the server
         // releases it before setting up the new call.
@@ -739,7 +788,7 @@ class McpttService(
         // §11.1.8.2.2 5); the announcing call, §11.1.8.2.3 2) a)) and one that replaces a call (§11.1.1.2.2.1 8) b1))
         // go over it too when the other call does not hold it, as the Linux client.
         // An emergency private call with its alert carries the alert's location body: on demand.
-        val overPre = preSession.usable && !privateAlert && if (type == CallType.ADHOC) true
+        val overPre = preSession.usable && !privateAlert && !alertGroup && if (type == CallType.ADHOC) true
             else requestUriOverride == null && pck == null && gmk == null && !protectedMedia && !toAlias
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
@@ -839,6 +888,8 @@ class McpttService(
                 associatedGroupId = associated, participantCriteria = criteria,
                 // §17.2.2.1.1 step 10 c) iii): end-to-end security for a protected ad hoc call (a rejoin too, §17.2.5.1.1).
                 endToEndSecurity = if (type == CallType.ADHOC) AdhocSecurity.requested(adhocProtected) else null,
+                // §17.2.2.1.1 step 10 d) iv): the call follows an ad hoc group emergency alert.
+                adhocEmergencyAlertGroup = if (alertGroup) true else null,
                 functionalAlias = presented, callToFunctionalAlias = if (toAlias) true else null, calledFunctionalAlias = calledAlias,
                 forwardingSequenceNumber = sequence, forwardingLists = extra?.forwardingLists), priority)
                 .let { if (alertLocation != null) it.copy(alert = true) else it }
@@ -980,6 +1031,8 @@ class McpttService(
             if (call.sessionExpires > 0 && refresher != "uas") startRefresh(call)
             event("call ${call.id}: established${call.groupId?.let { " on $it" } ?: ""}")
             changed(call)
+            // §10.1.1.2.1.1, §10.1.2.2.1.1 (2xx), §17.2.2.1.1 2xx step 5: "may subscribe to the conference event package".
+            conference.auto(call)
             return call
         } catch (e: Exception) {
             extra?.outcome?.complete(false)
@@ -1078,6 +1131,8 @@ class McpttService(
             keyNotify(group, tx)
             return true
         }
+        // §10.1.3.2: the notifications of a conference event subscription.
+        if (conference.handle(tx, _calls.value + history)) return true
         val call = _calls.value.firstOrNull { it.dialog?.callId == request.callId || it.invite?.callId == request.callId }
         when (request.method) {
             "INVITE" -> if (call == null) incoming(tx) else reinvite(call, tx)
@@ -1350,6 +1405,8 @@ class McpttService(
         startRefresh(call) // we are the refresher (§6.2.3.1.1 step 5)
         event("call ${call.id}: answered" + if (handed != null) " with the replaced pre-established session's media" else "")
         changed(call)
+        // §10.1.3.1: "The MCPTT client may subscribe to the conference event package at any time in a group session".
+        conference.auto(call)
         return handed != null
     }
 
@@ -1830,6 +1887,7 @@ class McpttService(
         moveAdhoc(call, "released (§6.2.8.1.27)") { AdhocPriorityTransitions.released(it, call.adhocRelease) }
         call.refresher?.cancel()
         runCatching { call.media?.stop() }
+        conference.released(call)
         _calls.value = _calls.value - call
         history += call
         while (history.size > 20) history.removeAt(0)

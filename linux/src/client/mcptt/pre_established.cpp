@@ -541,6 +541,8 @@ std::string Client::pre_session_refer_call(const std::vector<std::string> &targe
                  // TS 24.380 clause 9.2.2.3.5: 'U: Pre-established session in use'; the Connect follows.
                  pre_session_->control->call_refer_accepted();
                  event("pre_session_refer_accepted", {{"status", response.status_code}});
+                 // TS 24.379 clause 11.1.8.2.3 step 2 b): a call announcing a transfer over the session.
+                 if (!called.empty()) announced_target_answered(called, response);
                } else if (response.status_code >= 300) {
                  status_["last_call_failure"] = {{"status", response.status_code},
                                                  {"warning", std::string(get_header(response.headers, "Warning"))}};
@@ -654,6 +656,26 @@ void Client::pre_session_leave(bool release_for_all, const std::string &release_
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.1 (on the response, step 2 a)) with clauses 11.1.3.1.2.1 and 6.2.5.2: the held call of an
+// announced transfer, which went over the session (held in the session's dialog, clause 11.1.8.2.3 step 1), is left
+// by the REFER "BYE" naming its MCPTT session identity, as pre_session_leave does for the current call. On its 2xx:
+// 'U: Pre-established session not in use' (TS 24.380 clause 9.2.2.4.6).
+void Client::pre_session_leave_held(const CallSnapshot &held) {
+  if (!pre_session_ || held.session_uri.empty()) return;
+  const auto ids = sip_.dialog_identifiers(pre_session_->dialog);
+  if (!ids) return;
+  auto headers = pre_established_refer_headers(bye_refer_to(held.session_uri), *ids);
+  headers.push_back(
+      {"To", "<" + cfg_.at("mcptt").value("pre_established_uri", service() + ";mcptt-pre-established") + ">"});
+  sip_.refer(pre_session_->uri, {}, headers, [this, call = held.dialog](const SipResponse &response) {
+    if (response.status_code < 200) return;
+    if (pre_session_) pre_session_->control->leave_refer_accepted();
+    event("pre_session_call_left", {{"status", response.status_code}, {"release_for_all", false}, {"held", call}});
+    pre_session_status();
+  });
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clauses 8.3 and 13.3.3: an Acknowledge on the session's control channel, protected as this client's
 // floor control is.
 void Client::pre_session_send(const PreEstablishedMessage &message) {
@@ -736,8 +758,12 @@ void Client::pre_session_message(const PreEstablishedMessage &message) {
     if (call_over_pre_session() && (status_.value("call_state", "") == "calling" || own_setup_hidden_) && followup_ &&
         followup_->placed)
       report_followup(false);
-    // A copy: call_state takes a view, and ending the call clears dialog_.
-    if (call_over_pre_session()) call_state(std::string(dialog_), SipCallState::disconnected, 200);
+    // A copy: call_state takes a view, and ending the call clears dialog_. Without a current call over the session,
+    // the held call of a transfer that went over it (TS 24.379 clauses 11.1.8.2.2 and 11.1.8.2.3) is the one ended.
+    if (call_over_pre_session())
+      call_state(std::string(dialog_), SipCallState::disconnected, 200);
+    else if (held_ && held_->dialog.starts_with("pre-call-"))
+      call_state(std::string(held_->dialog), SipCallState::disconnected, 200);
   }
   pre_session_status();
 }

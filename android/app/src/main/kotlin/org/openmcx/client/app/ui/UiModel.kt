@@ -500,7 +500,9 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         val self = client.config.mcptt?.userId
         val members = when (call.type) {
             CallType.PRIVATE -> listOfNotNull(self, call.peer)
-            else -> call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList()
+            // TS 24.379 §10.1.3.2 2): who takes part in the group session, once the conference event package told it;
+            // the group's members until then.
+            else -> call.participants.keys.toList().ifEmpty { call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList() }
         }
         // The role first when a functional alias is involved (TS 24.379 §9A): "Call to <role>", "<role> (<caller>)", "as <role>".
         val shown = if (call.type == CallType.PRIVATE) CallDisplay.privateCall(call.outgoing, call.peer, call.callingAlias, call.calledAlias)

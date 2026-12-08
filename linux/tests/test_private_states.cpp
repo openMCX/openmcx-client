@@ -650,6 +650,189 @@ void test_private_call_reinvite_transfer() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.3, the requesting side. Step 2: the call with bob held (step 1, RFC 5359 section 2.1),
+// carol called with <transfer-announced-ind> (a)), her dialog from the 200 (OK) (b)). Step 3, "If the requesting MCPTT
+// user already has a call to the target MCPTT user established": the transfer of carol to bob, this client's held
+// call: the call with carol held (step 1), "a) shall generate a SIP re-INVITE request [...] i) shall include a
+// <transfer-announced-ind> element [...] set to a value of "true": and ii) shall include an SDP offer with the media
+// parameters as currently established"; "c) if present in the the 200 (OK) response [...], shall provide the content
+// of the <replaces-header-value> element [...] to the procedure in clause 11.1.8.2.1"; "d) if no
+// <replaces-header-value> element was received [...], should indicate to the requesting MCPTT user failure of
+// invoking the private call transfer request and shall not continue with the rest of the steps". Over the
+// pre-established session (clause 11.1.1.2.2) step 2 b)'s value comes in the REFER's 2xx.
+void test_announced_transfer_existing() {
+  const auto service_of = [](const mcx::fake_sip::Sent *sent) {
+    McpttInfo info;
+    if (sent)
+      for (const auto &part : sent->parts)
+        if (part.content_type == mcptt_mime) info = mcx::parse_mcptt_info(part.body);
+    return info;
+  };
+  const auto answer_with = [](const char *method, const std::string &replaces) {
+    McpttInfo info;
+    if (!replaces.empty()) info.service["replaces-header-value"] = replaces;
+    return harness::answer_last(method, harness::response(200, {}, replaces.empty() ? "" : mcx::mcptt_info_xml(info)));
+  };
+  // Step 2 to carol, then step 3 to bob; true once the re-INVITE in bob's call was sent.
+  const auto announcing = [&](Client &c) {
+    in_private_call(c, 1, 1, 1);
+    c.private_service_command("transfer " + carol + " announced");
+    answer_with("re-INVITE", {});
+    run_jobs(c);
+    check(c.held_ && c.held_->private_peer == bob && c.dialog_ != "private-dialog",
+          "TS 24.379 11.1.8.2.3 1), 2) a): bob's call held, carol called");
+    answer_with("INVITE", "carol-call;carol-from;carol-to");
+    check(c.announced_replaces_ == "carol-call;carol-from;carol-to",
+          "TS 24.379 11.1.8.2.3 2) b): carol's dialog from the 200 (OK)");
+    const auto carol_call = c.dialog_;
+    c.remote_ = server_media(c);
+    c.status_["call_state"] = "active";
+    const auto reinvites = mcx::fake_sip::count("re-INVITE");
+    c.private_service_command("transfer " + bob + " announced");
+    const auto *hold = mcx::fake_sip::last("re-INVITE");
+    check(mcx::fake_sip::count("re-INVITE") == reinvites + 1 && hold->dialog == carol_call && hold->media &&
+              hold->media->direction == "sendonly",
+          "TS 24.379 11.1.8.2.3 1): the call with carol, the new transferred user, put on hold");
+    answer_with("re-INVITE", {});
+    run_jobs(c);
+    const auto *announce = mcx::fake_sip::last("re-INVITE");
+    const auto info = service_of(announce);
+    check(mcx::fake_sip::count("re-INVITE") == reinvites + 2 && announce->dialog == "private-dialog" &&
+              info.service.contains("transfer-announced-ind") && info.service.at("transfer-announced-ind") == "true" &&
+              announce->media && announce->media->direction == "sendonly" &&
+              announce->media->audio_port == c.local_.audio_port,
+          "TS 24.379 11.1.8.2.3 3) a) i), ii), b): a re-INVITE in bob's call, <transfer-announced-ind> true, the media "
+          "as established (held)");
+    return carol_call;
+  };
+  {
+    auto c = authorised_client();
+    const auto carol_call = announcing(*c);
+    answer_with("re-INVITE", "private-dialog;bob-from;bob-to");
+    run_jobs(*c);
+    check(c->dialog_ == "private-dialog" && c->held_ && c->held_->dialog == carol_call &&
+              c->announced_target_ == bob && c->announced_replaces_ == "private-dialog;bob-from;bob-to" &&
+              c->status_["announced_transfer"].value("existing", false),
+          "TS 24.379 11.1.8.2.3 3) c): bob's dialog for the transfer of carol, the held call");
+    c->private_service_command("transfer " + bob + " complete");
+    const auto *message = mcx::fake_sip::last("MESSAGE");
+    check(message && message->body.find("transfer-private-call-request") != std::string::npos &&
+              message->body.find("<replaces-header-value>private-dialog;bob-from;bob-to</replaces-header-value>") !=
+                  std::string::npos &&
+              message->body.find("<mcptt-called-party-id type=\"Normal\"><mcpttURI>" + bob) != std::string::npos &&
+              message->body.find("<entry uri=\"" + carol + "\"/>") != std::string::npos,
+          "TS 24.379 11.1.8.2.3 3) c), 11.1.8.2.1 3) d) ii) C): the transfer request to carol names bob and his dialog");
+    harness::answer_last("MESSAGE", harness::response(200));
+    const auto byes = mcx::fake_sip::count("BYE");
+    c->service_message(
+        service_info(carol, {{"response-type", "transfer-private-call-response"}, {"transfer-call-outcome", "success"}}));
+    check(mcx::fake_sip::count("BYE") == byes + 2 && !c->held_ && c->announced_target_.empty() &&
+              !c->announced_existing_,
+          "TS 24.379 11.1.8.2.1 2), 2) a): the transfer done: both calls ended");
+  }
+  {
+    // 3) d): no <replaces-header-value>: the failure indicated, carol's call taken off hold, the transfer before kept.
+    auto c = authorised_client();
+    const auto carol_call = announcing(*c);
+    answer_with("re-INVITE", {});
+    run_jobs(*c);
+    const auto *resume = mcx::fake_sip::last("re-INVITE");
+    check(c->dialog_ == carol_call && c->held_ && c->held_->dialog == "private-dialog" &&
+              c->announced_target_ == carol && c->announced_replaces_ == "carol-call;carol-from;carol-to" &&
+              resume->dialog == carol_call && resume->media && resume->media->direction == "sendrecv",
+          "TS 24.379 11.1.8.2.3 3) d): no <replaces-header-value>: failure, carol's call resumed, the transfer of bob "
+          "to carol as before");
+  }
+  {
+    // A refused re-INVITE, the same.
+    auto c = authorised_client();
+    const auto carol_call = announcing(*c);
+    harness::answer_last("re-INVITE", harness::response(488));
+    run_jobs(*c);
+    check(c->dialog_ == carol_call && c->held_ && c->held_->dialog == "private-dialog" && c->announced_target_ == carol,
+          "TS 24.379 11.1.8.2.3 3) d): the re-INVITE refused: carol's call resumed");
+  }
+  {
+    // Cancelled: no call ended (the call with bob is not one step 2 a) placed), the roles swapped back.
+    auto c = authorised_client();
+    const auto carol_call = announcing(*c);
+    answer_with("re-INVITE", "private-dialog;bob-from;bob-to");
+    run_jobs(*c);
+    const auto byes = mcx::fake_sip::count("BYE");
+    c->private_service_command("transfer " + bob + " cancel");
+    check(mcx::fake_sip::count("BYE") == byes && c->dialog_ == carol_call && c->held_ &&
+              c->held_->dialog == "private-dialog" && c->announced_target_ == carol &&
+              c->announced_replaces_ == "carol-call;carol-from;carol-to" && !c->announced_existing_,
+          "TS 24.379 11.1.8.2.3 3): the announcement withdrawn, no call ended, the transfer of bob to carol as before");
+  }
+  {
+    // Step 2 b) over the pre-established session: the target's dialog in the REFER's 2xx.
+    auto c = authorised_client();
+    with_pre_session(*c);
+    in_private_call(*c, 1, 1, 1);
+    c->private_service_command("transfer " + carol + " announced");
+    answer_with("re-INVITE", {});
+    run_jobs(*c);
+    check(c->call_over_pre_session() && c->held_, "TS 24.379 11.1.8.2.3 2) a): carol called over the session (REFER)");
+    answer_with("REFER", "carol-call;carol-from;carol-to");
+    check(c->announced_replaces_ == "carol-call;carol-from;carol-to" &&
+              c->status_["announced_transfer"].value("replaces", false),
+          "TS 24.379 11.1.8.2.3 2) b): over the session, carol's dialog from the REFER's 2xx");
+    // The transfer done: the call with carol, over the session, is left by REFER "BYE" (clauses 11.1.3.1.2.1, 6.2.5.2).
+    c->session_uri_ = "sip:carol-call@mcx.test";
+    c->status_["call_state"] = "active";
+    c->private_service_command("transfer " + carol + " complete");
+    harness::answer_last("MESSAGE", harness::response(200));
+    const auto byes = mcx::fake_sip::count("BYE");
+    const auto refers = mcx::fake_sip::count("REFER");
+    c->service_message(
+        service_info(bob, {{"response-type", "transfer-private-call-response"}, {"transfer-call-outcome", "success"}}));
+    const auto *leave = mcx::fake_sip::last("REFER");
+    check(mcx::fake_sip::count("BYE") == byes + 1 && mcx::fake_sip::count("REFER") == refers + 1 &&
+              std::string(mcx::get_header(leave->headers, "Refer-To")).find("sip:carol-call@mcx.test") !=
+                  std::string::npos &&
+              std::string(mcx::get_header(leave->headers, "Refer-To")).find("method=BYE") != std::string::npos,
+          "TS 24.379 11.1.8.2.1 2), 2) a): bob's call ended by BYE, carol's over the session by REFER \"BYE\"");
+  }
+  {
+    // The held call over the session: held in the session's dialog (clause 11.1.1.2.1.5), the target called on demand,
+    // and once the transfer is done left by REFER "BYE" naming its MCPTT session identity.
+    auto c = authorised_client();
+    with_pre_session(*c);
+    c->private_call(bob + " auto");
+    harness::answer_last("REFER", harness::response(200));
+    check(c->call_over_pre_session(), "TS 24.379 11.1.1.2.2.1: the call with bob over the session");
+    c->remote_ = server_media(*c);
+    c->session_uri_ = "sip:bob-call@mcx.test";
+    c->status_["call_state"] = "active";
+    c->private_service_command("transfer " + carol + " announced");
+    const auto *hold = mcx::fake_sip::last("re-INVITE");
+    check(hold && hold->dialog == "pre-session-dialog" && hold->media && hold->media->direction == "sendonly",
+          "TS 24.379 11.1.8.2.3 1): bob's call over the session held in the session's dialog");
+    answer_with("re-INVITE", {});
+    run_jobs(*c);
+    check(c->held_ && c->held_->dialog.starts_with("pre-call-") && !c->call_over_pre_session() &&
+              mcx::fake_sip::count("INVITE") == 1,
+          "TS 24.379 11.1.8.2.3 2) a): carol called on demand, the session being in use");
+    answer_with("INVITE", "carol-call;carol-from;carol-to");
+    c->remote_ = server_media(*c);
+    c->status_["call_state"] = "active";
+    c->private_service_command("transfer " + carol + " complete");
+    harness::answer_last("MESSAGE", harness::response(200));
+    const auto byes = mcx::fake_sip::count("BYE");
+    const auto refers = mcx::fake_sip::count("REFER");
+    c->service_message(
+        service_info(bob, {{"response-type", "transfer-private-call-response"}, {"transfer-call-outcome", "success"}}));
+    const auto *leave = mcx::fake_sip::last("REFER");
+    check(mcx::fake_sip::count("BYE") == byes + 1 && mcx::fake_sip::count("REFER") == refers + 1 && !c->held_ &&
+              std::string(mcx::get_header(leave->headers, "Refer-To")).find("sip:bob-call@mcx.test") !=
+                  std::string::npos &&
+              std::string(mcx::get_header(leave->headers, "Refer-To")).find("method=BYE") != std::string::npos,
+          "TS 24.379 11.1.8.2.1 2) a): the held call over the session left by REFER \"BYE\", carol's by BYE");
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 11.1.1.2.1.2 (a first-to-answer invitation): "3) [...] b) if the session was established with a
 // <session-type> of "first-to-answer"; shall temporarily save the current value of the MCPTT emergency private priority
 // (MEPP) state; c) shall set the MCPTT emergency private priority state to "MEPP 2: in-progress" for this private
@@ -2368,6 +2551,7 @@ int main() {
       {"private_priority_info", test_private_priority_info},
       {"private_call_reinvite", test_private_call_reinvite},
       {"private_call_reinvite_transfer", test_private_call_reinvite_transfer},
+      {"announced_transfer_existing", test_announced_transfer_existing},
       {"first_to_answer_mepp", test_first_to_answer_mepp},
       {"callback_requesting_entry", test_callback_requesting_entry},
       {"callback_target_entry", test_callback_target_entry},

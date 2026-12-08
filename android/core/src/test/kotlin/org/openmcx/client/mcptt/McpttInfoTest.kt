@@ -41,6 +41,17 @@ class McpttInfoTest {
         assertEquals(false, McpttInfo.parse(emergency).alert)
     }
 
+    /** TS 24.379 annex F.1.3 ao), §17.2.2.1.1 10) d) iv): <adhoc-grp-emg-alert-grp-ind> in <anyExt>, read back. */
+    @Test
+    fun adhocEmergencyAlertGroupIndication() {
+        val xml = McpttInfo(sessionType = "adhoc", requestUri = "sip:adhoc-alert-1@mcx.test", adhocEmergencyAlertGroup = true).encode()
+        assertTrue(xml, "<anyExt><adhoc-grp-emg-alert-grp-ind>true</adhoc-grp-emg-alert-grp-ind>" in xml)
+        val parsed = McpttInfo.parse(xml)
+        assertEquals(true, parsed.adhocEmergencyAlertGroup)
+        assertEquals("sip:adhoc-alert-1@mcx.test", parsed.requestUri)
+        assertEquals(null, McpttInfo.parse(McpttInfo(sessionType = "adhoc").encode()).adhocEmergencyAlertGroup)
+    }
+
     /** TS 24.379 §11.1.1.2.1.1 14B) a), annex F.1.3 af): <forwarding-sequence-number> in <anyExt>, read back. */
     @Test
     fun forwardingSequenceNumber() {
