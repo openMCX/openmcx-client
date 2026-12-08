@@ -199,6 +199,27 @@ class McdataAdhocAlertTest {
         assertTrue(cores.last().requests.none { it.method == "INVITE" })
     }
 
+    /** §8.2.7 (D40): the subscription to a group's dynamic data, and the data of its NOTIFY. */
+    @Test fun groupDynamicData() = runBlocking {
+        start()
+        val group = "sip:operations@mcx.test"
+        val p = client.dataProcedures!!
+        p.gddSubscribe(group)
+        val subscribe = cores.last().requests.last { it.method == "SUBSCRIBE" && it.headers["Event"] == "presence" }
+        assertEquals(psi, subscribe.uri)
+        assertEquals(group, subscribe.info().requestUri)
+        assertEquals(Icsi.MCDATA, subscribe.headers["P-Preferred-Service"])
+        assertEquals("4294967295", subscribe.headers["Expires"])
+        assertTrue(subscribe.part("application/simple-filter+xml")!!.contains("mcdataPI10"))
+        cores.last().notify(subscribe, "presence", "active;expires=3600", "application/pidf+xml", """<?xml version="1.0"?>
+            <presence xmlns="urn:ietf:params:xml:ns:pidf" xmlns:mcdataPI10="urn:3gpp:ns:mcdataPresInfo:1.0" entity="$group">
+            <tuple id="$bob"><status><mcdataPI10:affiliation client="urn:uuid:b"/><mcdataPI10:functionalAlias functionalAliasID="sip:fa@x"/></status></tuple></presence>""")
+        waitFor("the data") { p.state.value.groupDynamicData[group]?.data?.members?.singleOrNull()?.id == bob }
+        assertEquals(listOf("sip:fa@x"), p.state.value.groupDynamicData[group]!!.data!!.members.single().functionalAliases)
+        // The MCPTT and MCVideo settings procedures are not MCData's.
+        assertNull(client.proceduresOf(org.openmcx.client.body.McService.MCDATA))
+    }
+
     /** §9.2.2.2.1 3A) (D29): an ad hoc SDS that follows the ad hoc alert names its group, with neither list nor criteria. */
     @Test fun anSdsOnTheAlertsGroup() = runBlocking {
         start()

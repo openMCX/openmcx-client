@@ -604,6 +604,23 @@ class PreEstablishedTest {
         assertTrue(media.preSession.usable)
     }
 
+    /** §18.3.4.1.2 1) (D36): a modification whose media or MSRP URI this client cannot use: 488, by re-INVITE or UPDATE. */
+    @Test fun anUnacceptableModificationIsRefused() = runBlocking {
+        val (function, services) = established()
+        val good = function.sessionSdp()
+        fun changed(change: (String) -> String) = Part("application/sdp", change(good.text).toByteArray())
+        val types = Regex("a=accept-types:[^\r]*")
+        assertTrue(good.text, types.containsMatchIn(good.text))
+        val bad = listOf(changed { it.replace(types, "a=accept-types:text/plain") }, changed { it.replace("m=message", "m=audio") },
+            changed { it.replace(Regex("a=path:[^\r]*"), "a=path:sip:x@y") }, changed { it.replace(Regex("m=message \\d+"), "m=message 0") })
+        for (sdp in bad) for (method in listOf("INVITE", "UPDATE"))
+            assertEquals("$method ${sdp.text}", 488, function.plain(method, listOf(sdp)).status)
+        for (sdp in listOf(good, changed { it.replace(types, "a=accept-types:*") })) for (method in listOf("INVITE", "UPDATE"))
+            assertEquals(200, function.plain(method, listOf(sdp)).status)
+        assertEquals(200, function.plain("UPDATE").status)
+        assertTrue(services.second.preSession.usable)
+    }
+
     /** A known ad hoc group and a functional alias are not named in a REFER: these communications go on demand. */
     @Test fun adhocGroupAndAliasTargetsGoOnDemand() = runBlocking {
         val (function, services) = established()

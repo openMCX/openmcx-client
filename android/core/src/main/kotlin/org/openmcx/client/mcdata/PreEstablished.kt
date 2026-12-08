@@ -418,7 +418,12 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             }
             "UPDATE" -> {
                 val parts = runCatching { Multipart.parse(request.contentType, request.body) }.getOrDefault(emptyList())
-                val offer = parts.any { it.mediaType == "application/sdp" }
+                val offered = parts.firstOrNull { it.mediaType == "application/sdp" }?.text
+                val offer = offered != null
+                // §18.3.4.1.2 1), without a communication over the session.
+                if (offered != null && current == null && !acceptable(offered)) {
+                    tx.respond(488); s.event("pre-established session: unacceptable UPDATE refused"); return true
+                }
                 timer(request.headers["Session-Expires"], ourRequest = false)
                 if (offer) tx.respond(200, sdp(media("active")).content, "application/sdp", answerHeaders(request.headers["Session-Expires"]))
                 else tx.respond(200, extra = answerHeaders(request.headers["Session-Expires"]))
@@ -485,7 +490,9 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
                     tx.respond(200, answer, "application/sdp", listOf("Contact" to reply) + extra)
                 } else {
                     // §18.3.4.1.2: 1) an acceptable "m=message" offer (else 488); 2)-3) the 200 (OK) with the answer.
-                    if (offer != null && runCatching { MsrpMedia.parse(offer) }.isFailure) { tx.respond(488); return true }
+                    if (offer != null && (if (c == null) !acceptable(offer) else runCatching { MsrpMedia.parse(offer) }.isFailure)) {
+                        tx.respond(488); s.event("pre-established session: unacceptable re-INVITE refused"); return true
+                    }
                     tx.respond(200, answer, "application/sdp", listOf("Contact" to peer.contact("sds")) + extra)
                     s.event("pre-established session modified by the participating function")
                 }
@@ -494,6 +501,17 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         publish()
         return true
     }
+
+    /**
+     * TS 24.282 §18.3.4.1.2 1): the offer of a modification has an MSRP media stream with an MSRP URI this client can use and,
+     * where it lists the types it accepts, one of those this client sends.
+     */
+    private fun acceptable(sdp: String): Boolean = runCatching {
+        val media = MsrpMedia.parse(sdp)
+        media.uri // an MSRP URI
+        val types = sdp.lines().map { it.trim() }.filter { it.startsWith("a=accept-types:") }.flatMap { it.substringAfter(':').trim().split(Regex("\\s+")) }
+        media.port != 0 && (types.isEmpty() || types.any { it == McdataService.SIGNALLING || it == McdataService.PAYLOAD || it == "*" })
+    }.getOrDefault(false)
 
     /** RFC 4028 §9: the 2xx to a refresh carries its Session-Expires and Require "timer". */
     private fun answerHeaders(sessionExpires: String?) =

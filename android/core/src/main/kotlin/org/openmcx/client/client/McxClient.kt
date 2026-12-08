@@ -436,12 +436,15 @@ class McxClient(
      */
     val videoProcedures: ServiceProcedures? by lazy { config.mcvideo?.let { ServiceProcedures(this, McService.MCVIDEO) } }
 
-    /** The procedures of [service], when it has them (MCPTT and MCVideo). */
+    /** Those of MCData the client has: the subscription to a group's dynamic data (TS 24.282 §8.2.7); null without MCData. */
+    val dataProcedures: ServiceProcedures? by lazy { config.mcdata?.let { ServiceProcedures(this, McService.MCDATA) } }
+
+    /** The procedures of [service], when it has them all (MCPTT and MCVideo). */
     fun proceduresOf(service: McService): ServiceProcedures? = when (service) {
         McService.MCPTT -> procedures; McService.MCVIDEO -> videoProcedures; McService.MCDATA -> null
     }
 
-    private val allProcedures: List<ServiceProcedures> get() = listOfNotNull(procedures, videoProcedures)
+    private val allProcedures: List<ServiceProcedures> get() = listOfNotNull(procedures, videoProcedures, dataProcedures)
     /** Location based functional aliases and rules based affiliation (TS 24.379 §9A.2.1.4, §9.2.1.7; TS 24.282 §22.2.1.4, §8.2.6.2). */
     val locationRules: LocationRuleProcedures by lazy { LocationRuleProcedures(this) }
     /** The SEAL location management client (TS 24.545), reporting the position the location rules last had. */
@@ -1997,6 +2000,9 @@ class McxClient(
         if (offered.isNotEmpty()) publishAliases(channel, action, offered, true)
         if (others.isNotEmpty()) { channel.takeOverWanted += others; publishAliases(channel, action, others, false) }
     }
+
+    /** The aliases of [service] asked for: in the status change not yet notified, or standing (activated or activating). */
+    internal fun aliasesAwaited(service: McService): Set<String> = aliasChannels[service]?.let { it.wanted ?: it.state.value.standing }.orEmpty().toSet()
 
     /** The alias presented on this user's outgoing requests of [service] (§11.1.1.2.1.1 step 14c), or none. */
     fun useAlias(alias: String?, service: McService = McService.MCPTT) {

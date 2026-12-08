@@ -337,7 +337,7 @@ class IpconService(
         } catch (e: Exception) {
             // Clause 20.2.1: the media plane could not be established.
             fail(s, e.message ?: "bad answer", "failed")
-            peer.bye(dialog)
+            peer.bye(dialog, listOf("Reason" to "FAILURE_CAUSE;cause=1;text=\"Media bearer or QoS lost\"")) // p6 1)
             throw SdsError(e.message ?: "bad answer")
         }
         start(s)

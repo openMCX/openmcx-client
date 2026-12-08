@@ -129,6 +129,13 @@ class LocationTest {
         rep.position(Point.at(48.0, 1.97))
         val answered = rep.answer("r0", 0)
         assertTrue(answered.id == "r0" && answered.location.coordinate != null)
+        // TS 24.282 §6.2.5.1 4)c) (D34): an MCData answer has the coordinate, whatever the configuration asks for.
+        Reporter().apply {
+            position(Point.at(48.0, 1.97))
+            configure(Configuration(nonEmergency = Requested(servingEcgi = true)), 0)
+            assertNull(answer("r1", 0).location.coordinate)
+            assertEquals(Point.at(48.0, 1.97), answer("r1", 0, withCoordinate = true).location.coordinate)
+        }
         rep.configure(c, 1000)
         assertTrue(rep.poll(1000) == null && rep.pending.isEmpty())
         rep.signal(Event.InitialLogOn)
