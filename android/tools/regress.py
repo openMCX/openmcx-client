@@ -119,7 +119,7 @@ UNITS = [
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
     # scenarios are homed in pre-established.
-    unit("pre-established-split", ["mcptt", "pre-established", "split"], PM + ["--fixture-arg=--split"],
+    unit("pre-established-split", ["mcptt", "pre-established", "split", "peer"], PM + ["--fixture-arg=--split"],
          ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
     # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],
@@ -135,6 +135,9 @@ UNITS = [
     # signalling scenarios (V1-V4; V6, homed in remote-affiliation, as in every regression).
     unit("location", ["mcptt", "mcdata", "mcvideo", "location"], LOCATION,
          ["S1"] + keys("V", (1, 4), 6) + keys("S", 13, 14, 17, (40, 45)), also=["S1", "V6"]),
+    # MCVideo functional alias binding, remote group selection and pre-established sessions (V7-V10).
+    unit("video-services", ["mcvideo", "pre-established"], ["--mcvideo", "--priority", "--mcvideo-pre-established"],
+         ["S1"] + keys("V", (7, 10)), also=["S1"]),
     # Private call services: ambient listening, call-back, remote calls, transfer, forwarding; the out-of-call imminent
     # peril state cancel (S86: client-c must lack <allow-cancel-imminent-peril>, which --chat grants it), the
     # emergency alert of an emergency private call (S87), and the announced transfer to a user already in a call (S90)
