@@ -183,4 +183,18 @@ class GroupCallRulesTest {
         assertEquals(CallType.PRIVATE, CallType.of("first-to-answer"))
         assertEquals(CallType.CHAT, CallType.of("chat"))
     }
+
+    /**
+     * TS 24.380 §13.3.3 2. A): a call on a constituent of a temporary group is keyed with the temporary group's GMK once it
+     * is held, until then with the constituent's own (1. A) for any other group); a regroup with a preconfigured group's
+     * is not affected.
+     */
+    @Test fun aConstituentOfATemporaryGroupUsesItsGmk() {
+        val none = emptyMap<String, Regroup>()
+        assertEquals("sip:t@x", Regroup.callKeyGroup("sip:g@x", none, listOf("sip:t@x")) { it == "sip:t@x" })
+        assertEquals("sip:g@x", Regroup.callKeyGroup("sip:g@x", none, listOf("sip:t@x")) { false })
+        assertEquals("sip:g@x", Regroup.callKeyGroup("sip:g@x", none, emptyList()) { true })
+        val regroup = mapOf("sip:rg@x" to Regroup("create", "sip:rg@x", "sip:pre@x", listOf("sip:g@x")))
+        assertEquals("sip:pre@x", Regroup.callKeyGroup("sip:rg@x", regroup, listOf("sip:t@x")) { true })
+    }
 }

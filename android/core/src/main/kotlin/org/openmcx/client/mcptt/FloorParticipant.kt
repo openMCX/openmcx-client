@@ -13,13 +13,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** The on-network floor participant's states (TS 24.380 §6.2.4), 'U: queued' (§6.2.4.9) included. */
-enum class FloorState { START_STOP, NO_PERMISSION, PENDING_REQUEST, QUEUED, HAS_PERMISSION, PENDING_RELEASE }
+/** The on-network floor participant's states (TS 24.380 §6.2.4), 'U: queued' (§6.2.4.9) and 'Releasing' included. */
+enum class FloorState { START_STOP, NO_PERMISSION, PENDING_REQUEST, QUEUED, HAS_PERMISSION, PENDING_RELEASE,
+    /** The call is being released or left (§6.2.4.8): no floor control message is sent or handled any more. */
+    RELEASING }
 
 /** What the floor participant tells the call about (media and the user). */
 interface FloorListener {
     /** We may talk: send RTP with [mediaSsrc] for at most [durationSeconds]. */
     fun granted(mediaSsrc: Long, durationSeconds: Int?) {}
+    /** Received RTP media starts to be rendered, or goes on being in another [state] (the "R: RTP Media" of §6.2.4.x). */
+    fun rendering(state: FloorState) {}
     /** Stop sending media now (released, revoked or the call ended); returns once the last packet is out. */
     suspend fun stopTalking() {}
     /** Another participant talks; their RTP carries [mediaSsrc]. */
@@ -43,7 +47,7 @@ interface FloorListener {
  * The floor participant of one MCPTT call (TS 24.380 §6.2.4, on-network): requests, releases, acknowledgements and the
  * T100/T101 retransmissions, and, when the call negotiated queueing (`mc_queueing`, §14.2.2), the queued request
  * (§6.2.4.9): its position (T104/C104) and a queued grant the user accepts within T132.
- * [serverSsrc] is the floor control server's `mc_floor_ssrc`, which our messages carry.
+ * [serverSsrc] is the SSRC our messages carry: the floor control server's `mc_floor_ssrc`, else our own (no multiplexing).
  */
 class FloorParticipant(
     private val scope: CoroutineScope,
@@ -69,12 +73,28 @@ class FloorParticipant(
     /** T104 (Floor Queue Position Request) or T132 (Queued granted user action), while 'U: queued'. */
     private var queueTimer: Job? = null
     private var lastSequence: Int? = null
+    /** The request in progress is the user's with pre-emptive floor priority (§6.2.4.4.11 7.). */
+    private var preemptive = false
 
     /** The talker's media SSRC while someone else has the floor, or ours while we do. */
     @Volatile var currentMediaSsrc: Long? = null
         private set
     @Volatile var talker: String? = null
         private set
+    /** The sender followed in 'U: pending Release' (§6.2.4.6.6): the first one heard there. */
+    @Volatile private var followed: Long? = null
+
+    /**
+     * Whether RTP media received from [ssrc] is rendered (the "R: RTP Media" of §6.2.4.x): not while this client talks;
+     * the talker's once a Floor Taken named it; in 'U: pending Release' whoever sends it (§6.2.4.6.6 1.: no Floor Taken
+     * has named a talker since this client had the floor), the first sender heard, so that two are not interleaved.
+     */
+    fun renders(ssrc: Long): Boolean {
+        if (_state.value == FloorState.HAS_PERMISSION) return false
+        currentMediaSsrc?.let { return it == ssrc }
+        if (_state.value != FloorState.PENDING_RELEASE) return true
+        return (followed ?: ssrc.also { followed = it }) == ssrc
+    }
 
     private val _queuePosition = MutableStateFlow<Int?>(null)
     /** Our place in the floor request queue while 'U: queued' (§8.2.3.5; 255: queued, position not told). */
@@ -118,6 +138,7 @@ class FloorParticipant(
             return@withLock
         }
         _state.value = FloorState.PENDING_REQUEST
+        preemptive = false
         timer?.cancel()
         timer = scope.launch {
             delay(t101Ms)
@@ -131,9 +152,14 @@ class FloorParticipant(
         }
     }
 
-    /** The user pressed PTT. */
-    suspend fun request() = lock.withLock {
+    /**
+     * The user pressed PTT; with [preemptive], to pre-empt whoever talks (a request with pre-emptive floor priority: the
+     * negotiated "mc_priority", which every request carries): the Floor Taken of another then leaves it pending
+     * (§6.2.4.4.11 7.).
+     */
+    suspend fun request(preemptive: Boolean = false) = lock.withLock {
         if (_state.value != FloorState.NO_PERMISSION) return@withLock
+        this.preemptive = preemptive
         _state.value = FloorState.PENDING_REQUEST
         retransmit(FloorMessage.request(serverSsrc, priority, indicator()), t101Ms, c101) {
             // T101 expired C101 times (§6.2.4.4.4).
@@ -206,15 +232,41 @@ class FloorParticipant(
     }
 
     private suspend fun startRelease(dualFloor: Boolean = false) {
+        currentMediaSsrc = null; followed = null // no longer ours, and no talker known (§6.2.4.6.6)
         _state.value = FloorState.PENDING_RELEASE
         val bits = indicator().let { if (dualFloor) it or FloorIndicator.DUAL_FLOOR else it }
-        retransmit(FloorMessage.release(serverSsrc, indicator = bits), t100Ms, c100) {
+        // The first one goes at once, not from the timer's job: a hang-up that follows stops T100 ([releaseCall]) and
+        // must not take back the Floor Release of the user's own release.
+        val release = FloorMessage.release(serverSsrc, indicator = bits)
+        sendOnce(release)
+        retransmit(release, t100Ms, c100, sentFirst = true) {
             // T100 expired C100 times: consider the floor released (§6.2.4.6.3).
             if (_state.value == FloorState.PENDING_RELEASE) _state.value = FloorState.NO_PERMISSION
         }
     }
 
-    /** The call ended (§6.2.4.9): stop everything. */
+    /**
+     * TS 24.380 §6.2.4.7.2 (in any state, 'MCPTT call release - 1'): the call is going to be released or left: 1. no
+     * more floor control messages, all timers stopped; 2. the media stops; 3. 'Releasing', until [stop] (§6.2.4.8.2).
+     * A user who hangs up while talking has first released the floor: that one Floor Release is sent, not repeated.
+     */
+    suspend fun releaseCall() = lock.withLock {
+        if (_state.value == FloorState.START_STOP || _state.value == FloorState.RELEASING) return@withLock
+        timer?.cancel(); timer = null
+        leaveQueue()
+        val talking = _state.value == FloorState.HAS_PERMISSION
+        try {
+            if (talking) {
+                listener.stopTalking()
+                delay(RELEASE_AFTER_SPEECH_MS) // as [release]
+                sendOnce(FloorMessage.release(serverSsrc, indicator = indicator()))
+            }
+        } finally {
+            _state.value = FloorState.RELEASING
+        }
+    }
+
+    /** The call ended (§6.2.4.8.2): stop everything, 'Start-stop'. */
     suspend fun stop() = lock.withLock {
         timer?.cancel()
         leaveQueue()
@@ -224,7 +276,7 @@ class FloorParticipant(
 
     /** A floor control message from the floor control server. */
     suspend fun receive(message: FloorMessage) = lock.withLock {
-        if (_state.value == FloorState.START_STOP) return@withLock
+        if (_state.value == FloorState.START_STOP || _state.value == FloorState.RELEASING) return@withLock
         if (message.ackRequired) send(FloorMessage.ack(serverSsrc, message.type))
         when (message.type) {
             FloorType.GRANTED -> when (_state.value) {
@@ -301,7 +353,10 @@ class FloorParticipant(
             }
             FloorType.TAKEN -> if (fresh(message)) {
                 when (_state.value) {
-                    FloorState.PENDING_REQUEST, FloorState.PENDING_RELEASE -> { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
+                    // §6.2.4.4.11 7.: requested with pre-emptive floor priority, another took the floor: the request stays
+                    // pending, T101 running; otherwise T101 stops, 'U: has no permission'.
+                    FloorState.PENDING_REQUEST -> if (!preemptive) { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
+                    FloorState.PENDING_RELEASE -> { timer?.cancel(); _state.value = FloorState.NO_PERMISSION }
                     FloorState.HAS_PERMISSION -> { listener.stopTalking(); _state.value = FloorState.NO_PERMISSION }
                     // §6.2.4.9.3: someone else talks; the request stays queued.
                     else -> Unit
@@ -340,11 +395,14 @@ class FloorParticipant(
         return true
     }
 
-    private fun retransmit(message: FloorMessage, periodMs: Long, limit: Int, expired: suspend () -> Unit) {
+    /** Send [message] now; one that the socket refuses is lost, as on the network. */
+    private suspend fun sendOnce(message: FloorMessage) { try { send(message) } catch (e: java.io.IOException) { } }
+
+    private fun retransmit(message: FloorMessage, periodMs: Long, limit: Int, sentFirst: Boolean = false, expired: suspend () -> Unit) {
         timer?.cancel()
         timer = scope.launch {
             repeat(limit) {
-                send(message)
+                if (it > 0 || !sentFirst) send(message)
                 delay(periodMs)
             }
             lock.withLock { expired() }

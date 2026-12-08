@@ -100,6 +100,8 @@ class Call internal constructor(
     @Volatile var callingAlias: String? = null
     @Volatile var calledAlias: String? = null
     val floorEvents: MutableList<String> = CopyOnWriteArrayList()
+    /** The last floor event for the user: not a report of received speech being rendered. */
+    val lastFloorEvent: String? get() = floorEvents.lastOrNull { !it.startsWith("rendering ") }
     /**
      * The implicit floor request of the call's initial INVITE (TS 24.380 §14.2.5): null without one, then "offered",
      * and at the 200 (OK) "accepted", "granted" (by the answer's "mc_granted", §14.2.4) or "not accepted".
@@ -335,6 +337,22 @@ class McpttService(
     // TS 33.180 clause 8.4: the GMK of a group also protects MCData payloads for its MC group IDs (as the Linux client).
     init { client.mcpttGroupKeys = groupKeys }
     private val keySubscriptions = GroupKeySubscriptions()
+
+    /** The group whose GMK keys a call on [group] (TS 24.380 §13.3.3, TS 33.180 §7.3.11, §7.3.12). */
+    internal fun callKeyGroupOf(group: String): String = regroups.callKeyGroupOf(group) { groupKeys.active(it) != null }
+
+    private fun keyedWith(group: String, keyGroup: String) =
+        if (regroups.keyGroupOf(group) == keyGroup) "regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup"
+        else "group $group keyed with the GMK %08x of the temporary group $keyGroup it is in"
+
+    // TS 24.380 §13.3.3 2. A): the GMK of a temporary group formed from a group of this client (its document's
+    // <on-network-regrouped>) is subscribed to as the document shows it; at the authorisation by subscribeGroupKeys.
+    init {
+        client.groupDocumentRead = { document ->
+            if (protectedMedia && document.regroupedInto.isNotEmpty() && client.status.value.mcptt.authorised)
+                scope.launch { withContext(NonCancellable) { document.regroupedInto.forEach { obtainGroupKey(it) } } }
+        }
+    }
     private var keyRefresh: Job? = null
 
     private suspend fun subscribeGroupKeys() {
@@ -342,6 +360,7 @@ class McpttService(
         val gms = config.gmsSubscriptionPsi ?: run { event("group key subscription: no GMS-URI configured"); return }
         // §17.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
         for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups)) subscribeGroupKey(gms, group, token)
+        config.groups.flatMap { client.groupDocuments[it]?.regroupedInto.orEmpty() }.distinct().forEach { obtainGroupKey(it) }
     }
 
     /**
@@ -515,6 +534,7 @@ class McpttService(
         media.floorEvents = object : FloorListener {
             override fun granted(mediaSsrc: Long, durationSeconds: Int?) = floor(call, "granted ssrc=%08x %ss".format(mediaSsrc, durationSeconds))
             override suspend fun stopTalking() = floor(call, "stop talking")
+            override fun rendering(state: FloorState) = floor(call, "rendering $state")
             override fun taken(party: String?, mediaSsrc: Long?) = floor(call, "taken by $party")
             override fun idle() = floor(call, "idle")
             override fun denied(cause: Int?, text: String?) = floor(call, "denied cause $cause")
@@ -765,7 +785,8 @@ class McpttService(
             keys.makePck(peer ?: throw CallError("no one to call"))
         } else null
         // TS 33.180 §7.3.11, §7.3.12: a call on a regroup under its preconfigured group's GMK.
-        val keyGroup = if (protectedMedia && groupCall) regroups.keyGroupOf(group ?: throw CallError("no group")) else null
+        // TS 24.380 §13.3.3 2. A): on a constituent of a temporary group, under the temporary group's GMK once held.
+        val keyGroup = if (protectedMedia && groupCall) callKeyGroupOf(group ?: throw CallError("no group")) else null
         val gmk = keyGroup?.let { if (it != group) adhocGroupKey(it) else awaitGroupKey(it) }
         val adhocProtected = protectedMedia && type == CallType.ADHOC
         val call = Call(ids.incrementAndGet(), type, true, peer, group).also {
@@ -781,7 +802,7 @@ class McpttService(
         val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
         _calls.value = _calls.value + call
         if (gmk != null && keyGroup != group)
-            event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
+            event("call ${call.id}: ${keyedWith(group!!, keyGroup!!)}".format(gmk.csbId))
         // TS 24.379 §10.1.1.2.2.1, §10.1.2.2.2.1, §11.1.1.2.2.1, §11.1.6.2.2.1: over the pre-established session when
         // there is one to use (not a rejoin or a protected call); §17.2.2.2.1, §17.2.5.2.1: an ad hoc call and its rejoin
         // too, protected or not (its GMK comes with the REFER's 2xx). A call alongside another (the transferred user's,
@@ -792,7 +813,10 @@ class McpttService(
             else requestUriOverride == null && pck == null && gmk == null && !protectedMedia && !toAlias
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
-        val floored = if (floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // Over the pre-established session (p2 1), 2); TS 24.380 §14.2.6) the session's control section stays, "mc_no_floor_ctrl".
+        val keepControl = overPre && preSession.hasControl
+        val floored = if (floorControl) bound
+            else bound.copy(floorControl = keepControl, noFloorControl = keepControl, audioSsrc = McpttSdp.newFloorSsrc())
         // TS 24.380 §14.3.3: a group call offers the floor priority asked for ("mc_priority").
         val prioritised = if (groupCall && floorControl) floored.copy(floorPriority = floorPriorityOffer(group)) else floored
         // TS 24.379 §6.2.1 item 2c: an ambient listening call's speech is recvonly for the listening user, sendonly
@@ -1216,16 +1240,18 @@ class McpttService(
         }
         val firstToAnswer = info.sessionType == CallType.FIRST_TO_ANSWER
         val remote = try { McpttSdp.remote(sdp) } catch (e: SdpNegotiationError) { tx.respond(488); return }
+        // §11.1.2.2; "mc_no_floor_ctrl" (TS 24.380 §12.1.2.2) too: the control channel without floor control.
+        val floorControl = remote.floorControl && !remote.noFloorControl
         // §11.1.6.2.1.2: an ambient listening call names one calling user, no group, no emergency, imminent peril,
         // alert or broadcast (488 otherwise), and is answered automatically (Priv-Answer-Mode Auto, else 400).
         if (ambient) PrivateServiceRules.ambientRefusal(info, config.userId, request.headers["Priv-Answer-Mode"])?.let { tx.respond(it); return }
         // §11.1.2: only a private call (a first-to-answer call included, §11.1.2.1) comes without floor control.
-        if (!remote.floorControl && type != CallType.PRIVATE) {
+        if (!floorControl && type != CallType.PRIVATE) {
             tx.respond(488, extra = if (type == CallType.ADHOC) listOf("Warning" to AdhocRules.invalidWarning(ua.sentBy)) else emptyList()); return
         }
         val call = Call(ids.incrementAndGet(), type, false, info.callingUserId,
             if (type == CallType.PRIVATE) null else info.callingGroupId).also {
-            it.floorControl = remote.floorControl
+            it.floorControl = floorControl
             it.callingAlias = info.functionalAlias
             it.calledAlias = info.calledFunctionalAlias
             it.firstToAnswer = firstToAnswer
@@ -1259,14 +1285,15 @@ class McpttService(
                 // TS 33.180 7.3.4, 7.3.5: a broadcast hierarchy call (reaching this user through <associated-group-id>)
                 // is keyed with the broadcast group's own GMK, subscribed to now when not held (as the Linux client);
                 // 7.3.11, 7.3.12: a call on a regroup with its preconfigured group's GMK, the regroup's own never.
-                val keyGroup = regroups.keyGroupOf(group)
+                // TS 24.380 §13.3.3 2. A): a call on a constituent of a temporary group with the temporary group's GMK, once held.
+                val keyGroup = callKeyGroupOf(group)
                 gmk = runCatching {
                     if (keyGroup != group || (call.broadcast && info.associatedGroupId != null)) adhocGroupKey(keyGroup) else awaitGroupKey(group)
                 }.getOrNull()
                 if (gmk == null) { tx.respond(488); event("protected call on $group without the group key of $keyGroup"); return }
                 if (keyGroup != group) {
                     call.securityGroup = keyGroup
-                    event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
+                    event("call ${call.id}: ${keyedWith(group, keyGroup)}".format(gmk.csbId))
                 }
             } else if (type == CallType.ADHOC) {
                 // §17.2.2.1.2 step 7: the GMK of the preconfigured group named in <preconfigured-group-id> (TS 33.180
@@ -1372,7 +1399,9 @@ class McpttService(
         val handed = replaces?.let { preSession.handOver(it) }
         val (ports, bound) = handed ?: try { bindMedia() } catch (e: Exception) { tx.respond(480); release(call, "no media ports"); return false }
         // §11.1.2.3: an offer without floor control is answered without it, announcing our speech SSRC.
-        val floored = if (remote.floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // One with "mc_no_floor_ctrl" keeps its section (TS 24.380 §12.1.2.2).
+        val floored = if (call.floorControl) bound
+            else bound.copy(floorControl = remote.floorControl, noFloorControl = remote.noFloorControl, audioSsrc = McpttSdp.newFloorSsrc())
         // §6.2.1 item 2c: the listened-to user's speech sendonly, the listening user's recvonly.
         val local = floored.copy(protected = remote.protected, direction = when (call.ambientRole) {
             "listened-to" -> "sendonly"; "listening" -> "recvonly"; else -> "sendrecv" })
@@ -1395,7 +1424,7 @@ class McpttService(
         call.dialog = Dialog.fromRequest(tx.request, tx.localTag)
         // RFC 3264 §6.1: ready to receive once the answer is sent, so the media starts first; but speech (a call without
         // floor control speaks at once, §11.1.2) may go out only once the answer has been sent.
-        media.start(remote, indicator = { indicatorOf(call, local, remote) }, speakLater = true)
+        media.start(remote.copy(floorControl = call.floorControl), indicator = { indicatorOf(call, local, remote) }, speakLater = true)
         // §6.4: the INVITE of a remotely initiated ambient listening call asks to grant the floor to this client; the
         // speech then goes out without the user (the microphone, kept by the foreground service, TS 23.379 §10.14.3.2).
         if (call.ambientRole == "listened-to") media.floor.grantExpected = true
@@ -1806,7 +1835,7 @@ class McpttService(
         if (call.preEstablished) {
             // TS 24.379 §6.2.4.2: a call over the pre-established session is left by REFER "BYE"; the session stays.
             if (!call.outgoing && call.state == "ringing") { call.answered.complete(false); return }
-            call.media?.let { m -> if (m.isStarted && m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+            call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
             // §17.2.4.2.1: an ad hoc call left can be rejoined (§17.2.5.2.1); §17.2.3.2.1: its originator releases it for all.
             if (call.type == CallType.ADHOC) lastAdhoc = call
             adhocReleaseForAll(call, releaseAll)
@@ -1818,7 +1847,7 @@ class McpttService(
         if (dialog != null) adhocReleaseForAll(call, releaseAll)
         when {
             dialog != null -> {
-                call.media?.let { m -> if (m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+                call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
                 val bye = ua.inDialog(dialog, "BYE")
                 if (call.type == CallType.ADHOC && call.outgoing && releaseAll) bye.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
                 runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
@@ -1852,14 +1881,15 @@ class McpttService(
     /**
      * Push to talk: request the floor. [hold]: the user keeps PTT pressed, so a queued grant is accepted at once
      * (TS 24.380 §6.2.4.9.12); without it a queued grant waits for [confirmFloor] within T132.
+     * [preempt]: with pre-emptive floor priority (§6.2.4.4.11 7.).
      */
-    suspend fun pttPress(call: Call? = active, hold: Boolean = true) {
+    suspend fun pttPress(call: Call? = active, hold: Boolean = true, preempt: Boolean = false) {
         val media = call?.media ?: throw CallError("no call")
         if (media.isStarted && media.duplex) return // no floor: the microphone is already sent
         media.requestedAt = System.currentTimeMillis()
         media.prepareTalk()
         media.floor.autoConfirm = hold
-        media.floor.request()
+        media.floor.request(preempt)
     }
 
     /** Accept a queued grant (TS 24.380 §6.2.4.9.12); false when none awaits acceptance. */

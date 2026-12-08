@@ -130,6 +130,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     val usable: Boolean get() = phase == "established" && call == null && remote != null && ports != null &&
         control.state == PreSessionControlState.NOT_IN_USE
 
+    /** The session has a media plane control channel: its answer took the media-floor control section. */
+    internal val hasControl: Boolean get() = remote?.floorControl == true
+
     /** The session's media for a call over it: its ports and its local media (TS 24.379 §6.3.2.1.1.2). */
     internal fun media(): Pair<MediaPorts, LocalMedia> = (ports ?: throw CallError("no pre-established session")) to
         (local ?: throw CallError("no pre-established session")).copy(implicitRequest = false, granted = false, floorPriority = null)
@@ -181,7 +184,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         remote = sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }
         if (remote == null) { runCatching { svc.ua.send(svc.ua.inDialog(d, "BYE"), d) }; fail("2xx without a usable SDP answer"); throw CallError("pre-established session: $error") }
         // TS 24.380 §4.3: the Acknowledge carries the participating function's "mc_floor_ssrc".
-        control.ssrc = remote!!.floorSsrc
+        control.ssrc = controlSsrc(remote!!)
         control.started()
         phase = "established"
         startReader()
@@ -189,6 +192,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         publish()
         event("$uri established (audio ${bound.audioPort}, floor ${bound.floorPort})")
     }
+
+    /** The SSRC of our control messages: the participating function's "mc_floor_ssrc", without one our own (§14.3.8). */
+    private fun controlSsrc(remote: RemoteMedia): Long = remote.floorSsrc ?: local?.floorSsrc ?: 0L
 
     private fun fail(why: String) {
         error = why; phase = "failed"
@@ -242,7 +248,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             return false
         }
         svc.ua.ack(d, svc.ua.lastSent[reinvite.callId] ?: reinvite)
-        sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }?.let { remote = it; control.ssrc = it.floorSsrc }
+        sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }?.let { remote = it; control.ssrc = controlSsrc(it) }
         refreshes++
         timer(response.headers["Session-Expires"], ourRequest = true)
         publish()
@@ -566,7 +572,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     internal suspend fun startCall(c: Call, connect: McpcMessage, implicitOffered: Boolean, media: MediaSession? = null) {
         val (sessionPorts, sessionLocal) = media()
         val noControl = connect.controlChannel == 0 || !c.floorControl
-        val callLocal = if (noControl) sessionLocal.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc()) else sessionLocal
+        val callLocal = if (noControl) sessionLocal.copy(floorControl = hasControl, noFloorControl = hasControl, audioSsrc = McpttSdp.newFloorSsrc()) else sessionLocal
         val m = media ?: svc.newMedia(c, sessionPorts, callLocal)
         m.keepPorts = true
         m.externalFloor = true
@@ -639,7 +645,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         }
         local = local!!.copy(floorPriority = offer.floorPriority)
         remote = offer
-        control.ssrc = offer.floorSsrc
+        control.ssrc = controlSsrc(offer)
         // The modification is recorded before the 200 goes: who sees the answer sees the session's new state.
         modified++
         publish()
@@ -697,7 +703,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             return
         }
         val (sessionPorts, sessionLocal) = media()
-        val callLocal = if (c.floorControl) sessionLocal else sessionLocal.copy(audioSsrc = McpttSdp.newFloorSsrc())
+        val callLocal = if (c.floorControl) sessionLocal else sessionLocal.copy(noFloorControl = true, audioSsrc = McpttSdp.newFloorSsrc())
         val m = svc.newMedia(c, sessionPorts, callLocal)
         m.keepPorts = true
         m.externalFloor = true

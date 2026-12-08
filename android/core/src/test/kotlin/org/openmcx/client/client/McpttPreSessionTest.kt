@@ -116,10 +116,10 @@ class McpttPreSessionTest {
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
     /** The core answers the session's INVITE with the session's SDP answer and URI, every REFER 200 (or [referStatus]). */
-    private fun start(referStatus: Int? = null, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
+    private fun start(referStatus: Int? = null, holdFor: (SipRequest) -> Boolean = { false }, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), noHttp,
-            connector = { _, _ -> FakeSipCore(
+            connector = { _, _ -> FakeSipCore(holdFor = holdFor,
                 statusFor = { r -> if (r.method == "REFER" && r.headers["Refer-To"]?.contains("cid:") == true) referStatus else null },
                 headersFor = { r -> if (r.method == "INVITE" && r.uri.endsWith(";mcptt-pre-established")) listOf("Contact" to "<$sessionUri>") else emptyList() },
                 bodyFor = { r -> if (r.method == "INVITE" && r.body.isNotEmpty())
@@ -531,8 +531,8 @@ class McpttPreSessionTest {
     }
 
     /** An on-demand INVITE of the controlling function, outside the session's dialog, with [replaces] (RFC 3891). */
-    private fun onDemand(lab: Lab, replaces: String?, info: McpttInfo, floorControl: Boolean = false) {
-        val offer = McpttSdp.offer(serverMedia.copy(floorControl = floorControl)) // as the suite's: no m=application
+    private fun onDemand(lab: Lab, replaces: String?, info: McpttInfo, floorControl: Boolean = false, change: (String) -> String = { it }) {
+        val offer = change(McpttSdp.offer(serverMedia.copy(floorControl = floorControl))) // as the suite's: no m=application
         val (type, body) = Multipart.encode(listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
         val headers = Headers().add("Via", "SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bKod${cseq}").add("Max-Forwards", "70")
             .add("From", "<$psi>;tag=srv").add("To", "<sip:alice@mcx.test>").add("Call-ID", "on-demand-${cseq}")
@@ -772,6 +772,165 @@ class McpttPreSessionTest {
         assertEquals(200, ok.status)
         assertEquals(7, McpttSdp.remote(String(ok.body)).floorPriority) // TS 24.380 §14.3.3
         assertEquals(1, lab.service.preSession.status.value!!.modified)
+    }
+
+    // Coverage 90: the call release in the floor participant, calls without floor control, SDP without mc_floor_ssrc.
+
+    /** The next floor control message from the client (MCPC skipped), null when none comes within [ms]. */
+    private fun receiveFloor(ms: Int): FloorMessage? {
+        val buffer = ByteArray(1500)
+        val end = System.currentTimeMillis() + ms
+        while (true) {
+            serverFloor.soTimeout = (end - System.currentTimeMillis()).toInt().takeIf { it > 0 } ?: return null
+            val packet = DatagramPacket(buffer, buffer.size)
+            try { serverFloor.receive(packet) } catch (e: java.net.SocketTimeoutException) { return null }
+            finally { serverFloor.soTimeout = 5000 }
+            if (!McpcMessage.isMcpc(buffer, packet.length)) return FloorMessage.decode(buffer.copyOf(packet.length))
+        }
+    }
+
+    private fun sendFloor(lab: Lab, message: FloorMessage) {
+        val data = message.encode()
+        serverFloor.send(DatagramPacket(data, data.size, InetSocketAddress("127.0.0.1", clientFloorPort(lab))))
+    }
+
+    private fun groupCallOverTheSession(lab: Lab): org.openmcx.client.mcptt.Call = runBlocking {
+        val call = async(Dispatchers.Default) { lab.service.groupCall(group) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = group))
+        receiveControl()
+        call.await()
+    }
+
+    /**
+     * TS 24.380 §6.2.4.7.2 1., 3.: the user hangs up while talking and the REFER "BYE" is not answered: the one Floor
+     * Release of the end of the speech goes, and no other floor control message (T100 stopped, what is received ignored).
+     */
+    @Test fun hangingUpWhileTalkingSendsOneFloorRelease() = runBlocking {
+        val lab = start(holdFor = { it.method == "REFER" && it.headers["Refer-To"]?.endsWith(";method=BYE>") == true })
+        lab.service.preSession.establish()
+        val c = groupCallOverTheSession(lab)
+        lab.service.pttPress(c)
+        while (receiveFloor(3000)!!.type != FloorType.REQUEST) Unit
+        sendFloor(lab, FloorMessage(FloorType.GRANTED, 777, false, listOf(FloorField.DURATION to FloorMessage.u16(30),
+            FloorField.SSRC to byteArrayOf(0, 0, 0, 9, 0, 0))))
+        waitFor("granted") { c.floorEvents.any { it.startsWith("granted") } }
+        val hangup = async(Dispatchers.Default) { lab.service.hangup(c) }
+        waitFor("REFER BYE") { lab.core.requests.any { it.method == "REFER" && it.headers["Refer-To"]?.endsWith(";method=BYE>") == true } }
+        sendFloor(lab, FloorMessage(FloorType.IDLE, 777, true, listOf(FloorField.SEQUENCE to FloorMessage.u16(1))))
+        val sent = generateSequence { receiveFloor(2500) }.map { it.type }.toList()
+        assertEquals(listOf(FloorType.RELEASE), sent)
+        lab.core.releaseHeld()
+        hangup.await()
+        assertEquals("released", c.state)
+    }
+
+    /**
+     * TS 24.380 §6.2.4.6.6 1., §6.2.4.3.4: the rendering of received speech is reported once per talk burst and again in
+     * each floor participant state it goes on in: here after the Floor Release, another's speech going on.
+     */
+    @Test fun theRenderingOfReceivedSpeechIsReported() = runBlocking {
+        val lab = established()
+        val c = groupCallOverTheSession(lab)
+        val audioPort = McpttSdp.remote(String(preInvite(lab).body)).audioPort
+        var seq = 0
+        fun speech(ssrc: Long) = repeat(5) {
+            val rtp = org.openmcx.client.media.RtpPacket(McpttSdp.PAYLOAD_TYPE, seq, seq * 320L, ssrc,
+                AmrWb.pack(listOf(AmrWb.Frame(2, true, ByteArray((AmrWb.frameBits(2) + 7) / 8))), false)).encode()
+            seq++
+            serverAudio.send(DatagramPacket(rtp, rtp.size, InetSocketAddress("127.0.0.1", audioPort)))
+        }
+        fun rendering() = c.floorEvents.filter { it.startsWith("rendering") }
+        waitFor("floor control") { c.media!!.floor.state.value == org.openmcx.client.mcptt.FloorState.NO_PERMISSION }
+        speech(6)
+        waitFor("rendered") { rendering() == listOf("rendering NO_PERMISSION") }
+        lab.service.pttPress(c)
+        sendFloor(lab, FloorMessage(FloorType.GRANTED, 777, false, listOf(FloorField.DURATION to FloorMessage.u16(30),
+            FloorField.SSRC to byteArrayOf(0, 0, 0, 9, 0, 0))))
+        waitFor("granted") { c.floorEvents.any { it.startsWith("granted") } }
+        lab.service.pttRelease(c)
+        speech(6)
+        waitFor("rendered in pending Release") { rendering() == listOf("rendering NO_PERMISSION", "rendering PENDING_RELEASE") }
+        assertEquals("stop talking", c.lastFloorEvent)
+    }
+
+    /**
+     * TS 24.379 §11.1.2.2 p2 2), TS 24.380 §14.2.6 p1: a private call without floor control over the session: the SDP of
+     * the REFER keeps the session's media-floor control section, its fmtp "mc_no_floor_ctrl" alone, and its candidate.
+     */
+    @Test fun aCallWithoutFloorControlKeepsTheSessionsControlSection() = runBlocking {
+        val lab = established()
+        val call = async(Dispatchers.Default) { lab.service.privateCall(bob, floorControl = false) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val sdp = lastEntry(lab).second.first { it.mediaType == "application/sdp" }.text
+        assertTrue(sdp, sdp.contains("m=application ${clientFloorPort(lab)} udp MCPTT\r\na=fmtp:MCPTT mc_no_floor_ctrl\r\n"))
+        assertTrue(sdp, sdp.contains(Regex("a=candidate:2 1 UDP \\d+ 127.0.0.1 ${clientFloorPort(lab)} typ host")))
+        sendControl(lab, connect(McpcSessionType.PRIVATE, controlChannel = 0))
+        receiveControl()
+        val c = call.await()
+        assertFalse(c.floorControl)
+        assertTrue(c.media!!.duplex)
+    }
+
+    /** TS 24.380 §14.2.6, §14.3.8: an offer with "mc_no_floor_ctrl" and no "mc_floor_ssrc" in the session's dialog is valid. */
+    @Test fun aReInviteWithNoFloorControlAlone() = runBlocking {
+        val lab = established()
+        val info = McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice)
+        val offer = McpttSdp.offer(serverMedia).replace("mc_floor_ssrc=777", "mc_no_floor_ctrl")
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+        val answer = String(okAfterRinging(lab).body)
+        assertTrue(answer, answer.contains("a=fmtp:MCPTT mc_no_floor_ctrl\r\n"))
+    }
+
+    /** RFC 3264 §6: an offer with "m=application 0" (no floor control) is answered with that line, port 0 too. */
+    @Test fun aReInviteWithTheControlSectionRemoved() = runBlocking {
+        val lab = established()
+        val info = McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice)
+        val offer = McpttSdp.offer(serverMedia.copy(floorControl = false)) + "m=application 0 udp MCPTT\r\n"
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+        val answer = String(okAfterRinging(lab).body)
+        assertTrue(answer, answer.contains("m=application 0 udp MCPTT\r\n"))
+        assertFalse(answer.substringAfter("m=application").contains("a=candidate"))
+        assertFalse(lab.service.calls.value.single().floorControl)
+    }
+
+    /** TS 24.380 §14.2.6, §14.3.7: an on-demand INVITE with "mc_no_floor_ctrl" is a private call without floor control. */
+    @Test fun anOnDemandInviteWithNoFloorControl() = runBlocking {
+        val lab = start()
+        onDemand(lab, null, McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice), floorControl = true,
+            change = { it.replace("mc_floor_ssrc=777", "mc_no_floor_ctrl") })
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        val answer = String(ok.body)
+        assertTrue(answer, answer.contains(Regex("m=application [1-9]\\d* udp MCPTT\r\na=fmtp:MCPTT mc_no_floor_ctrl\r\n")))
+        assertTrue("our speech SSRC is announced", answer.contains("a=ssrc:"))
+        waitFor("established") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertFalse(c.floorControl)
+        assertTrue(c.media!!.duplex)
+    }
+
+    /** TS 24.380 §9.2.2.3.2: a Connect on the session while the user is in an on-demand call is acknowledged 'Busy'. */
+    @Test fun aConnectDuringAnOnDemandCallIsBusy() = runBlocking {
+        val lab = established()
+        onDemandCallFromBob(lab)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = group, from = carol))
+        assertEquals(McpcReasonCode.BUSY, receiveControl().reasonCode)
+        assertEquals(bob, lab.service.calls.value.single().peer)
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /** TS 24.380 §14.3.1, §14.3.4 to §14.3.6: the answer of a session made with an implicit request repeats none of it. */
+    @Test fun theAnswerToAnUpdateHasNoImplicitRequest() = runBlocking {
+        val lab = start()
+        lab.service.preSession.establish(implicitFloor = true)
+        assertTrue(McpttSdp.remote(String(preInvite(lab).body)).implicitRequest)
+        inSession(lab, "UPDATE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(floorPriority = 3)).toByteArray())))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        val answer = String(ok.body)
+        assertFalse(answer, answer.contains("mc_implicit_request") || answer.contains("mc_granted") || answer.contains("mc_ssrc"))
+        assertTrue(answer, answer.contains("mc_priority=3"))
     }
 
     @Test fun theUsersModificationAndRelease() = runBlocking {
