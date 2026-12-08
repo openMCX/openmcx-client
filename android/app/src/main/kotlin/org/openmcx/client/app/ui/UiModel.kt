@@ -485,7 +485,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         val state = when (floor?.state?.value) {
             FloorState.HAS_PERMISSION -> "talking"
             FloorState.PENDING_REQUEST -> "requesting"
-            FloorState.PENDING_RELEASE -> "releasing"
+            FloorState.PENDING_RELEASE, FloorState.RELEASING -> "releasing"
             FloorState.QUEUED -> if (floor.offered.value) "offered" else "queued"
             FloorState.NO_PERMISSION -> if (floor.talker != null) "taken" else "idle"
             else -> "idle"

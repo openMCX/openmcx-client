@@ -334,4 +334,45 @@ class FloorParticipantTest {
         advanceTimeBy(5000)
         assertEquals(0, sent.count { it.type == FloorType.REQUEST })
     }
+
+    /**
+     * TS 24.380 §6.2.4.7.2 ('MCPTT call release - 1'): 1. floor control messages and timers stop, 2. the media stops, 3.
+     * 'Releasing', in which nothing received is handled; the Floor Release of a talker who hangs up goes once.
+     */
+    @Test
+    fun callReleaseStopsFloorControl() = runTest {
+        val p = participant()
+        p.start(); p.request(); runCurrent()
+        p.receive(granted(5)); sent.clear()
+        p.releaseCall()
+        assertEquals(FloorState.RELEASING, p.state.value)
+        assertEquals("stop", events.last())
+        p.receive(idle(1)); p.receive(granted(6)); p.request(); p.release(); p.releaseCall()
+        advanceTimeBy(10_000)
+        assertEquals("one Floor Release, no T100, no Floor Ack", listOf(FloorType.RELEASE), sent.map { it.type })
+        assertEquals(FloorState.RELEASING, p.state.value)
+        p.stop()
+        assertEquals(FloorState.START_STOP, p.state.value)
+    }
+
+    /** §6.2.4.7.2 1. in 'U: pending Request' (T101), 'U: queued' (T104) and 'U: pending Release' (T100). */
+    @Test
+    fun callReleaseStopsTheTimersOfEachState() = runTest {
+        val pending = participant()
+        pending.start(); pending.request(); runCurrent(); sent.clear()
+        pending.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(emptyList<FloorMessage>(), sent)
+        val queued = participant()
+        queued.start(); queued.request(); runCurrent()
+        queued.receive(FloorMessage(FloorType.QUEUE_POSITION_INFO, 1, false, listOf(FloorField.QUEUE_INFO to byteArrayOf(2, 1))))
+        assertTrue(queued.requestQueuePosition()); runCurrent(); sent.clear()
+        queued.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(emptyList<FloorMessage>(), sent)
+        // The user releases PTT and at once hangs up: the one Floor Release is not lost.
+        val releasing = participant()
+        releasing.start(); releasing.request(); runCurrent(); releasing.receive(granted(5)); sent.clear()
+        releasing.release(); releasing.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(listOf(FloorType.RELEASE), sent.map { it.type })
+        assertFalse("no request given up after the release", "failed" in events || "queue timeout" in events)
+    }
 }

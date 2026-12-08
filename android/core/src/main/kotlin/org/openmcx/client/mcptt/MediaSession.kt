@@ -345,6 +345,9 @@ class MediaSession(
     override fun queuedGrantLapsed() { cancelPrepared(); floorEvents?.queuedGrantLapsed() }
     override fun queueTimeout() { cancelPrepared(); floorEvents?.queueTimeout() }
 
+    /** TS 24.380 §6.2.4.7.2: the call is about to be released (BYE) or left (REFER "BYE"): its floor control ends now. */
+    suspend fun releaseCall() { if (this::floor.isInitialized) floor.releaseCall() }
+
     suspend fun stop() {
         stopped = true
         if (this::floor.isInitialized) floor.stop()

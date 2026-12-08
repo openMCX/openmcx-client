@@ -13,8 +13,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** The on-network floor participant's states (TS 24.380 §6.2.4), 'U: queued' (§6.2.4.9) included. */
-enum class FloorState { START_STOP, NO_PERMISSION, PENDING_REQUEST, QUEUED, HAS_PERMISSION, PENDING_RELEASE }
+/** The on-network floor participant's states (TS 24.380 §6.2.4), 'U: queued' (§6.2.4.9) and 'Releasing' included. */
+enum class FloorState { START_STOP, NO_PERMISSION, PENDING_REQUEST, QUEUED, HAS_PERMISSION, PENDING_RELEASE,
+    /** The call is being released or left (§6.2.4.8): no floor control message is sent or handled any more. */
+    RELEASING }
 
 /** What the floor participant tells the call about (media and the user). */
 interface FloorListener {
@@ -208,13 +210,38 @@ class FloorParticipant(
     private suspend fun startRelease(dualFloor: Boolean = false) {
         _state.value = FloorState.PENDING_RELEASE
         val bits = indicator().let { if (dualFloor) it or FloorIndicator.DUAL_FLOOR else it }
-        retransmit(FloorMessage.release(serverSsrc, indicator = bits), t100Ms, c100) {
+        // The first one goes at once, not from the timer's job: a hang-up that follows stops T100 ([releaseCall]) and
+        // must not take back the Floor Release of the user's own release.
+        val release = FloorMessage.release(serverSsrc, indicator = bits)
+        sendOnce(release)
+        retransmit(release, t100Ms, c100, sentFirst = true) {
             // T100 expired C100 times: consider the floor released (§6.2.4.6.3).
             if (_state.value == FloorState.PENDING_RELEASE) _state.value = FloorState.NO_PERMISSION
         }
     }
 
-    /** The call ended (§6.2.4.9): stop everything. */
+    /**
+     * TS 24.380 §6.2.4.7.2 (in any state, 'MCPTT call release - 1'): the call is going to be released or left: 1. no
+     * more floor control messages, all timers stopped; 2. the media stops; 3. 'Releasing', until [stop] (§6.2.4.8.2).
+     * A user who hangs up while talking has first released the floor: that one Floor Release is sent, not repeated.
+     */
+    suspend fun releaseCall() = lock.withLock {
+        if (_state.value == FloorState.START_STOP || _state.value == FloorState.RELEASING) return@withLock
+        timer?.cancel(); timer = null
+        leaveQueue()
+        val talking = _state.value == FloorState.HAS_PERMISSION
+        try {
+            if (talking) {
+                listener.stopTalking()
+                delay(RELEASE_AFTER_SPEECH_MS) // as [release]
+                sendOnce(FloorMessage.release(serverSsrc, indicator = indicator()))
+            }
+        } finally {
+            _state.value = FloorState.RELEASING
+        }
+    }
+
+    /** The call ended (§6.2.4.8.2): stop everything, 'Start-stop'. */
     suspend fun stop() = lock.withLock {
         timer?.cancel()
         leaveQueue()
@@ -224,7 +251,7 @@ class FloorParticipant(
 
     /** A floor control message from the floor control server. */
     suspend fun receive(message: FloorMessage) = lock.withLock {
-        if (_state.value == FloorState.START_STOP) return@withLock
+        if (_state.value == FloorState.START_STOP || _state.value == FloorState.RELEASING) return@withLock
         if (message.ackRequired) send(FloorMessage.ack(serverSsrc, message.type))
         when (message.type) {
             FloorType.GRANTED -> when (_state.value) {
@@ -340,11 +367,14 @@ class FloorParticipant(
         return true
     }
 
-    private fun retransmit(message: FloorMessage, periodMs: Long, limit: Int, expired: suspend () -> Unit) {
+    /** Send [message] now; one that the socket refuses is lost, as on the network. */
+    private suspend fun sendOnce(message: FloorMessage) { try { send(message) } catch (e: java.io.IOException) { } }
+
+    private fun retransmit(message: FloorMessage, periodMs: Long, limit: Int, sentFirst: Boolean = false, expired: suspend () -> Unit) {
         timer?.cancel()
         timer = scope.launch {
             repeat(limit) {
-                send(message)
+                if (it > 0 || !sentFirst) send(message)
                 delay(periodMs)
             }
             lock.withLock { expired() }

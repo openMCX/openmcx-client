@@ -1806,7 +1806,7 @@ class McpttService(
         if (call.preEstablished) {
             // TS 24.379 §6.2.4.2: a call over the pre-established session is left by REFER "BYE"; the session stays.
             if (!call.outgoing && call.state == "ringing") { call.answered.complete(false); return }
-            call.media?.let { m -> if (m.isStarted && m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+            call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
             // §17.2.4.2.1: an ad hoc call left can be rejoined (§17.2.5.2.1); §17.2.3.2.1: its originator releases it for all.
             if (call.type == CallType.ADHOC) lastAdhoc = call
             adhocReleaseForAll(call, releaseAll)
@@ -1818,7 +1818,7 @@ class McpttService(
         if (dialog != null) adhocReleaseForAll(call, releaseAll)
         when {
             dialog != null -> {
-                call.media?.let { m -> if (m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+                call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
                 val bye = ua.inDialog(dialog, "BYE")
                 if (call.type == CallType.ADHOC && call.outgoing && releaseAll) bye.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
                 runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
