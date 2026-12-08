@@ -2772,7 +2772,8 @@ class Lab:
     def s72_pre_session_priority(self) -> None:
         # TS 24.282 §9.2.5.3.1.1 3A)-3D) with §6.2.8.1.1: an emergency group session with an alert over alice's session;
         # the location of the alert in the REFER's body (§6.2.8.1.1 3)b)); then its cancel by re-INVITE in the
-        # session's dialog (§6.2.8.1.3). Needs --priority.
+        # session's dialog (§6.2.8.1.3), which ends her alert too (3)b): the user's alert would otherwise stay up, and
+        # with it her emergency state, for the sessions below and the scenarios that follow). Needs --priority.
         self.cmd(A, "location-position", "48.85", "2.35", ok=False)
         p = self.pre_establish(A)
         opened = self.cmd(A, "sds-session", f"group={GROUP}", "emergency", "alert")
@@ -2780,8 +2781,11 @@ class Lab:
         for c in (B, C):
             leg = self.last_media(c, "session", False, f"{c} joins the emergency session", lambda x: x["state"] == "open")
             self.check(f"{c} learns the group's emergency", leg["emergency"], leg=leg)
-        cancelled = self.cmd(A, "sds-session-priority", "emergency", "off")
+        cancelled = self.cmd(A, "sds-session-priority", "emergency", "off", "alert")
         self.check("alice cancels the emergency within the session", not cancelled["emergency"], session=cancelled)
+        up = lambda: GROUP in (self.alerts(A)["mea"].get("mcdata") or {}) or self.alerts(A)["emergency_state"].get("mcdata")
+        self.wait("alice's alert ends with the emergency", lambda: not up(), timeout=15)
+        self.check("alice's alert and emergency state end with the emergency", not up(), alerts=self.alerts(A)["mea"])
         for c in (B, C):
             self.last_media(c, "session", False, f"{c} learns the cancel", lambda x: x["state"] == "open" and not x["emergency"])
         self.cmd(A, "sds-session", "close")
