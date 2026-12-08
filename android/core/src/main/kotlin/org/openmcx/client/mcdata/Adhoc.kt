@@ -14,27 +14,43 @@ import java.util.UUID
 /**
  * The target of an ad hoc group communication (TS 24.282 §24.2.2.1.1, §9.2.2.2.1 step 3A), written as the reference
  * client's `adhoc=<spec>`: the MCData IDs (and functional aliases, §9.2.2.2.1 step 3A b ii) of its participants
- * ("ID,ID,..."), participant criteria ("criteria=<criteria>"), or an ad hoc group already created ("group=<ad hoc group>").
+ * ("ID,ID,..."), participant criteria ("criteria=<criteria>"), an ad hoc group already created ("group=<ad hoc group>"),
+ * or the ad hoc group of an ad hoc group emergency alert, [alert]: "alert=<ad hoc group>" ("alert": the ongoing one,
+ * [McdataService.adhocTarget]).
  */
-data class AdhocTarget(val participants: List<String> = emptyList(), val criteria: String? = null, val group: String? = null) {
+data class AdhocTarget(val participants: List<String> = emptyList(), val criteria: String? = null, val group: String? = null,
+                       val alert: Boolean = false) {
     /** The resource list of the participants, when they are listed (§9.2.2.2.1 step 3A a ii). */
     fun resourceLists(): List<Part> = if (participants.isEmpty()) emptyList()
         else listOf(Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(participants).toByteArray()))
 
-    /** The mcdata-info of the request: the criteria (§24.2.2.1.1 step 5) or the ad hoc group already created. */
-    fun info(base: McdataInfo) = base.copy(participantCriteria = criteria, requestUri = group)
+    /**
+     * The mcdata-info of the request: the criteria (§24.2.2.1.1 step 5) or the ad hoc group already created; following an
+     * ad hoc group emergency alert (§24.2.2.1.1 5)e)ii), 6)f)ii), §9.2.2.2.1 3A, §24.2.2.2.1 10)) the alert's group with
+     * <adhoc-grp-emg-alert-grp-ind> "true".
+     */
+    fun info(base: McdataInfo) = base.copy(participantCriteria = criteria, requestUri = group, adhocAlertGroup = if (alert) true else null)
+
+    /**
+     * Whether a REFER within the pre-established session can name it (§24.2.2.2.1 8), 9), 10): the users, the criteria or
+     * the group of an alert); another ad hoc group already created goes on demand (as the Linux client).
+     */
+    val overSession: Boolean get() = group == null || alert
 
     val label: String get() = group ?: criteria?.let { "criteria $it" } ?: participants.joinToString(",")
 
     companion object {
         const val PREFIX = "adhoc="
+        const val ALERT = "alert"
 
         fun parse(spec: String): AdhocTarget = when {
             spec.startsWith("criteria=") -> AdhocTarget(criteria = spec.removePrefix("criteria=").takeIf { it.isNotBlank() })
+            spec == ALERT -> AdhocTarget(alert = true)
+            spec.startsWith("$ALERT=") -> AdhocTarget(group = spec.removePrefix("$ALERT=").takeIf { it.isNotBlank() }, alert = true)
             spec.startsWith("group=") -> AdhocTarget(group = spec.removePrefix("group=").takeIf { it.isNotBlank() })
             else -> AdhocTarget(spec.split(',').map { it.trim() }.filter { it.isNotEmpty() })
-        }.also { if (it.participants.isEmpty() && it.criteria == null && it.group == null)
-            throw SdsError("an ad hoc group needs MCData IDs, criteria=<criteria> or group=<ad hoc group>") }
+        }.also { if (it.participants.isEmpty() && it.criteria == null && it.group == null && !it.alert)
+            throw SdsError("an ad hoc group needs MCData IDs, criteria=<criteria>, group=<ad hoc group> or alert[=<ad hoc group>]") }
 
         /** The ad hoc target of [target] when it is written `adhoc=...`, else null. */
         fun of(target: String): AdhocTarget? = if (target.startsWith(PREFIX)) parse(target.removePrefix(PREFIX)) else null
@@ -88,10 +104,11 @@ internal object AdhocRequest {
  * configuration's <allow-adhoc-group-data-comn-support> checked, as §24.2.2.1.1 has for an ad hoc group session: over the
  * signalling plane the server decides.
  */
-suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, disposition: DispositionRequest? = null,
+suspend fun McdataService.sendAdhoc(to: AdhocTarget, text: String, disposition: DispositionRequest? = null,
                                     conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null,
                                     payloadType: Int = PayloadType.TEXT, applicationId: Int? = null,
                                     extendedApplicationId: ExtendedApplicationId? = null): SentSds {
+    val target = adhocTarget(to)
     val data = DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8))))
     // §9.2.1.1 2)b): above the service configuration's <max-payload-size-sds-cplane-bytes> (the provisioning's until it is
     // read), over the media plane.
@@ -123,4 +140,15 @@ suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, dispositi
 }
 
 /** The `adhoc=` spec of a target, as [AdhocTarget.parse] reads it. */
-fun AdhocTarget.spec(): String = group?.let { "group=$it" } ?: criteria?.let { "criteria=$it" } ?: participants.joinToString(",")
+fun AdhocTarget.spec(): String = if (alert) group?.let { "${AdhocTarget.ALERT}=$it" } ?: AdhocTarget.ALERT else group?.let { "group=$it" } ?: criteria?.let { "criteria=$it" } ?: participants.joinToString(",")
+
+/**
+ * TS 24.282 §24.2.2.1.1 NOTE 1: [target], with the ad hoc group of the ongoing ad hoc group emergency alert where it names
+ * none; an [SdsError] when no such alert is known.
+ */
+fun McdataService.adhocTarget(target: AdhocTarget): AdhocTarget = if (!target.alert || target.group != null) target
+    else target.copy(group = adhocAlertGroup() ?: throw SdsError("no ad hoc group emergency alert is ongoing"))
+
+/** The same for a target as it is written ([AdhocTarget.PREFIX]); any other target as it is. */
+internal fun McdataService.adhocTarget(target: String): String =
+    AdhocTarget.of(target)?.let { AdhocTarget.PREFIX + adhocTarget(it).spec() } ?: target

@@ -57,7 +57,7 @@ internal object McdataCommands {
         }
         // TS 24.282 §21.2: msgstore <operation> ..., one message store or notification client procedure per operation
         "msgstore" -> msgstore(args)
-        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>> <text…> [--disposition d]
+        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>|alert[=<ad hoc group>]> <text…> [--disposition d]
         // (the media plane takes the same target as adhoc=<...> in sds-media, sds-session and fd-media; fa=<alias> there
         // names a functional alias, TS 24.282 §22)
         "sds-adhoc" -> {

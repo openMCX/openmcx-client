@@ -388,7 +388,7 @@ class DebugControl(private val context: Context) {
         // The MCData media plane (MSRP; the phone is the active endpoint). Targets are an MCData ID or group=<group>.
         // TS 24.282 §9.2.3.2.3: sds-media <target> <text…> [--disposition none|delivery|read|delivery-read]
         "sds-media" -> sdsMedia(args)
-        // §9.2.4.2.3: sds-session <target> [emergency|imminent] [alert] | send [delivery|read|both] <text…> | close [all]
+        // §9.2.4.2.3: sds-session <target> [emergency|imminent] [alert] | rejoin (the last ad hoc group one, §24.2.5) | send [delivery|read|both] <text…> | close [all]
         "sds-session" -> sdsSession(args)
         // §6.2.8: sds-session-priority emergency|imminent on|off [alert] (a re-INVITE in the open session; "alert": the
         // emergency alert raised or cancelled with it)
@@ -949,6 +949,7 @@ class DebugControl(private val context: Context) {
             media().close(reason = if (args.getOrNull(1) == "all") "SIP;cause=200;text=\"User requested release\"" else null)
             "released"
         }
+        "rejoin" -> mediaJson(media().rejoinAdhoc())
         null -> media().session?.let(::mediaJson) ?: JSONObject.NULL
         else -> {
             val (target, group) = mediaTarget(args[0])
@@ -979,6 +980,7 @@ class DebugControl(private val context: Context) {
         .put("file", c.fileName).put("size", c.fileSize).put("sha256", c.sha256).put("path", c.filePath)
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
         .put("messages", JSONArray(c.messages.map { it.take(120) })).put("pre_established", c.preEstablished)
+        .put("session_identity", c.sessionIdentity)
         .put("resource_priority", c.resourcePriority)
         .put("priority_states", Engine.mcdataMedia?.priority?.states?.let { JSONObject(it.names()) })
         .put("application_id", c.applicationId).put("extended_application_id", c.extendedApplicationId?.data)

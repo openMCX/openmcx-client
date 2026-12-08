@@ -50,6 +50,7 @@ class PreEstablishedTest {
     private val bob = "sip:bob.mcdata@mcx.test"
     private val group = "sip:operations@mcx.test"
     private val sessionUri = "sip:mcdata-session@mcx.test;mcdata-pre-session=ab12"
+    private val adhocGroup = "sip:adhoc-1@mcx.test"
     private val focus = "sip:mcdata-session@mcx.test;session=77"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val endpoint = PassiveEndpoint()
@@ -98,6 +99,7 @@ class PreEstablishedTest {
         /** What the function does after a REFER that starts a communication: the re-INVITE state it sends, or none. */
         var outcome: String? = "establish-success"
         var grant = McdataInfo()
+        private var adhocCommunication = false
         private val cseq = AtomicInteger(10)
         override var protection: McdataProtection? = null
         override val userId = alice
@@ -124,6 +126,15 @@ class PreEstablishedTest {
             refers += Triple(uri, parts, headers)
             if (referStatus >= 300) return SipResponse(referStatus, "Forbidden", Headers().add("Warning", "399 mcdata \"233 not authorised\""))
             val leave = headers.first { it.first == "Refer-To" }.second.contains("method=BYE")
+            // TS 24.282 §24.3.2.2.1, §24.3.3.2.1: an ad hoc group communication's REFER, or its leave: the 2xx, no re-INVITE.
+            val adhoc = parts.firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { McdataInfo.parse(it.text).requestType }?.startsWith("adhoc-") == true
+            if (adhoc || (leave && adhocCommunication)) {
+                adhocCommunication = adhoc
+                val out = Headers().add("Refer-Sub", "false")
+                if (leave) return SipResponse(200, "OK", out)
+                out.add("Contact", "<$focus>;isfocus").add("Content-Type", McdataInfo.CONTENT_TYPE)
+                return SipResponse(200, "OK", out, McdataInfo(callingGroupId = adhocGroup).encode().toByteArray())
+            }
             val state = if (leave) "terminated" else outcome
             if (state != null) scope.launch { delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>") }
             return SipResponse(200, "OK", Headers().add("Refer-Sub", "false"))
@@ -488,11 +499,116 @@ class PreEstablishedTest {
         assertTrue(runCatching { media.sessionSend("secret") }.exceptionOrNull() is SdsError)
     }
 
-    /** An ad hoc group or functional alias target is not a URI for the REFER's entry: these communications go on demand. */
-    @Test fun adhocAndAliasTargetsGoOnDemand() = runBlocking {
+    /** §24.2.2.2.1 8), 12), §24.2.4.2.1, §24.2.3.2.1, §24.2.5.2.1 (D28): an ad hoc group session within the session. */
+    @Test fun anAdhocSessionLeftRejoinedAndReleased() = runBlocking {
         val (function, services) = established()
         val media = services.second
-        val targets = listOf("adhoc=$bob,sip:carol.mcdata@mcx.test", "fa=sip:dispatcher.fa@mcx.test")
+        val carol = "sip:carol.mcdata@mcx.test"
+        val c = media.openSession("adhoc=$bob,$carol", group = false)
+        assertEquals(1, function.invites.size)
+        val (uri, parts, headers) = function.refers[0]
+        assertEquals(sessionUri, uri)
+        assertEquals("false", header(headers, "Refer-Sub"))
+        assertEquals("norefersub", header(headers, "Supported"))
+        assertEquals("multiple-refer", header(headers, "Require"))
+        assertEquals("pre@x;local-tag=lt;remote-tag=rt", header(headers, "Target-Dialog"))
+        assertEquals(Icsi.MCDATA_SDS, header(headers, "P-Preferred-Service"))
+        val contact = header(headers, "Contact")!!
+        assertTrue(contact, contact.contains(";+g.3gpp.mcdata.sds;+g.3gpp.mcdata;") && contact.contains("mcdata.sds,urn"))
+        assertTrue(headers.none { it.first == "Accept-Contact" })
+        // The SDP first, the list, the MCData-Info: bodies of the REFER itself.
+        assertEquals(listOf("application/sdp", ResourceLists.CONTENT_TYPE, McdataInfo.CONTENT_TYPE), parts.map { it.mediaType })
+        assertEquals("<" + header(headers, "Refer-To")!!.removePrefix("<cid:"), parts[1].headers.single { it.first == "Content-ID" }.second)
+        val entries = ResourceLists.parse(parts[1].text)
+        assertEquals(listOf(bob, carol), entries.map { it.substringBefore('?') })
+        val fields = entries[0].substringAfter('?').split('&').map { String(McdataPreSession.unescapeUriHeader(it)) }
+        assertEquals("Accept-Contact=*;+g.3gpp.mcdata.sds;require;explicit", fields[0])
+        assertTrue(fields[1], fields[1].startsWith("Accept-Contact=*;+g.3gpp.icsi-ref=") && "mcdata.sds" in fields[1])
+        val sdp = MsrpMedia.parse(parts[0].text)
+        assertEquals("actpass" to "sendrecv", sdp.setup to sdp.direction)
+        assertEquals("adhoc-group-sds-session", info(parts).requestType)
+        assertEquals("urn:uuid:1", info(parts).clientId)
+        // Its 2xx establishes it: the ad hoc group and the session identity.
+        assertTrue(c.open && c.preEstablished)
+        assertEquals(adhocGroup, c.group)
+        assertEquals(focus, c.sessionIdentity)
+        assertFalse(media.preSession.usable)
+        media.sessionSend("hello")
+        // §24.2.4.2.1: left by the REFER "BYE", whose 2xx frees the session.
+        media.close(c)
+        val leave = function.refers[1].third
+        assertEquals("<$focus;method=BYE>", header(leave, "Refer-To"))
+        assertNull(header(leave, "Reason"))
+        assertTrue(header(leave, "Contact")!!.contains("+g.3gpp.mcdata;"))
+        assertTrue(media.preSession.usable)
+        // §24.2.5.2.1: rejoined.
+        val again = media.rejoinAdhoc()
+        val (_, body, rejoin) = function.refers[2]
+        val referTo = header(rejoin, "Refer-To")!!.removeSurrounding("<", ">")
+        assertEquals(focus, referTo.substringBefore('?'))
+        assertEquals(2, Regex("[?&]Accept-Contact=").findAll(referTo).count())
+        val embedded = McdataPreSession.parseEntryUri(referTo).second.single()
+        assertEquals(McdataInfo.CONTENT_TYPE, embedded.mediaType)
+        assertEquals("adhoc-group-sds-session", McdataInfo.parse(embedded.text).requestType)
+        assertEquals(listOf("application/sdp", McdataInfo.CONTENT_TYPE), body.map { it.mediaType })
+        assertEquals(adhocGroup, info(body).requestUri)
+        assertTrue(again.open)
+        // §24.2.3.2.1 8A): released for all.
+        media.close(again, "SIP;cause=200;text=\"User requested release\"")
+        assertEquals("SIP;cause=200;text=\"User requested release\"", header(function.refers[3].third, "Reason"))
+        assertTrue(function.byes.isEmpty())
+        assertEquals(1, function.invites.size)
+    }
+
+    /** §24.2.2.2.1 9): by criteria, the Refer-To names the MCData-Info; 10): the group of an ad hoc alert, the list's entry. */
+    @Test fun adhocByCriteriaAndOnAnAlertsGroup() = runBlocking {
+        val (function, services) = established()
+        val (sds, media) = services
+        media.sendStandalone("adhoc=criteria=medics", "hello", group = false)
+        val (_, parts, headers) = function.refers[0]
+        assertEquals(2, headers.count { it.first == "Accept-Contact" })
+        assertEquals(listOf("application/sdp", McdataInfo.CONTENT_TYPE), parts.map { it.mediaType })
+        assertEquals("<" + header(headers, "Refer-To")!!.removePrefix("<cid:"), parts[1].headers.single { it.first == "Content-ID" }.second)
+        assertEquals("medics", info(parts).participantCriteria)
+        assertEquals("sendonly", MsrpMedia.parse(parts[0].text).direction)
+        waitFor("left") { function.refers.size == 2 && media.preSession.usable }
+        sds.adhocAlertGroup = { "sip:adhoc-a@mcx.test" }
+        media.close(media.openSession("adhoc=alert", group = false))
+        val alert = function.refers[2].second
+        assertEquals(listOf("sip:adhoc-a@mcx.test"), ResourceLists.parse(alert[1].text).map { it.substringBefore('?') })
+        assertEquals(true, info(alert).adhocAlertGroup)
+        // A refused one leaves the session free.
+        function.referStatus = 403
+        assertEquals(403, (runCatching { media.openSession("adhoc=$bob", group = false) }.exceptionOrNull() as SdsError).status)
+        assertTrue(media.preSession.usable)
+    }
+
+    /** §24.2.2.2.1 12), 13): a file to an ad hoc group: the FD ICSI, the file's SDP and the FD SIGNALLING PAYLOAD. */
+    @Test fun anAdhocFileWithinTheSession() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val c = media.sendFile("adhoc=$bob", group = false, name = "a.txt", contents = "file".toByteArray())
+        val (_, parts, headers) = function.refers[0]
+        assertEquals(Icsi.MCDATA_FD, header(headers, "P-Preferred-Service"))
+        assertTrue(header(headers, "Contact")!!.contains("+g.3gpp.mcdata.fd"))
+        assertEquals(listOf("application/sdp", ResourceLists.CONTENT_TYPE, McdataInfo.CONTENT_TYPE, McdataService.SIGNALLING), parts.map { it.mediaType })
+        val sdp = MsrpMedia.parse(parts[0].text)
+        assertEquals(listOf(McdataService.SIGNALLING), sdp.acceptTypes)
+        assertTrue(sdp.fileSelector!!.contains("a.txt"))
+        assertEquals("sendonly", sdp.direction)
+        assertEquals("adhoc-group-fd-session", info(parts).requestType)
+        assertEquals("delivered", c.state)
+        waitFor("left") { function.refers.size == 2 }
+        assertEquals(Icsi.MCDATA_FD, header(function.refers[1].third, "P-Preferred-Service"))
+        assertTrue(function.byes.isEmpty())
+        assertTrue(media.preSession.usable)
+    }
+
+    /** A known ad hoc group and a functional alias are not named in a REFER: these communications go on demand. */
+    @Test fun adhocGroupAndAliasTargetsGoOnDemand() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val targets = listOf("adhoc=group=$adhocGroup", "fa=sip:dispatcher.fa@mcx.test")
         for (target in targets) runCatching { media.sendStandalone(target, "hello", group = false) }
         for (target in targets) runCatching { media.openSession(target, group = false) }
         assertTrue(function.refers.isEmpty())

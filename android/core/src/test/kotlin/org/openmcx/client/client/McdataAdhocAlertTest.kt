@@ -198,4 +198,21 @@ class McdataAdhocAlertTest {
         assertTrue("$error", error!!.message!!.contains("allow-adhoc-group-data-comn-support"))
         assertTrue(cores.last().requests.none { it.method == "INVITE" })
     }
+
+    /** §9.2.2.2.1 3A) (D29): an ad hoc SDS that follows the ad hoc alert names its group, with neither list nor criteria. */
+    @Test fun anSdsOnTheAlertsGroup() = runBlocking {
+        start()
+        val sds = org.openmcx.client.mcdata.McdataService(client)
+        sds.adhocAlertGroup = { alerts.adhocAlertGroup() }
+        val target = org.openmcx.client.mcdata.AdhocTarget.parse("alert")
+        assertTrue(runCatching { sds.sendAdhoc(target, "help") }.isFailure)
+        raise()
+        sds.sendAdhoc(target, "help")
+        val info = sent().last().info()
+        assertEquals("ad-hoc-group-sds", info.requestType)
+        assertEquals(adhocGroup, info.requestUri)
+        assertEquals(true, info.adhocAlertGroup)
+        assertNull(info.participantCriteria)
+        assertNull(sent().last().part(org.openmcx.client.body.ResourceLists.CONTENT_TYPE))
+    }
 }
