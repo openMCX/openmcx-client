@@ -33,11 +33,48 @@ open class CallProtection(
     /** MCVideo (TS 33.180 CS-IDs 2/3, 5, 8) or MCPTT (CS-IDs 0/1, 4, 6), the service whose keys these are. */
     protected val mcvideo: Boolean = true,
 ) {
-    /** The CSK of floor or transmission control, replaced by [rekeyControl]; its SRTCP material. */
-    @Volatile var csk: KeyMessage? = csk
-        private set
-    @Volatile private var floor: SecurityMaterial? = csk?.let { SrtpKeys.floorControl(it, mcvideo = mcvideo) }
-    private val floors = HashMap<Long, SecureStream>()
+    /**
+     * Floor or transmission control under a CSK: its SRTCP material and streams, by SSRC. The calls over one
+     * pre-established session share one ([continueControl]), so every use is under the one lock.
+     */
+    private class Control(@Volatile var csk: KeyMessage, private val mcvideo: Boolean) {
+        private var material = SrtpKeys.floorControl(csk, mcvideo = mcvideo)
+        /** Every stream sent is kept: one made again would start at index 0 under the same key. */
+        private val sent = HashMap<Long, SecureStream>()
+        /** The streams received, the one unused for longest dropped beyond [RECEIVED_STREAMS]. */
+        private val received = object : LinkedHashMap<Long, SecureStream>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, SecureStream>) = size > RECEIVED_STREAMS
+        }
+
+        @Synchronized fun protect(packet: ByteArray, ssrc: Long): ByteArray =
+            sent.getOrPut(ssrc) { SecureStream(material, ssrc) }.protectRtcp(packet)
+
+        /** A packet that fails to authenticate creates no stream. */
+        @Synchronized fun unprotect(packet: ByteArray, ssrc: Long): ByteArray {
+            val stream = received[ssrc] ?: SecureStream(material, ssrc)
+            return stream.unprotectRtcp(packet).also { received[ssrc] = stream }
+        }
+
+        /** False when [next] is the CSK in use. With [goesOn] false the streams received end with the old key. */
+        @Synchronized fun rekey(next: KeyMessage, goesOn: Boolean): Boolean {
+            if (csk.csbId == next.csbId) {
+                if (!csk.key.contentEquals(next.key) || !csk.random.contentEquals(next.random)) throw SrtpError("CSK ID collision")
+                csk = next
+                return false
+            }
+            // Derived first: a failure leaves the call's key and streams as they were.
+            val derived = SrtpKeys.floorControl(next, mcvideo = mcvideo)
+            if (!goesOn) received.clear()
+            for (stream in sent.values + received.values) stream.rekey(derived)
+            material = derived
+            csk = next
+            return true
+        }
+    }
+
+    @Volatile private var control: Control? = csk?.let { Control(it, mcvideo) }
+    /** The CSK of floor or transmission control, replaced by [rekeyControl]. */
+    val csk: KeyMessage? get() = control?.csk
     private val sent = HashMap<Long, SecureStream>()
     private val received = HashMap<Long, SecureStream>()
     @Volatile var failures = 0
@@ -50,7 +87,7 @@ open class CallProtection(
     }
 
     open val protectsMedia get() = sentMedia != null
-    val protectsControl get() = floor != null
+    val protectsControl get() = control != null
 
     /** Whether [key] may be used now (TS 33.180 E.6.9, E.6.10): not revoked and before a non-zero Expiry time. */
     protected fun inUse(key: KeyMessage?): Boolean {
@@ -86,13 +123,16 @@ open class CallProtection(
         if (!inUse(mediaKey)) null else on(received, it, packet, 8) { s -> s.unprotectRtp(packet) }
     } ?: packet.takeIf { receivedMedia == null }
 
-    fun protectControl(packet: ByteArray): ByteArray? = synchronized(floors) {
-        floor?.let { if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.protectRtcp(packet) } } ?: packet.takeIf { floor == null }
+    /** [action] under the control key; the packet itself without one, null when the key or the packet is refused. */
+    private fun controlled(packet: ByteArray, action: Control.(ByteArray, Long) -> ByteArray): ByteArray? {
+        val held = control ?: return packet
+        if (!inUse(held.csk)) return null
+        return try { held.action(packet, u32(packet, 4)) } catch (e: SrtpError) { failures++; null }
     }
 
-    fun unprotectControl(packet: ByteArray): ByteArray? = synchronized(floors) {
-        floor?.let { if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.unprotectRtcp(packet) } } ?: packet.takeIf { floor == null }
-    }
+    fun protectControl(packet: ByteArray): ByteArray? = controlled(packet) { p, ssrc -> protect(p, ssrc) }
+
+    fun unprotectControl(packet: ByteArray): ByteArray? = controlled(packet) { p, ssrc -> unprotect(p, ssrc) }
 
     /**
      * TS 24.379 and TS 24.281 clause 7.2.5 with TS 33.180 clause 9.4.6: the user's CSK changed (a key download, clause
@@ -103,39 +143,26 @@ open class CallProtection(
      * starts later starts at index 0 under it. Only one floor key is held: packets in flight under the old MKI are
      * dropped (as the Linux client's ProtectedCall::set_floor). A re-delivery of the same CSK-ID only updates its
      * properties. Nothing changes for a call without protected floor control. False when nothing was re-keyed.
+     *
+     * [goesOn] false: for a pre-established session no call is over. The server may then start its streams anew under
+     * the new CSK (those of no call end with the old key: libmcx ProtectedCall::set_floor), so the replay lists go; a
+     * packet under the old key cannot be replayed under the new one. This client's own indexes still go on.
      */
-    fun rekeyControl(next: KeyMessage): Boolean = synchronized(floors) {
-        val held = csk ?: return false
-        if (floor == null) return false
-        if (held.csbId == next.csbId) {
-            if (!held.key.contentEquals(next.key) || !held.random.contentEquals(next.random)) throw SrtpError("CSK ID collision")
-            csk = next
-            return false
-        }
-        // Derived first: a failure leaves the call's key and streams as they were.
-        val material = SrtpKeys.floorControl(next, mcvideo = mcvideo)
-        for (stream in floors.values) stream.rekey(material)
-        floor = material
-        csk = next
-        true
-    }
+    fun rekeyControl(next: KeyMessage, goesOn: Boolean = true): Boolean = control?.rekey(next, goesOn) ?: false
 
     /**
-     * This call's floor or transmission control goes on from [previous]'s, of an earlier call on the same media (one over
-     * the same pre-established session): the SSRCs are the same, so under the CSK each stream keeps its SRTCP index and
-     * replay list (RFC 3711 section 3.4; RFC 7714 section 8.4: no index is used twice under a key).
+     * This call's floor or transmission control goes on from [previous]'s, on the same media (the pre-established
+     * session it is over): the SSRCs are the same, so under the CSK each stream keeps its SRTCP index and replay list
+     * (RFC 3711 section 3.4; RFC 7714 section 8.4: no index is used twice under a key). From here on the two share one
+     * state, re-keyed to this call's CSK if that is another: a last packet of the call before takes an index of its own.
+     * Called before the first packet of this call.
      */
     fun continueControl(previous: CallProtection) {
-        if (previous === this) return
-        synchronized(previous.floors) {
-            synchronized(floors) {
-                val material = floor ?: return
-                for ((ssrc, stream) in previous.floors) {
-                    if (previous.csk?.csbId != csk?.csbId) stream.rekey(material)
-                    floors[ssrc] = stream
-                }
-            }
-        }
+        val held = previous.control ?: return
+        val own = control ?: return
+        if (held === own) return
+        held.rekey(own.csk, goesOn = false)
+        control = held
     }
 
     /**
@@ -182,6 +209,8 @@ open class CallProtection(
     }
 
     companion object {
+        private const val RECEIVED_STREAMS = 64
+
         /** The clock of the key times: Unix seconds. */
         val unixNow: () -> Long = { Mikey.nowNtp() - Mikey.NTP_EPOCH }
 

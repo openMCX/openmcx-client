@@ -493,7 +493,10 @@ class McpttService(
     }
 
     internal val protectedMedia get() = client.config.security?.protectMedia == true
-    private val protectedFloor get() = client.config.security?.protectFloor == true
+    internal val protectedFloor get() = client.config.security?.protectFloor == true
+
+    /** The packet keys of a call whose speech is in the clear: floor control under the CSK when it is protected. */
+    internal fun clearSpeech(call: Call): CallProtection? = protection(null, localInitiator = false, gmk = null, call = call)
 
     /**
      * The call's packet keys (MCPTT CS-IDs, TS 33.180 annex E): floor control under the CSK (9.4), a private call's
@@ -849,6 +852,7 @@ class McpttService(
         pck?.let { event("call ${call.id}: PCK %08x for $peer".format(it.first.csbId)) }
         call.media = media
         try {
+            if (overPre) preSession.continued(protection)
             // §6.2.8.1.1 2), 5) (an emergency group call: "MEGC 2", "MEG 4" unless "MEG 2", the MCPTT emergency state set),
             // §6.2.8.1.9 1) (an imminent peril one: "MIGC 2", "MIG 4" unless "MIG 2"), as the request goes; a release before
             // the answer undoes them (§6.2.8.1.17, [release]).
@@ -1094,7 +1098,7 @@ class McpttService(
                 throw CallError(why)
             }
             call.securityGroup = keying.group
-            media.protection = protection(null, localInitiator = true, gmk = key, call = call)
+            media.protection = preSession.continued(protection(null, localInitiator = true, gmk = key, call = call))
             event("call ${call.id}: ad hoc call keyed with the GMK %08x of ${keying.group}".format(key.csbId))
         }
         preSession.startCall(call, connect, implicitOffered = offered != null, media = media)
@@ -1406,7 +1410,8 @@ class McpttService(
         val local = floored.copy(protected = remote.protected, direction = when (call.ambientRole) {
             "listened-to" -> "sendonly"; "listening" -> "recvonly"; else -> "sendrecv" })
         // A first-to-answer invitee is the initiator of its own PCK (§11.1.1.2.1.2 step 5 NOTE 4).
-        val protection = try { protection(call.keys.first, localInitiator = call.firstToAnswer, gmk = call.keys.second, call = call) }
+        val protection = try { protection(call.keys.first, localInitiator = call.firstToAnswer, gmk = call.keys.second, call = call)
+                .let { if (handed != null) preSession.continued(it) else it } }
             catch (e: CallError) { ports.close(); tx.respond(480); release(call, e.message ?: "no keys"); return handed != null }
         val media = newMedia(call, ports, local)
         media.protection = protection
@@ -1938,6 +1943,7 @@ class McpttService(
                 event("call ${call.id}: floor control not re-keyed: ${e.message}")
             }
         }
+        preSession.cskChanged(csk)
     }
 
     override suspend fun flowLost() {

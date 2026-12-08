@@ -372,12 +372,6 @@ class MediaSession(
         if (!keepPorts) ports.close()
     }
 
-    /** TS 24.380 §8.3, §13.3.2 step 6: a pre-established session call control message on the call's control channel. */
-    suspend fun sendControl(data: ByteArray, address: String, port: Int) {
-        val out = protection?.let { it.protectControl(data) ?: return onEvent("MCPC not sent: no usable floor key") } ?: data
-        kotlinx.coroutines.withContext(Dispatchers.IO) { ports.floor.send(DatagramPacket(out, out.size, InetSocketAddress(address, port))) }
-    }
-
     private fun hash(payload: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(payload).take(8).joinToString("") { "%02x".format(it) }
 }

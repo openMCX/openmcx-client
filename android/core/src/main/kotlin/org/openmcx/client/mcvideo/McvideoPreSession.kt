@@ -29,6 +29,7 @@ import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.Meagc
 import org.openmcx.client.mcptt.Miagc
 import org.openmcx.client.mcptt.Step
+import org.openmcx.client.security.KeyMessage
 import org.openmcx.client.sip.Dialog
 import org.openmcx.client.sip.NameAddr
 import org.openmcx.client.sip.ServerTransaction
@@ -268,6 +269,12 @@ class McvideoPreSession internal constructor(private val svc: McvideoService) {
         val keys = media.protection?.takeIf { it.protectsControl } ?: return
         protection?.let { keys.continueControl(it) }
         protection = keys
+        svc.client.videoCsk?.let { cskChanged(it) } // one that changed since [media]'s keys were made
+    }
+
+    /** The CSK changed (TS 24.281 §7.2.5): the next call over the session goes on under it. */
+    internal fun cskChanged(csk: KeyMessage) {
+        try { protection?.rekeyControl(csk, goesOn = call != null) } catch (e: Exception) { event("control not re-keyed: ${e.message}") }
     }
 
     /** The REFER outside a dialog to the session's URI (§15.2.2.1 1) to 3), 6), 9), §6.2.5.2); To the URI of the session's INVITE. */

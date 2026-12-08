@@ -89,6 +89,35 @@ class CallProtectionTest {
         CallProtection(null, null, null).continueControl(first) // in the clear: nothing
     }
 
+    /** The call before and the one that goes on from it share the streams: their packets, in any order, across a CSK renewed in either, take each index once. */
+    @Test fun aLastPacketOfTheCallBeforeTakesItsOwnIndex() {
+        val next = KeyMessage(ByteArray(16) { (64 + it).toByte() }, ByteArray(16) { (80 + it).toByte() }, 0x20000002, 0)
+        val first = CallProtection(csk, null, null)
+        val second = CallProtection(csk, null, null)
+        first.protectControl(rtcp)
+        second.continueControl(first)
+        assertTrue(second.rekeyControl(next))
+        assertFalse(first.rekeyControl(next))
+        // A stream that begins in the call before, after the next one began.
+        val late = rtcp.copyOf().also { it[4] = 0x44 }
+        val wires = listOf(first.protectControl(rtcp)!!, second.protectControl(rtcp)!!, first.protectControl(rtcp)!!,
+            first.protectControl(late)!!, second.protectControl(late)!!)
+        assertEquals(listOf(1, 2, 3, 0, 1), wires.map { it[it.size - 5].toInt() })
+        assertTrue(wires.all { it.copyOfRange(it.size - 4, it.size).contentEquals(byteArrayOf(0x20, 0, 0, 2)) })
+    }
+
+    /** However many SSRCs a session's calls receive, a stream sent keeps its index, and received ones their replay lists. */
+    @Test fun manyReceivedStreamsLeaveTheSentOnesAlone() {
+        val phone = CallProtection(csk, null, null)
+        val server = CallProtection(csk, null, null)
+        fun ssrc(n: Int) = rtcp.copyOf().also { it[4] = 0x50; it[7] = n.toByte() }
+        for (n in 0 until 100) assertTrue(phone.unprotectControl(server.protectControl(ssrc(n))!!) != null)
+        assertEquals(listOf(0, 1, 2), List(3) { phone.protectControl(rtcp)!!.let { w -> w[w.size - 5].toInt() } })
+        val wire = server.protectControl(ssrc(99))!!
+        assertTrue(phone.unprotectControl(wire) != null)
+        assertNull(phone.unprotectControl(wire))
+    }
+
     @Test fun protectedSdp() {
         val local = LocalVideoMedia("10.0.0.2", 20000, 20004, 20002, 111, 222, 333, protected = true, keyMgmt = "AAEC")
         val offer = McvideoSdp.offer(local)
