@@ -558,10 +558,10 @@ class McdataMediaServiceTest {
         assertEquals("mcpttp.emergency", rp(server.invites[1].second))
         assertNull(info(server.invites[1].first).emergency)
         assertTrue(c.emergency)
-        // §6.2.8.1.3 with §6.2.8.1.2: the cancel re-INVITE carries the normal priority and <alert-ind> "false".
+        // §6.2.8.1.3 with §6.2.8.1.2: the cancel re-INVITE carries the normal priority; with MDEA 1 no <alert-ind>.
         media.setPriority(emergency = true, enable = false, c = c)
         assertEquals("mcpttp.normal", rp(server.reinviteHeaders.single()))
-        assertEquals(false, info(server.reinvites.single()).alert)
+        assertNull(info(server.reinvites.single()).alert)
         assertEquals(1, media.priority.states.mdeg)
         media.close(c)
         media.openSession(group, group = true)
@@ -682,6 +682,89 @@ class McdataMediaServiceTest {
         client.mcdataProfile = profile("allow-activate-emergency-alert", "allow-cancel-emergency-alert")
         // Authorised: the request is made (this client is offline, so it fails otherwise); another user's alert needs its own right.
         assertFalse(refusal(true) == 403); assertFalse(refusal(false) == 403); assertEquals(403, refusal(false, bob))
+    }
+
+    private val locationType = "application/vnd.3gpp.mcdata-location-info+xml"
+
+    /** TS 24.282 §6.2.7.1 3)a), 7) (D17), §6.2.8.1.3 (D16): an alert with the upgrade of a group session, and cancelled with it. */
+    @Test fun aGroupSessionUpgradedWithAnAlertAndCancelledWithIt() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        media.alertLocation = { org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0) }
+        val gone = CopyOnWriteArrayList<String>()
+        media.onAlertCancelled = { g, of, _ -> gone += "$g $of" }
+        val c = media.openSession(group, group = true)
+        media.setPriority(emergency = true, enable = true, c = c, alert = true)
+        assertEquals(true, info(server.reinvites[0]).alert)
+        assertTrue(server.reinvites[0].any { it.mediaType == locationType })
+        assertEquals(3, media.priority.states.mdea)
+        // §6.2.8.1.1 4): with the alert up, a new emergency says nothing about it.
+        media.setPriority(emergency = true, enable = false, c = c)
+        assertNull(info(server.reinvites[1]).alert)
+        media.setPriority(emergency = true, enable = true, c = c)
+        assertNull(info(server.reinvites[2]).alert)
+        assertEquals(3, media.priority.states.mdea)
+        // The user may not cancel the alert: told; the emergency alone is cancelled.
+        server.profile = profile("allow-emergency-group-call")
+        media.setPriority(emergency = true, enable = false, c = c, cancelAlert = true)
+        assertNull(info(server.reinvites[3]).alert)
+        assertTrue("allow-cancel-emergency-alert" in media.lastRefusal!!)
+        server.profile = null
+        media.setPriority(emergency = true, enable = true, c = c)
+        media.setPriority(emergency = true, enable = false, c = c, cancelAlert = true)
+        assertEquals(false, info(server.reinvites[5]).alert)
+        assertEquals(1, media.priority.states.mdea)
+        assertEquals(listOf("$group $alice"), gone.toList())
+    }
+
+    /** TS 24.282 §6.2.8.3.2 3), §6.2.8.4.4, §6.2.8.3.6, §6.2.8.3.7 (D21, D22): a one-to-one emergency with an alert. */
+    @Test fun aOneToOneEmergencyWithAnAlert() = runBlocking {
+        val server = FakeServer()
+        val (_, media) = services(server)
+        media.alertLocation = { org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0) }
+        val c = media.openSession(bob, group = false, priority = "emergency", alert = true)
+        assertEquals(true, info(server.invites.single().first).alert)
+        assertTrue(server.invites.single().first.any { it.mediaType == locationType })
+        assertEquals(3, media.priority.states.mdpea)
+        media.setPriority(emergency = true, enable = false, c = c, cancelAlert = true)
+        assertEquals(false, info(server.reinvites[0]).alert)
+        assertEquals(1, media.priority.states.mdpea)
+        media.setPriority(emergency = true, enable = true, c = c, alert = true)
+        assertEquals(true, info(server.reinvites[1]).alert)
+        assertTrue(server.reinvites[1].any { it.mediaType == locationType })
+        // §6.2.8.3.7: the package is g.3gpp.mcdatainfo there.
+        media.priority.privateChange(false, cancelAlert = true)
+        val (type, body) = Multipart.encode(listOf(Part(McdataInfo.CONTENT_TYPE, McdataInfo(alert = true).encode().toByteArray())))
+        val tx = Answer(SipRequest("INFO", "sip:alice@127.0.0.1", Headers().add("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bKinfo")
+            .add("From", "<sip:mcdata@mcx.test>;tag=rt").add("To", "<$alice>;tag=lt").add("Call-ID", "c1@x").add("CSeq", "3 INFO")
+            .add("Info-Package", "g.3gpp.mcdatainfo").add("Content-Type", type), body))
+        assertEquals(4, media.priority.states.mdpea)
+        assertTrue(media.handle(tx))
+        assertEquals(200, tx.responses.single().first)
+        assertEquals(3, media.priority.states.mdpea)
+        // An alert the profile does not allow: no <alert-ind>, the emergency goes on.
+        media.close(c)
+        server.profile = profile("allow-emergency-private-call")
+        media.openSession(bob, group = false, priority = "emergency", alert = true)
+        assertEquals(true, info(server.invites[1].first).emergency); assertNull(info(server.invites[1].first).alert)
+    }
+
+    /** TS 24.282 §6.2.8.4.2 2)a)iii) (D23): the user told whose alert was cancelled. */
+    @Test fun theUserIsToldWhoseAlertWasCancelled() = runBlocking {
+        val (_, media) = services(FakeServer())
+        val told = CopyOnWriteArrayList<String>()
+        media.listener = object : MediaListener {
+            override fun alertCancelled(communication: MediaCommunication, originator: String, by: String?) { told += "$originator by $by" }
+        }
+        val request = invite(PassiveEndpoint().also { endpoints += it }, "one-to-one-sds-session")
+        media.handle(Answer(request))
+        waitFor("open") { media.session != null }
+        val base = McdataInfo(requestType = "one-to-one-sds-session", callingUserId = bob)
+        media.handle(Answer(groupReinvite(request, base.copy(emergency = true))))
+        media.handle(Answer(groupReinvite(request, base.copy(emergency = false))))
+        assertTrue(told.isEmpty())
+        media.handle(Answer(groupReinvite(request, base.copy(emergency = false, alert = false, originatedBy = alice))))
+        assertEquals(listOf("$alice by $bob"), told.toList())
     }
 
     private fun groupReinvite(request: SipRequest, info: McdataInfo): SipRequest {

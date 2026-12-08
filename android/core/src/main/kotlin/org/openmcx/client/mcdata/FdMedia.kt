@@ -63,7 +63,8 @@ internal object FdMedia {
             extendedApplicationId = ids.extendedApplicationId)
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
-        val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent)
+        val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent,
+            alert = if (emergency) s.alertIndication(target, group) else null)
         val parts = s.targetParts(target, group, info, local)
         parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
         s.event("communication ${c.id}: file $name (${transferred.size} octets) to $target over the media plane")

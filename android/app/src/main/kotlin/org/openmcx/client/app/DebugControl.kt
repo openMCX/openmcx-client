@@ -390,8 +390,10 @@ class DebugControl(private val context: Context) {
         "sds-media" -> sdsMedia(args)
         // §9.2.4.2.3: sds-session <target> [emergency|imminent] [alert] | send [delivery|read|both] <text…> | close [all]
         "sds-session" -> sdsSession(args)
-        // §6.2.8: sds-session-priority emergency|imminent on|off (a re-INVITE in the open session)
-        "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off"))
+        // §6.2.8: sds-session-priority emergency|imminent on|off [alert] (a re-INVITE in the open session; "alert": the
+        // emergency alert raised or cancelled with it)
+        "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off",
+            cancelAlert = "alert" in args, alert = "alert" in args))
         // §10.2.5.2.3: fd-media [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
         "fd-media" -> fdMedia(args)
         // §10.2.5.2.4 7): fd-media-answer accept|decline|defer [<id>]; fd-media-policy ask|accept|decline
@@ -968,6 +970,7 @@ class DebugControl(private val context: Context) {
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
         .put("messages", JSONArray(c.messages.map { it.take(120) })).put("pre_established", c.preEstablished)
         .put("resource_priority", c.resourcePriority)
+        .put("priority_states", Engine.mcdataMedia?.priority?.states?.let { JSONObject(it.names()) })
         .put("application_id", c.applicationId).put("extended_application_id", c.extendedApplicationId?.data)
 
     private fun mcvideo(): McvideoService = Engine.mcvideo ?: throw IllegalStateException("MCVideo not provisioned")
