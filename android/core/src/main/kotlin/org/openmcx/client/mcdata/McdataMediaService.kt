@@ -446,6 +446,12 @@ class McdataMediaService(
     }
 
     /**
+     * Whether a communication with [target] goes over the pre-established session: the REFER of TS 24.282 §9.2.5 names one
+     * user or group by its URI; an ad hoc group (§24.2.2.2.1 is not implemented) and a functional alias go on demand.
+     */
+    private fun goesOverSession(target: String) = preSession.usable && AdhocTarget.of(target) == null && AliasTarget.of(target) == null
+
+    /**
      * TS 24.282 §9.2.5.2.1.1, §9.2.5.3.1.1: the communication within the pre-established session, its offer the
      * session's media (TS 24.582 §12.1) with the PCK of a one-to-one communication; then this client connects to the
      * session's MSRP URI (TS 24.582 §6.1.1.2.1). Returns the MCData-Info of the "establish-success".
@@ -493,7 +499,7 @@ class McdataMediaService(
         val info = requestInfo(if (group) "group-sds" else "one-to-one-sds", target, group)
         event("communication ${c.id}: standalone SDS of ${text.length} characters to $target over the media plane")
         // TS 24.282 §9.2.5.2.1.1 and §9.2.5.3.1.1: within the pre-established session when there is one to use.
-        if (preSession.usable) establishOverSession(c, target, group, info, "sendonly")
+        if (goesOverSession(target)) establishOverSession(c, target, group, info, "sendonly")
         else { val local = protect(c, localMedia("sendonly"), target, group); establish(c, targetParts(target, group, info, local), headers("sds"), local) }
         val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, disposition = disposition)
         c.messageId = signalling.messageId
@@ -542,7 +548,7 @@ class McdataMediaService(
         val before = this.priority.states
         // TS 24.282 §6.2.8.3.2, §6.2.8.1.1, §6.2.8.1.9: the states the request moves.
         this.priority.requested(group, target, emergency, imminent, alert)
-        if (preSession.usable) {
+        if (goesOverSession(target)) {
             // TS 24.282 §9.2.5.2.1.1 1a), §9.2.5.3.1.1 3A)-3D): within the pre-established session, a priority one too;
             // the Resource-Priority for a group (§6.2.8.1.2, §6.2.8.1.12), the alert's location in the REFER's body.
             val rp = if (group) level?.let { l -> peer.resourcePriority(l)?.let { listOf("Resource-Priority" to it) } } ?: emptyList() else emptyList()

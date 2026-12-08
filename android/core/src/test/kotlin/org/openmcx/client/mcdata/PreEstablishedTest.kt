@@ -470,4 +470,19 @@ class PreEstablishedTest {
         waitFor("open") { media.session != null }
         assertTrue(runCatching { media.sessionSend("secret") }.exceptionOrNull() is SdsError)
     }
+
+    /** An ad hoc group or functional alias target is not a URI for the REFER's entry: these communications go on demand. */
+    @Test fun adhocAndAliasTargetsGoOnDemand() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val targets = listOf("adhoc=$bob,sip:carol.mcdata@mcx.test", "fa=sip:dispatcher.fa@mcx.test")
+        for (target in targets) runCatching { media.sendStandalone(target, "hello", group = false) }
+        for (target in targets) runCatching { media.openSession(target, group = false) }
+        assertTrue(function.refers.isEmpty())
+        // The session's own INVITE, then one for each communication.
+        assertEquals(5, function.invites.size)
+        assertEquals("adhoc-group-sds-session", info(function.invites[1].first).requestType)
+        assertEquals(true, info(function.invites[2].first).callToFunctionalAlias)
+        assertTrue(media.preSession.usable)
+    }
 }
