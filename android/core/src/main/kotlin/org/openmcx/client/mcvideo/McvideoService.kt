@@ -37,6 +37,19 @@ import org.openmcx.client.mcptt.SdpNegotiationError
 import org.openmcx.client.media.AudioDevices
 import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.VideoDevices
+import org.openmcx.client.mcptt.AdhocPriorityStates
+import org.openmcx.client.mcptt.AdhocPriorityTransitions
+import org.openmcx.client.mcptt.GroupPriorityStates
+import org.openmcx.client.mcptt.GroupPriorityStore
+import org.openmcx.client.mcptt.Mea
+import org.openmcx.client.mcptt.Meg
+import org.openmcx.client.mcptt.Megc
+import org.openmcx.client.mcptt.Mepc
+import org.openmcx.client.mcptt.Mig
+import org.openmcx.client.mcptt.Mpea
+import org.openmcx.client.mcptt.PriorityTransitions
+import org.openmcx.client.mcptt.PrivatePriorityStates
+import org.openmcx.client.mcptt.Step
 import org.openmcx.client.media.VideoFormat
 import org.openmcx.client.sip.Dialog
 import org.openmcx.client.sip.InviteAccept
@@ -79,8 +92,15 @@ class VideoCall internal constructor(
     @Volatile var ambientRole: String? = null
     /** Whether we may release the call: an ambient viewing call only with the release capability (§15.2.1.3, annex D.3). */
     @Volatile var mayRelease: Boolean = true
-    /** The viewed-to user of a remotely initiated ambient viewing call gets no indication of it (§15.2.1.2 step 8, NOTE 4). */
-    val hidden get() = ambientType == "remote-init" && ambientRole == "viewed-to"
+    /** The Alert-Info "<file:///dev/null>" of an ambient viewing call's INVITE (§15.2.1.2 step 8): no indication of its progress. */
+    @Volatile internal var nullAlert: Boolean = false
+    /**
+     * An ambient viewing call not shown: the viewed-to user is given no indication of its establishment or its release
+     * (§15.2.1.1 200 (OK) 3), §15.2.1.2 steps 8, 9 and NOTE 4, §15.2.1.3 and §15.2.1.4 2)), even of one that user asked for.
+     */
+    val hidden get() = ambientType != null && (ambientRole == "viewed-to" || nullAlert)
+    /** A hidden call the user knows nothing of: the viewed-to user's of a remotely initiated ambient viewing call. */
+    val concealed get() = ambientType == "remote-init" && ambientRole == "viewed-to"
     /** The KMS the PCK is keyed to (TS 24.281 §6.2.8.3.9) and where it came from: user-profile, initial-configuration, kms-redirect. */
     @Volatile var kmsUri: String? = null
     @Volatile var kmsSource: String? = null
@@ -93,6 +113,18 @@ class VideoCall internal constructor(
     @Volatile var pushUrl: String? = null
     /** `normal`, `emergency` or `imminent` (peril): as requested, or as the server last announced (§6.2.8). */
     @Volatile var priority: String = "normal"
+    /** The user asked for the priority (not the MCVideo emergency state alone, §9.2.1.2.1.1 1)); and for an emergency alert with it. */
+    internal var priorityAsked: Boolean = false
+    internal var alertAsked: Boolean = false
+    /** The annex G states of a private call (MVEPC, MVEPP, MVPEA) and of an ad hoc group call (MVEAG, MVEAGC, MVIAG, MVIAGC). */
+    @Volatile var privateStates = PrivatePriorityStates()
+    @Volatile var adhocStates = AdhocPriorityStates()
+    /** How an ad hoc group call ends, for §6.2.8.1.25. */
+    @Volatile internal var ending = AdhocPriorityTransitions.Release.LEFT
+    /** The last emergency cancellation sent in the call named another user's alert (§6.2.8.1.13). */
+    @Volatile internal var originatedBySent: Boolean = false
+    /** The group whose annex G states the call moves: a prearranged or chat group call's. */
+    internal val priorityGroup get() = groupId.takeIf { sessionType == "prearranged" || sessionType == "chat" }
     /** The session's focus URI (the dialog's remote Contact), where the conference subscription goes. */
     @Volatile var sessionUri: String? = null
     /** Functional aliases (TS 24.281 §20): the alias the caller presented, and the alias that was called. */
@@ -135,6 +167,8 @@ interface VideoCallListener {
     fun changed(call: VideoCall) {}
     /** Another member's emergency alert, raised ([alert].active) or cancelled (§11.2). */
     fun alert(alert: VideoAlert) {}
+    /** This user's own emergency alert (MVEA) or a group's emergency or imminent peril state changed. */
+    fun priorityStates() {}
 }
 
 /** An emergency alert (§11.2) raised by [user] on [group], with where they were. */
@@ -174,24 +208,28 @@ class McvideoService(
     val recordings: StateFlow<List<String>> = _recordings
     /** The Call-IDs of the conference subscriptions ended with their calls, whose last NOTIFY may still come. */
     private val endedConferences: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet())
-    private val _alerting = MutableStateFlow<Set<String>>(emptySet())
     /**
      * The group session this user last left and may re-join (TS 24.281 §22.2.5.1.1 for an ad hoc group session left
      * by §22.2.4.1.1, or removed from it; one released for everyone, §22.2.3.1.1, has ended): (session URI, group, type).
      */
     @Volatile var rejoinable: Triple<String, String?, String>? = null
         private set
-    /** The imminent peril state of groups cancelled without a call (TS 24.281 §9.2.5.2.1, annex G.7): "MVIG 1" ... */
-    val imminentStates: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
-    /** The groups on which this user's own emergency alert is active. */
-    val alerting: StateFlow<Set<String>> = _alerting
     /**
-     * The groups on which this client set the MCVideo emergency state by its own alert (§11.2.1.1), until cancelled. An
-     * own alert the server only reports (in [alerting]: one kept by the server across a restart of the app) does not
-     * set it, so entering an emergency alert area raises the alert again (§11.2.1.5 1)a)ii)).
+     * The annex G states of the groups (MVEG, MVEGC, MVIG, MVIGC), this user's alert on each (MVEA) and the MCVideo
+     * emergency state; the app gives the MCVideo EmergencyAlerts' store, so that the ad hoc alert (AH-MEA) moves it too.
      */
-    private val _emergencyState = MutableStateFlow<Set<String>>(emptySet())
-    val emergencyState: StateFlow<Set<String>> = _emergencyState
+    @Volatile var groupStore = GroupPriorityStore()
+    /** The groups on which this user's own emergency alert is up: "MVEA 3", or "MVEA 4" until its cancellation is confirmed. */
+    val alerting: StateFlow<Set<String>> get() = groupStore.alerting
+    /**
+     * Annex G.1: the MCVideo emergency state, set by this client's own alert (§11.2.1.1 7)) or emergency call (§6.2.8.1.1,
+     * §6.2.8.3.2, §6.2.8.1.19). An own alert the server only reports (in [alerting]: one kept by the server across a
+     * restart of the app) does not set it, so entering an emergency alert area raises the alert again (§11.2.1.5 1)a)ii)).
+     */
+    val inEmergencyState: Boolean get() = groupStore.emergencyState.value
+    /** The groups the MCVideo emergency state comes from (this user's alert or emergency call there), else this user; none when it is clear. */
+    fun emergencyGroups(): Set<String> = if (!inEmergencyState) emptySet() else groupStore.all.value
+        .filterValues { it.states.mea != Mea.NO_ALERT || it.states.megc != Megc.CAPABLE }.keys.ifEmpty { setOf(config.userId) }
 
     /** The MCVideo user profile (TS 24.484 §9.3), read once the service is authorised. */
     @Volatile var profile: McvideoProfile? = null
@@ -482,16 +520,17 @@ class McvideoService(
 
     // Originating calls (§10.2.2.2.1).
 
-    /** A private call; with [emergency], an emergency private call (§6.2.8.3). */
+    /** A private call; with [emergency], an emergency private call (§6.2.8.3), with [alert] an emergency alert too (§6.2.8.3.2 3)). */
     suspend fun privateCall(target: String, commencement: Commencement = Commencement.AUTOMATIC, transmissionControl: Boolean = true,
-                            emergency: Boolean = false, implicit: Boolean = false): VideoCall {
+                            emergency: Boolean = false, implicit: Boolean = false, alert: Boolean = false): VideoCall {
+        if (alert && !emergency) throw CallError("an emergency alert goes with an emergency call")
         // §6.2.8.3.1.1: an emergency private call only when authorised.
         if (emergency) authorise {
             requireRight(it, "allow-emergency-private-call", "emergency private call")
             requireTarget(it, McvideoProfile.EMERGENCY_PRIVATE_RECIPIENT, target, "emergency private call")
         }
         return originate(VideoCall(ids.incrementAndGet(), true, target, transmissionControl).also {
-            if (emergency) it.priority = "emergency"; it.implicitAsked = implicit }, commencement)
+            if (emergency) it.priority = "emergency"; it.priorityAsked = emergency; it.alertAsked = alert; it.implicitAsked = implicit }, commencement)
     }
 
     /**
@@ -512,20 +551,40 @@ class McvideoService(
 
     /**
      * A prearranged group call (§9.2.1.2.1): the server invites the group's affiliated members. With
-     * [priority] `emergency` or `imminent`, an emergency or imminent peril group call (§6.2.8.1).
+     * [priority] `emergency` or `imminent`, an emergency or imminent peril group call (§6.2.8.1); with [alert], the
+     * emergency call raises the user's emergency alert too (§6.2.8.1.1 2)).
      */
     suspend fun groupCall(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), priority: String = "normal",
-                          implicit: Boolean = false): VideoCall {
-        authoriseGroupPriority(group, priority, adhoc = false)
-        return originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "prearranged").also { it.priority = priority; it.implicitAsked = implicit }, null)
+                          implicit: Boolean = false, alert: Boolean = false): VideoCall {
+        if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
+        val used = priorityOf(group, priority, adhoc = false)
+        return originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "prearranged").also {
+            it.priority = used; it.priorityAsked = used == priority; it.alertAsked = alert; it.implicitAsked = implicit }, null)
+    }
+
+    /**
+     * The priority of a group call the user originates with [asked], authorised (§6.2.8.1.8, §6.2.8.1.22): while the
+     * MCVideo emergency state is set, an emergency call when the user is authorised to make one (§9.2.1.2.1.1 1),
+     * §9.2.2.2.1.1, §22.2.2.1.1 15)).
+     */
+    private suspend fun priorityOf(group: String?, asked: String, adhoc: Boolean): String {
+        if (asked != "emergency" && inEmergencyState)
+            try { authoriseGroupPriority(group, "emergency", adhoc); return "emergency" } catch (_: McvideoAuthorisation.NotAuthorised) {}
+        authoriseGroupPriority(group, asked, adhoc)
+        return asked
     }
 
     /**
      * Join a chat group's call (§9.2.2.2.1): nobody is invited; the server creates the group's
-     * session or adds us to it, affiliating us implicitly. Others join the same way.
+     * session or adds us to it, affiliating us implicitly. Others join the same way. [priority] and [alert] as [groupCall]'s.
      */
-    suspend fun joinChat(group: String = config.chatGroups.firstOrNull() ?: throw CallError("no MCVideo chat group")): VideoCall =
-        originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "chat"), null)
+    suspend fun joinChat(group: String = config.chatGroups.firstOrNull() ?: throw CallError("no MCVideo chat group"),
+                         priority: String = "normal", alert: Boolean = false): VideoCall {
+        if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
+        val used = priorityOf(group, priority, adhoc = false)
+        return originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "chat").also {
+            it.priority = used; it.priorityAsked = used == priority; it.alertAsked = alert }, null)
+    }
 
     /**
      * An ad hoc group call (TS 24.281 §22.2.2.1.1) to [targets] (step 11) or to the users [criteria] select (step 12);
@@ -534,9 +593,9 @@ class McvideoService(
     suspend fun adhocCall(targets: List<String> = emptyList(), criteria: String? = null, priority: String = "normal",
                           implicit: Boolean = false): VideoCall {
         if (targets.isEmpty() && criteria.isNullOrBlank()) throw CallError("an ad hoc call needs MCVideo IDs or criteria")
-        authoriseGroupPriority(null, priority, adhoc = true)
+        val used = priorityOf(null, priority, adhoc = true)
         return originate(VideoCall(ids.incrementAndGet(), true, null, true, null, ADHOC).also {
-            it.adhocTargets = targets; it.adhocCriteria = criteria; it.priority = priority; it.implicitAsked = implicit }, null)
+            it.adhocTargets = targets; it.adhocCriteria = criteria; it.priority = used; it.priorityAsked = used == priority; it.implicitAsked = implicit }, null)
     }
 
     /**
@@ -564,12 +623,15 @@ class McvideoService(
         val info = McvideoInfo(requestUri = group, imminentPeril = false, clientId = client.config.clientId,
             functionalAlias = client.aliasesOf(McService.MCVIDEO).value.inUse)
         request.headers.add("Content-Type", McvideoInfo.CONTENT_TYPE)
-        imminentStates[group] = "MVIG 3: cancel-pending"
-        val response = ua.send(SipRequest(request.method, request.uri, request.headers, info.encode().toByteArray()))
-        imminentStates[group] = if (response.isSuccess) "MVIG 1: no-imminent-peril" else "MVIG 2: in-progress"
+        moveGroup(group, "imminent peril cancel sent (§9.2.5.2.1 7))") { Step(PriorityTransitions.imminentCancelRequested(it)) }
+        fun answered(status: Int) = moveGroup(group, "imminent peril cancel answered $status (§9.2.5.2.1)") {
+            Step(PriorityTransitions.imminentCancelAnswered(it, status, inCall = false)) }
+        val response = try { ua.send(SipRequest(request.method, request.uri, request.headers, info.encode().toByteArray())) }
+            catch (e: Exception) { answered(408); throw e }
+        answered(response.status)
         event("imminent peril of $group cancelled without a call: ${response.status}")
         if (!response.isSuccess) throw CallError("${response.status} ${response.reason}${response.headers["Warning"]?.let { " ($it)" } ?: ""}", response.status)
-        return imminentStates[group]!!
+        return McvideoPriority.names(groupStore.of(group).mig.text)
     }
 
     /**
@@ -692,19 +754,24 @@ class McvideoService(
         originate(VideoCall(ids.incrementAndGet(), true, config.psi, true, sessionType = PULL_FROM_SERVER).also { it.pushUrl = url },
             Commencement.AUTOMATIC)
 
-    /** Ask the server to start ([start]) or end another participant's transmission in the call (TS 24.581 §9.2.22–9.2.25). */
     /**
      * An ambient viewing call (§15.2.1.1): [local] false views [target]'s camera without them doing anything (remote-init),
      * true asks [target] to view ours (local-init). Always automatic commencement (Priv-Answer-Mode: Auto); the viewed-to
-     * side transmits by implicit request.
+     * side transmits by implicit request. Only with the user profile's right for the type of the call.
      */
-    suspend fun ambient(target: String, local: Boolean = false): VideoCall =
-        originate(VideoCall(ids.incrementAndGet(), true, target, true, sessionType = AMBIENT).also {
+    suspend fun ambient(target: String, local: Boolean = false): VideoCall {
+        authorise {
+            if (local) requireRight(it, "allow-request-locally-initiated-ambient-viewing", "locally initiated ambient viewing call")
+            else requireRight(it, "allow-request-remote-initiated-ambient-viewing", "remotely initiated ambient viewing call")
+        }
+        return originate(VideoCall(ids.incrementAndGet(), true, target, true, sessionType = AMBIENT).also {
             it.ambientType = if (local) "local-init" else "remote-init"
             it.ambientRole = if (local) "viewed-to" else "viewing"
             it.mayRelease = false // until the 200 (OK) carries the release capability
         }, Commencement.FORCED)
+    }
 
+    /** Ask the server to start ([start]) or end another participant's transmission in the call (TS 24.581 §9.2.22–9.2.25). */
     suspend fun remoteTransmission(user: String, start: Boolean, call: VideoCall? = active) {
         val media = call?.media?.takeIf { it.isStarted } ?: throw CallError("no established video call")
         if (!call.transmissionControl) throw CallError("the call has no transmission control")
@@ -725,16 +792,17 @@ class McvideoService(
         originateOnce(call, commencement)
     } catch (e: KmsRedirected) {
         originateOnce(VideoCall(ids.incrementAndGet(), true, call.peer, call.transmissionControl, null, call.sessionType).also {
-            it.priority = call.priority; it.ambientType = call.ambientType; it.ambientRole = call.ambientRole
+            it.priority = call.priority; it.priorityAsked = call.priorityAsked; it.alertAsked = call.alertAsked
+            it.ambientType = call.ambientType; it.ambientRole = call.ambientRole
             it.mayRelease = call.mayRelease; it.implicitAsked = call.implicitAsked; it.pushUrl = call.pushUrl
             it.calledAlias = call.calledAlias; it.targetKms = e.kms; it.krr = call.krr
         }, commencement)
     }
 
     private suspend fun originateOnce(call: VideoCall, commencement: Commencement?): VideoCall {
-        // The user knows nothing of a hidden ambient viewing call: a call of their own ends it (the server
+        // The user knows nothing of a concealed ambient viewing call: a call of their own ends it (the server
         // releases it too, with call-request-initiated-by-viewed-to-client, §15.4.3).
-        active?.takeIf { it.hidden }?.let { release(it, "call-request-initiated-by-viewed-to-client") }
+        active?.takeIf { it.concealed }?.let { release(it, "call-request-initiated-by-viewed-to-client") }
         if (active != null) throw CallError("already in a video call")
         val transmissionControl = call.transmissionControl
         val target = call.peer
@@ -802,6 +870,14 @@ class McvideoService(
             call.callingAlias = presented
             if (call.toAlias) call.calledAlias = target
             val aliasCalled = call.calledAlias.takeIf { !call.toAlias }
+            // §6.2.8.1.9 1): no imminent peril request while the group's emergency state is in progress; the call goes at its priority.
+            if (call.priority == "imminent" && call.priorityGroup?.let { McvideoPriority.imminentIndicated(groupStore.of(it)) } == false) {
+                event("call ${call.id}: ${call.groupId} is in its emergency state: no imminent peril request")
+                call.priority = "normal"
+            }
+            val resource = callResourcePriority(call)
+            // §6.2.8.1.1 2), 3), §6.2.8.3.2 3), 4): the <alert-ind> of an emergency call, and the report of its alert.
+            val (alertInd, alertReport) = if (call.priority == "emergency" && !call.isAdhoc) callAlert(call, call.alertAsked) else null to null
             val info = priorityInfo(if (call.isAdhoc) McvideoInfo(sessionType = ADHOC, requestUri = call.groupId, clientId = client.config.clientId,
                     // §22.2.2.1.1 steps 10 b), 12: the ad hoc group when known (a re-join), the criteria when asked.
                     functionalAlias = presented, participantCriteria = call.adhocCriteria,
@@ -811,15 +887,17 @@ class McvideoService(
                     functionalAlias = presented)
                 else McvideoInfo(sessionType = call.sessionType, callingUserId = config.userId, clientId = client.config.clientId,
                     videoPullUrl = if (call.sessionType == PULL_FROM_SERVER) call.pushUrl else null, ambientViewingType = call.ambientType,
-                    functionalAlias = presented, callToFunctionalAlias = if (call.toAlias) true else null, calledFunctionalAlias = aliasCalled), call.priority)
-            resourcePriority(call.priority)?.let { request.headers.add("Resource-Priority", it) }
+                    functionalAlias = presented, callToFunctionalAlias = if (call.toAlias) true else null, calledFunctionalAlias = aliasCalled), call.priority, alertInd)
+            resource?.let { request.headers.add("Resource-Priority", it) }
             val parts = mutableListOf(Part("application/sdp", McvideoSdp.offer(local, call.origin).toByteArray()), Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))
             // A call with the server names nobody (§13.2.2.4, §12.2.2.4).
             if (!call.isGroup && !call.withServer) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOfNotNull(target)).toByteArray())
             // §22.2.2.1.1 step 11: the MCVideo users to call (RFC 5366).
             if (call.isAdhoc && call.adhocTargets.isNotEmpty()) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(call.adhocTargets).toByteArray())
+            alertReport?.let { parts += Part(EmergencyLocation.CONTENT_TYPE, it.toByteArray()) }
             val (contentType, body) = Multipart.encode(parts)
             request.headers.add("Content-Type", contentType)
+            if (call.priority != "normal") requested(call, emergency = call.priority == "emergency", alert = alertInd == true)
             val invite = SipRequest(request.method, request.uri, request.headers, body)
             call.invite = invite
             event("call ${call.id}: " + if (call.isAdhoc) "ad hoc group video call${call.rejoinUri?.let { " re-joining $it" } ?: ""} to ${call.adhocTargets.ifEmpty { listOfNotNull(call.adhocCriteria) }}"
@@ -831,6 +909,7 @@ class McvideoService(
             })
             val sent = ua.lastSent[invite.callId] ?: invite
             call.invite = sent
+            answered(call, response.status, response.headers["Warning"], alertInd == true)
             if (call.toAlias && response.status == 300) {
                 val redirect = Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }
                     ?.let { McvideoInfo.parse(it.text) }
@@ -942,6 +1021,7 @@ class McvideoService(
                 // §15.4.3: the viewing user of an ambient viewing call is told why.
                 val reason = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }
                     ?.let { runCatching { McvideoInfo.parse(it.text).releaseReason }.getOrNull() }
+                call.ending = AdhocPriorityTransitions.Release.BY_SERVER
                 release(call, reason ?: request.headers["Reason"] ?: "released by the server")
             }
             "INFO" -> {
@@ -954,7 +1034,14 @@ class McvideoService(
                     call.pushUrl = info.videoPushUrl
                     _recordings.value = (_recordings.value + info.videoPushUrl).distinct().takeLast(20)
                     note(call, "recorded at ${info.videoPushUrl}")
-                } else info?.let { notePriority(call!!, it) }
+                } else info?.let {
+                    // §6.2.8.1.13: the INFO of a priority group call settles a pending alert, and an imminent peril request
+                    // the group's emergency state took over; §6.2.8.3.7: a private call's pending alert.
+                    moveCallGroup(call!!, "INFO (§6.2.8.1.13)") { s ->
+                        Step(PriorityTransitions.groupInfo(s, it.emergency, it.imminentPeril, it.alert, call.originatedBySent)) }
+                    movePrivate(call, "INFO (§6.2.8.3.7)") { s -> Step(PriorityTransitions.privateInfo(s, it.alert)) }
+                    notePriority(call, it)
+                }
             }
             "MESSAGE", "NOTIFY" -> tx.respond(200)
             else -> return false
@@ -970,10 +1057,9 @@ class McvideoService(
         if (info == null || sdp == null) { tx.respond(400, "Bad Request"); return }
         val sessionType = info.sessionType ?: "private"
         if (sessionType !in setOf("private", "prearranged", "chat", ADHOC, PUSH, PULL, AMBIENT)) { tx.respond(488); event("$sessionType video calls are not supported"); return }
-        // TS 24.281 §22.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call is refused with
-        // "appropriate reject code [...] and warning texts as specified in clause 4.4.2" (as the Linux client).
         if (active != null) {
-            tx.respond(486, extra = if (sessionType == ADHOC) listOf("Warning" to "399 ${ua.sentBy} \"103 maximum simultaneous MCVideo group calls reached\"") else emptyList())
+            val (status, warning) = busyRefusal(sessionType, profile?.allows("allow-failure-restriction") == true)
+            tx.respond(status, extra = listOfNotNull(warning?.let { "Warning" to "399 ${ua.sentBy} \"$it\"" }))
             return
         }
         val remote = try { McvideoSdp.remote(sdp) } catch (e: SdpNegotiationError) { event("offer refused: ${e.message}"); tx.respond(488); return }
@@ -987,6 +1073,8 @@ class McvideoService(
             call.ambientType = info.ambientViewingType ?: "remote-init"
             call.ambientRole = if (call.ambientType == "remote-init") "viewed-to" else "viewing"
             call.mayRelease = releaseCapability(request.headers.values("Feature-Caps"))
+            // Step 8: no indication of the progress of the call.
+            call.nullAlert = request.headers["Alert-Info"]?.trim() == "<file:///dev/null>"
         }
         // §10.2.2.2.2 with TS 33.180 7.4: a protected one-to-one offer carries the caller's PCK, which must
         // authenticate as from the calling MCVideo ID; otherwise 488 with warning 136.
@@ -1018,6 +1106,7 @@ class McvideoService(
             }
         }
         notePriority(call, info)
+        noteAlert(call, info)
         call.incoming = tx
         call.invite = request
         _calls.value = _calls.value + call
@@ -1027,6 +1116,8 @@ class McvideoService(
             call.ambientType != null -> false // §15.2.1.2 step 6: always answered automatically
             // RFC 5373 §2: the token before any parameter ("Auto;require").
             answerModeToken(request.headers["Priv-Answer-Mode"]) == "auto" -> false
+            // §10.2.2.2.2 8) c): "Manual" as for Answer-Mode "Manual".
+            answerModeToken(request.headers["Priv-Answer-Mode"]) == "manual" && sessionType in ONE_TO_ONE -> true
             answerModeToken(request.headers["Answer-Mode"]) == "manual" -> true
             answerModeToken(request.headers["Answer-Mode"]) == "auto" -> answerMode == "manual"
             else -> answerMode == "manual"
@@ -1051,7 +1142,7 @@ class McvideoService(
         // A pulled user transmits at once: its answer requests the transmission implicitly (§12.2.2.2 step 1); so does
         // the viewed-to user of a remotely initiated ambient viewing call (§15.2.1.1 step 13).
         val (ports, local) = try {
-            bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.hidden,
+            bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
                 direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH)).let { (p, l) -> p to l.copy(protected = remote.protected) }
         } catch (e: Exception) {
             tx.respond(480); release(call, "no media ports"); return
@@ -1134,7 +1225,7 @@ class McvideoService(
         val media = call.media ?: run { tx.respond(491); return }
         val parts = Multipart.parse(tx.request.contentType, tx.request.body)
         parts.firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }?.let { runCatching { McvideoInfo.parse(it.text) }.getOrNull() }
-            ?.let { notePriority(call, it); noteAlertCancelled(call, it) }
+            ?.let { notePriority(call, it); noteAlert(call, it) }
         val sdp = parts.firstOrNull { it.mediaType == "application/sdp" }?.text
         val remote = sdp?.let { runCatching { McvideoSdp.remote(it) }.getOrNull() }
         val answer = remote?.let { McvideoSdp.answer(it, media.local.copy(keyMgmt = null, granted = false), call.origin) }
@@ -1146,6 +1237,11 @@ class McvideoService(
 
     /** §6.2.9.1 2) c): the alert's Emergency report as the location configuration asks for it (LocationClient). */
     @Volatile var emergencyReport: (() -> String?)? = null
+    /** §6.2.9.1 2) d): where this UE is, for the alert of an emergency call. */
+    @Volatile var alertLocation: (() -> EmergencyLocation?)? = null
+
+    /** The cancellations awaiting the server's receipt (§11.2.1.2), by group: the other user whose alert it names, or "" for this user's. */
+    private val alertCancels = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /**
      * §11.2.1.1 4) a) i): the group of an emergency alert the user profile's <EmergencyAlert> sets: its "DedicatedGroup",
@@ -1158,12 +1254,17 @@ class McvideoService(
 
     /**
      * Raise ([on], with where this UE is) or cancel this user's emergency alert on [group]: a MESSAGE
-     * to the MCVideo PSI (§11.2.1.1); the server tells the group's other affiliated members.
+     * to the MCVideo PSI (§11.2.1.1); the server tells the group's other affiliated members. A cancellation ends with the
+     * server's receipt (§11.2.1.2); with [cancelEmergency] it asks for the group's emergency state to end too (5)).
      */
     suspend fun sendAlert(group: String = config.groups.firstOrNull() ?: throw CallError("no MCVideo group"), on: Boolean,
-                          location: EmergencyLocation? = null, originatedBy: String? = null) {
+                          location: EmergencyLocation? = null, originatedBy: String? = null, cancelEmergency: Boolean = false) {
+        require(!cancelEmergency || !on) { "only a cancellation cancels the group's emergency state" }
         require(originatedBy == null || !on) { "only a cancellation names another user's alert" }
-        if (on && location == null) throw CallError("an emergency alert needs this phone's location")
+        // §11.2.1.1 5), 6): the <Report> with the location information configured for the emergency alert trigger, else the
+        // coordinate; the alert needs the one or the other.
+        val report = if (on) emergencyReport?.invoke() ?: location?.encode()
+            ?: throw CallError("an emergency alert needs this phone's location") else null
         // §11.2.1.1 p1 1), 2): no alert on a group whose document says <preconfigured-group-use-only>: the user is told
         // and nothing is sent (the cancellation has no such condition). A document not read leaves it to the server.
         if (on && (client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
@@ -1175,6 +1276,10 @@ class McvideoService(
                 requireTarget(it, McvideoProfile.GROUP_EMERGENCY_ALERT, group, "emergency alert", ::groupAllowsAlert)
             } else requireRight(it, "allow-cancel-emergency-alert", "emergency alert cancellation")
         }
+        // §11.2.1.2 5): the emergency state's cancellation only when authorised (§6.2.8.1.7); the alert's goes without it.
+        val emergencyInd = if (cancelEmergency && try {
+                authorise { requireRight(it, "allow-cancel-group-emergency", "in-progress emergency group state cancellation") }; true
+            } catch (_: McvideoAuthorisation.NotAuthorised) { false }) false else null
         val request = ua.newRequest("MESSAGE", config.psi, NameAddr(config.psi))
         request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCVIDEO)}\";require;explicit")
             .add("Accept-Contact", "*;+g.3gpp.mcvideo;require;explicit")
@@ -1182,23 +1287,30 @@ class McvideoService(
         // An authorised user cancels another member's alert by naming its originator (§11.2.1.2).
         // §11.2.1.1 4) d), §11.2.1.2 4) d): the active functional alias the user uses, if any.
         val alias = client.aliasesOf(McService.MCVIDEO).value.let { s -> s.inUse?.takeIf { it in s.active } }
-        val info = McvideoInfo(requestUri = group, clientId = client.config.clientId, alert = on, originatedBy = originatedBy,
-            functionalAlias = alias)
+        val info = McvideoInfo(requestUri = group, clientId = client.config.clientId, emergency = emergencyInd, alert = on,
+            originatedBy = originatedBy, functionalAlias = alias)
         val parts = mutableListOf(Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))
-        // §6.2.9.1 2): the Emergency report the location configuration asks for, else the coordinate.
-        if (on) parts += Part(EmergencyLocation.CONTENT_TYPE, (emergencyReport?.invoke() ?: location!!.encode()).toByteArray())
+        if (report != null) parts += Part(EmergencyLocation.CONTENT_TYPE, report.toByteArray())
         val (contentType, body) = Multipart.encode(parts)
         request.headers.add("Content-Type", contentType)
-        val response = ua.send(SipRequest(request.method, request.uri, request.headers, body))
+        if (!on) alertCancels[group] = originatedBy ?: ""
+        // §11.2.1.1 7), 8): the MCVideo emergency state set, "MVEA 2"; §11.2.1.2 7): "MVEA 4" for this user's own alert.
+        if (originatedBy == null) moveGroup(group, if (on) "alert sent (§11.2.1.1)" else "alert cancel sent (§11.2.1.2)") {
+            if (on) PriorityTransitions.alertRequested(it) else McvideoPriority.alertCancelRequested(it) }
+        // §11.2.1.1: 2xx "MVEA 3", 4xx to 6xx "MVEA 1"; §11.2.1.2: 4xx to 6xx back to "MVEA 3", its 2xx changes nothing.
+        fun answered(status: Int, alert: Boolean?) {
+            if (!on && status >= 300) alertCancels.remove(group)
+            if (originatedBy == null && (on || status >= 300)) moveGroup(group, "alert ${if (on) "" else "cancel "}answered $status") {
+                if (on) Step(PriorityTransitions.alertAnswered(it, status)) else McvideoPriority.alertCancelRefused(it, alert) }
+        }
+        val response = try { ua.send(SipRequest(request.method, request.uri, request.headers, body)) }
+            catch (e: Exception) { answered(408, null); throw e }
+        answered(response.status, infoOf(response)?.alert)
         if (!response.isSuccess) {
             val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
             throw CallError("${response.status} ${response.reason}$warning", response.status)
         }
-        if (originatedBy == null) {
-            _alerting.value = if (on) _alerting.value + group else _alerting.value - group
-            _emergencyState.value = if (on) _emergencyState.value + group else _emergencyState.value - group
-        } else _alerts.value = _alerts.value - originatedBy
-        event("emergency alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancelled"}: ${response.status}")
+        event("emergency alert on $group ${if (on) "raised at ${location?.latitude}, ${location?.longitude}" else "cancel sent"}: ${response.status}")
     }
 
     /**
@@ -1210,26 +1322,29 @@ class McvideoService(
         val parts = Multipart.parse(request.contentType, request.body)
         val info = parts.firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }?.let { runCatching { McvideoInfo.parse(it.text) }.getOrNull() }
         if (info == null) return false
-        val on = info.alert ?: run {
-            // §11.2.1.3 3) to 6) and §9.2.5.2.2: a notification of the group's emergency or imminent peril state, or of its
-            // cancellation, without <alert-ind>: shown, and answered 200 (OK) (steps 7, 8). The annex G states are not kept yet.
-            val group = info.callingGroupId ?: info.requestUri
-            if (group == null || (info.emergency == null && info.imminentPeril == null)) return false
-            tx.respond(200)
+        val group = info.callingGroupId ?: info.requestUri
+        if (info.alertReceived == true && info.alert != null) { receiveReceipt(tx, info, group); return true }
+        val notice = group != null && (info.emergency != null || info.imminentPeril != null)
+        if (info.alert == null && !notice) return false
+        // §11.2.1.3 3) to 6) and §9.2.5.2.2: the group's emergency or imminent peril state, or its cancellation, with or
+        // without an alert; answered 200 (OK) (steps 7, 8).
+        fun groupNotified() {
+            if (!notice) return
             info.emergency?.let { event("emergency ${if (it) "in progress" else "cancelled"} on $group by ${info.callingUserId}") }
             info.imminentPeril?.let { event("imminent peril ${if (it) "in progress" else "cancelled"} on $group by ${info.callingUserId}") }
-            return true
+            moveGroup(group!!, "notified (§11.2.1.3)", info.callingUserId) { McvideoPriority.notified(it, info.emergency, info.imminentPeril) }
         }
+        val on = info.alert ?: run { tx.respond(200); groupNotified(); return true }
         // The alert's originator: named in originated-by when an authorised user cancelled someone else's.
         val user = info.originatedBy ?: info.callingUserId ?: run { tx.respond(400, "Bad Request"); return true }
         val location = parts.firstOrNull { it.mediaType == EmergencyLocation.CONTENT_TYPE }?.let { runCatching { EmergencyLocation.parse(it.text) }.getOrNull() }
         tx.respond(200)
+        groupNotified()
         if (user == config.userId) {
-            // About our own alert: it is active, or someone authorised has cancelled it.
-            val group = info.callingGroupId ?: info.requestUri
-            if (group != null) _alerting.value = if (on) _alerting.value + group else _alerting.value - group
-            // A cancellation ends the emergency state; an alert only reported does not set it.
-            if (group != null && !on) _emergencyState.value = _emergencyState.value - group
+            // About our own alert: it is active, or someone authorised has cancelled it. A cancellation ends the emergency
+            // state (annex G.1); an alert only reported does not set it.
+            if (group != null) moveGroup(group, if (on) "alert reported" else "alert cancelled (§11.2.1.3 2) b))") {
+                if (on) Step(it.copy(mea = Mea.INITIATED)) else McvideoPriority.notified(it, null, null, ownAlertCancelled = true) }
             event("own emergency alert on $group ${if (on) "active" else "cancelled by ${info.callingUserId}"}")
             return true
         }
@@ -1240,19 +1355,133 @@ class McvideoService(
         return true
     }
 
+    /**
+     * §11.2.1.2: the server's receipt (<alert-ind-rcvd> "true") of this client's alert or of a cancellation; one that names
+     * another client of the user is not this client's: 403, as the Linux client.
+     */
+    private suspend fun receiveReceipt(tx: ServerTransaction, info: McvideoInfo, group: String?) {
+        if (info.clientId != client.config.clientId) {
+            event("emergency alert receipt for client ${info.clientId} refused")
+            tx.respond(403)
+            return
+        }
+        tx.respond(200)
+        if (group == null) return
+        val cancelOf = alertCancels.remove(group)
+        val other = cancelOf?.takeIf { it.isNotEmpty() } ?: info.originatedBy?.takeIf { it != config.userId }
+        // The receipt of an alert being raised reports it up.
+        moveGroup(group, "alert receipt (§11.2.1.2)") {
+            if (cancelOf == null && other == null && info.alert == true) Step(it.copy(mea = Mea.INITIATED))
+            else McvideoPriority.alertReceipt(it, info.alert, info.emergency, originatedBySent = other != null)
+        }
+        event("${if (other != null) "emergency alert of $other" else "own emergency alert"} on $group ${if (info.alert == true) "active" else "cancelled"}")
+        if (other != null && info.alert == false) dropAlert(other, group)
+    }
+
+    /** [user]'s alert on [group] is over: it leaves the list. */
+    private fun dropAlert(user: String, group: String?) {
+        if (user !in _alerts.value) return
+        _alerts.value = _alerts.value - user
+        listener?.alert(VideoAlert(user, group, false, null))
+    }
+
     // Emergency and imminent peril (§6.2.8).
 
-    private fun priorityInfo(info: McvideoInfo, priority: String) = when {
+    private fun infoOf(response: org.openmcx.client.sip.SipResponse): McvideoInfo? =
+        runCatching { Multipart.parse(response.contentType, response.body) }.getOrNull()
+            ?.firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }?.let { runCatching { McvideoInfo.parse(it.text) }.getOrNull() }
+
+    /** Move [group]'s annex G states, the MCVideo emergency state with them, and say so; [by] the user an indication named. */
+    private fun moveGroup(group: String, why: String, by: String? = null, change: (GroupPriorityStates) -> Step<GroupPriorityStates>) {
+        val (before, after) = groupStore.step(group, by, change)
+        if (before == after) return
+        event("$group $why: ${McvideoPriority.names(GroupPriorityStore.changes(before, after))}")
+        listener?.priorityStates()
+    }
+
+    /** [moveGroup] for the group of [call]: a prearranged or chat group call's; no states for another call. */
+    private fun moveCallGroup(call: VideoCall, why: String, by: String? = null, change: (GroupPriorityStates) -> Step<GroupPriorityStates>) {
+        call.priorityGroup?.let { moveGroup(it, "in call ${call.id} $why", by, change) }
+    }
+
+    /** Move a private call's annex G states (none for another call), the MCVideo emergency state with them. */
+    private fun movePrivate(call: VideoCall, why: String, change: (PrivatePriorityStates) -> Step<PrivatePriorityStates>) {
+        if (call.sessionType != "private") return
+        val (before, step) = synchronized(call) { call.privateStates.let { it to change(it) }.also { call.privateStates = it.second.states } }
+        step.mes?.let { groupStore.applyEmergencyState(it) }
+        val after = step.states
+        if (before != after) event("call ${call.id}: $why: " + McvideoPriority.names(listOfNotNull(after.mepc.takeIf { it != before.mepc },
+            after.mepp.takeIf { it != before.mepp }, after.mpea.takeIf { it != before.mpea }).joinToString(", ")))
+    }
+
+    /** Move an ad hoc group call's annex G states (none for another call), the MCVideo emergency state with them. */
+    private fun moveAdhoc(call: VideoCall, why: String, change: (AdhocPriorityStates) -> Step<AdhocPriorityStates>) {
+        if (!call.isAdhoc) return
+        val (before, step) = synchronized(call) { call.adhocStates.let { it to change(it) }.also { call.adhocStates = it.second.states } }
+        step.mes?.let { groupStore.applyEmergencyState(it) }
+        if (before != step.states) event("call ${call.id}: $why: ${McvideoPriority.names(AdhocPriorityStates.changes(before, step.states))}")
+    }
+
+    /** The states of a priority call or upgrade request of [call] as it goes: [alert], it carries <alert-ind> "true". */
+    private fun requested(call: VideoCall, emergency: Boolean, alert: Boolean) {
+        if (emergency) {
+            moveCallGroup(call, "emergency requested (§6.2.8.1.1)") { PriorityTransitions.emergencyRequested(it, alert) }
+            movePrivate(call, "emergency requested (§6.2.8.3.2)") { PriorityTransitions.privateRequested(it, alert) }
+            moveAdhoc(call, "emergency requested (§6.2.8.1.19)") { AdhocPriorityTransitions.emergencyRequested(it) }
+        } else {
+            moveCallGroup(call, "imminent peril requested (§6.2.8.1.9)") { Step(McvideoPriority.imminentRequested(it)) }
+            moveAdhoc(call, "imminent peril requested (§6.2.8.1.23)") { Step(AdhocPriorityTransitions.imminentRequested(it)) }
+        }
+    }
+
+    /** The answer to it: a 2xx (§6.2.8.1.4, §6.2.8.3.4, §6.2.8.1.20) or a 4xx to 6xx (§6.2.8.1.5, §6.2.8.3.5, §6.2.8.1.21). */
+    private fun answered(call: VideoCall, status: Int, warning: String?, alert: Boolean) {
+        if (status in 200..299) {
+            moveCallGroup(call, "granted (§6.2.8.1.4)") { Step(PriorityTransitions.groupGranted(it, warning)) }
+            movePrivate(call, "granted (§6.2.8.3.4)") { Step(PriorityTransitions.privateGranted(it, warning)) }
+            moveAdhoc(call, "granted (§6.2.8.1.20)") { Step(AdhocPriorityTransitions.granted(it)) }
+        } else if (status >= 400) {
+            moveCallGroup(call, "refused $status (§6.2.8.1.5)") { Step(PriorityTransitions.groupRefused(it, alert)) }
+            movePrivate(call, "refused $status (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it, alert)) }
+            moveAdhoc(call, "refused $status (§6.2.8.1.21)") { Step(AdhocPriorityTransitions.refused(it)) }
+        }
+    }
+
+    /**
+     * The <alert-ind> of an emergency request of [call] (a group or private call's), null to leave it out, and the location
+     * report of an alert: "true" when the user [asked] for an emergency alert, is authorised (§6.2.8.1.6, §6.2.8.3.1.3) and
+     * has none up; "false" when none was asked for and none is up. One not authorised, or without a location, is not sent.
+     */
+    private suspend fun callAlert(call: VideoCall, asked: Boolean): Pair<Boolean?, String?> {
+        val group = call.priorityGroup
+        val up = if (group != null) groupStore.of(group).mea != Mea.NO_ALERT else call.privateStates.mpea != Mpea.NO_ALERT
+        if (!asked) return (if (up) null else false) to null
+        if (up) { event("call ${call.id}: the emergency alert is up already"); return null to null }
+        try {
+            authorise {
+                requireRight(it, "allow-activate-emergency-alert", "emergency alert")
+                if (group != null) requireTarget(it, McvideoProfile.GROUP_EMERGENCY_ALERT, group, "emergency alert", ::groupAllowsAlert)
+                else requireTarget(it, McvideoProfile.PRIVATE_EMERGENCY_ALERT, call.peer, "emergency alert")
+            }
+        } catch (_: McvideoAuthorisation.NotAuthorised) { return null to null }
+        val report = emergencyReport?.invoke() ?: alertLocation?.invoke()?.encode()
+        if (report == null) { event("call ${call.id}: no location for the emergency alert: not sent"); return null to null }
+        return true to report
+    }
+
+    /** Annex G.1: the user ends the MCVideo emergency state outside a call, as the Linux client; not while an alert is outstanding. */
+    fun clearEmergencyState() {
+        groupStore.applyEmergencyState(false)
+        if (inEmergencyState) throw CallError("the emergency alert is still up: cancel it")
+        event("MCVideo emergency state cleared")
+    }
+
+    private fun priorityInfo(info: McvideoInfo, priority: String, alert: Boolean?) = when {
         // §6.2.8.1.19 step 2 and §6.2.8.1.23 1) a): an ad hoc group call's <adhoc-emergency-ind> or <imminentperil-ind>.
         info.sessionType == ADHOC && priority == "emergency" -> info.copy(adhocEmergency = true)
         info.sessionType == ADHOC && priority == "imminent" -> info.copy(imminentPeril = true)
-        else -> priorityInfoGroup(info, priority)
-    }
-
-    private fun priorityInfoGroup(info: McvideoInfo, priority: String) = when (priority) {
-        // §6.2.8.1.1 step 3: an emergency call states that it is not an alert.
-        "emergency" -> info.copy(emergency = true, alert = false)
-        "imminent" -> info.copy(imminentPeril = true)
+        priority == "emergency" -> info.copy(emergency = true, alert = alert)
+        priority == "imminent" -> info.copy(imminentPeril = true)
         else -> info
     }
 
@@ -1260,30 +1489,65 @@ class McvideoService(
     private fun resourcePriority(priority: String): String? = client.serviceResourcePriorities["mcvideo"]?.get(priority)?.takeIf { it.isNotBlank() }
         ?: if (priority != "normal") throw CallError("no Resource-Priority provisioned for $priority") else null
 
-    /** Follow the call state in a request from the server: its emergency and imminent peril indications. */
     /**
+     * The Resource-Priority of [call]'s INVITE (§6.2.8.1.2, §6.2.8.1.12, §6.2.8.3.3): its own priority's, else that of its
+     * group: emergency with "MVEG 2", imminent peril with "MVIG 2" or "MVIG 4" (§9.2.1.2.1.1 12), 13)). A priority the
+     * user did not ask for is left out when none is provisioned.
+     */
+    private fun callResourcePriority(call: VideoCall): String? {
+        val states = call.priorityGroup?.let { groupStore.of(it) }
+        val priority = when {
+            call.priority != "normal" -> call.priority
+            states?.meg == Meg.IN_PROGRESS -> "emergency"
+            states?.mig == Mig.IN_PROGRESS || states?.mig == Mig.CONFIRM_PENDING -> "imminent"
+            else -> "normal"
+        }
+        if (priority == call.priority && call.priorityAsked) return resourcePriority(priority)
+        return runCatching { resourcePriority(priority) }.getOrNull() ?: resourcePriority("normal")
+    }
+
+    /**
+     * The alert in a request of a call. With <emergency-ind> "true" and <alert-ind> "true" (§9.2.1.2.1.2, §9.2.1.2.1.6 1) b),
+     * §10.2.2.2.2, §10.2.2.2.3 1)), the caller's alert is shown.
+     *
      * An emergency cancellation in a re-INVITE that cancels an alert with it (<emergency-ind> "false", <alert-ind>
      * "false"): TS 24.281 as TS 24.379 clauses 10.1.1.2.1.6 3) b) ii) B) and 10.1.2.2.1.2 3) b) ii) B), with
      * <originated-by> this user's ID our own alert is over ("MVEA 1: no-alert"); naming another user, that user's alert
-     * leaves the list. The server sends no separate MESSAGE to a joined member then (TS 24.379 clause 12.1.3.2 2) d)).
+     * leaves the list; without <originated-by>, the canceller's own does. The server sends no separate MESSAGE to a joined
+     * member then (TS 24.379 clause 12.1.3.2 2) d)).
      */
-    private fun noteAlertCancelled(call: VideoCall, info: McvideoInfo) {
+    private fun noteAlert(call: VideoCall, info: McvideoInfo) {
+        val user = info.originatedBy ?: info.callingUserId ?: return
+        val group = info.callingGroupId ?: call.groupId
+        if (info.emergency == true && info.alert == true && user != config.userId && user !in _alerts.value) {
+            val alert = VideoAlert(user, group, true, null)
+            _alerts.value = _alerts.value + (user to alert)
+            event("emergency alert from $user in call ${call.id}")
+            listener?.alert(alert)
+        }
         if (info.emergency != false || info.alert != false) return
-        val user = info.originatedBy ?: return
-        if (user == config.userId) {
-            val group = info.callingGroupId ?: call.groupId ?: return
-            if (group !in _alerting.value) return
-            _alerting.value = _alerting.value - group
-            _emergencyState.value = _emergencyState.value - group
+        if (info.originatedBy == config.userId) {
+            if (group == null || call.sessionType == "private" || groupStore.of(group).mea == Mea.NO_ALERT) return
+            moveGroup(group, "alert cancelled by ${info.callingUserId} (§9.2.1.2.1.6 3) b))") { McvideoPriority.notified(it, null, null, ownAlertCancelled = true) }
             event("own emergency alert on $group cancelled by ${info.callingUserId}")
         } else if (user in _alerts.value) {
-            _alerts.value = _alerts.value - user
-            event("emergency alert from $user on ${info.callingGroupId ?: call.groupId}: cancelled by ${info.callingUserId}")
-            listener?.alert(VideoAlert(user, info.callingGroupId ?: call.groupId, false, null))
+            event("emergency alert from $user on $group: cancelled by ${info.callingUserId}")
+            dropAlert(user, group)
         }
     }
 
+    /** Follow the call state in a request from the server: its emergency and imminent peril indications, and the annex G states they set. */
     private fun notePriority(call: VideoCall, info: McvideoInfo) {
+        // §9.2.1.2.1.2, §9.2.1.2.1.6 and §9.2.2.2.1.2, .6: a prearranged or chat group call's indications; this user's alert
+        // cancelled with the emergency is [noteAlert]'s.
+        if (info.emergency != null || info.imminentPeril != null) moveCallGroup(call, "indicated (§9.2.1.2.1.6)", info.callingUserId) {
+            Step(PriorityTransitions.callIndicated(it, info.emergency, info.imminentPeril)) }
+        // §10.2.2.2.2, §10.2.2.2.3: a private call's; 2) a) iii) B) <originated-by> this user "MVPEA 1".
+        if (info.emergency != null) movePrivate(call, "indicated (§10.2.2.2.3)") {
+            Step(PriorityTransitions.privateIndicated(it, info.emergency, ownAlertNamed = info.originatedBy == config.userId)) }
+        // §22.2.2.1.2, §22.2.2.2.1 4), 5): an ad hoc group call's.
+        if (info.adhocEmergency != null || info.imminentPeril != null) moveAdhoc(call, "indicated (§22.2.2.1.2)") {
+            Step(AdhocPriorityTransitions.indicated(it, info.adhocEmergency, info.imminentPeril)) }
         val next = when {
             // §22.2.2.2.1 steps 4 and 5: an ad hoc group call's indications.
             info.adhocEmergency == true -> "emergency"
@@ -1303,10 +1567,13 @@ class McvideoService(
 
     /**
      * Raise or cancel the emergency (or imminent peril) state of the call in progress by re-INVITE
-     * in its dialog (§6.2.8.1.4, §6.2.8.1.9, §6.2.8.3): the server tells the other participants.
+     * in its dialog (§6.2.8.1.4, §6.2.8.1.9, §6.2.8.3): the server tells the other participants. With [alert], an
+     * emergency raises the user's emergency alert too (§6.2.8.1.1 2), §6.2.8.3.2 3)), and its cancellation cancels it
+     * (§6.2.8.1.3, §6.2.8.3.6, last case); [cancelAlertOf] cancels another user's.
      */
-    suspend fun setPriority(emergency: Boolean, enabled: Boolean, call: VideoCall? = active, cancelAlertOf: String? = null) {
+    suspend fun setPriority(emergency: Boolean, enabled: Boolean, call: VideoCall? = active, cancelAlertOf: String? = null, alert: Boolean = false) {
         call ?: throw CallError("no video call")
+        require(!alert || (emergency && cancelAlertOf == null && !call.isAdhoc)) { "only a group or private call's emergency goes with this user's alert" }
         require(cancelAlertOf == null || (emergency && !enabled)) { "only an emergency cancellation cancels another user's alert" }
         require(cancelAlertOf != config.userId) { "the alert to cancel is another user's" }
         val dialog = call.dialog ?: throw CallError("the call is not established")
@@ -1337,10 +1604,22 @@ class McvideoService(
             }
             if (cancelAlertOf != null) requireRight(it, "allow-cancel-emergency-alert", "emergency alert cancellation")
         }
+        val group = call.priorityGroup
+        if (!emergency && enabled && group != null && !McvideoPriority.imminentIndicated(groupStore.of(group)))
+            throw CallError("no imminent peril request: ${McvideoPriority.names("${groupStore.of(group).meg}, ${groupStore.of(group).migc}")} (§6.2.8.1.9)")
+        val resource = resourcePriority(if (enabled) wanted else "normal")
+        val (alertInd, alertReport) = if (emergency && enabled && !call.isAdhoc) callAlert(call, alert) else false to null
+        // §6.2.8.1.3, §6.2.8.3.6, last case: the own alert is cancelled with the emergency when it is up and the user is
+        // authorised; otherwise the user is told and the emergency alone is cancelled.
+        val up = if (group != null) groupStore.of(group).mea != Mea.NO_ALERT else call.privateStates.mpea != Mpea.NO_ALERT
+        val cancelAlert = alert && !enabled && up && try {
+            authorise { requireRight(it, "allow-cancel-emergency-alert", "emergency alert cancellation") }; true
+        } catch (_: McvideoAuthorisation.NotAuthorised) { false }
         var info = if (call.isGroup) McvideoInfo(sessionType = call.sessionType, requestUri = call.groupId, clientId = client.config.clientId)
         else McvideoInfo(sessionType = "private", callingUserId = config.userId, clientId = client.config.clientId)
         info = when {
-            emergency && enabled -> info.copy(emergency = true, alert = false)
+            emergency && enabled -> info.copy(emergency = true, alert = alertInd)
+            emergency && cancelAlert -> info.copy(emergency = false, alert = false)
             // §6.2.8.1.14 step 3 and §6.2.8.3.8 step 3: cancelling another user's emergency alert with the emergency:
             // <alert-ind> "false" and <originated-by> that user.
             emergency && cancelAlertOf != null -> info.copy(emergency = false, alert = false, originatedBy = cancelAlertOf)
@@ -1350,17 +1629,54 @@ class McvideoService(
         }
         val parts = mutableListOf(Part("application/sdp", McvideoSdp.offer(media.local.copy(keyMgmt = null, granted = false), call.origin).toByteArray()), Part(McvideoInfo.CONTENT_TYPE, info.encode().toByteArray()))
         if (!call.isGroup) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOfNotNull(call.peer)).toByteArray())
+        alertReport?.let { parts += Part(EmergencyLocation.CONTENT_TYPE, it.toByteArray()) }
         val request = ua.inDialog(dialog, "INVITE")
         commonHeaders(request)
-        resourcePriority(if (enabled) wanted else "normal")?.let { request.headers.add("Resource-Priority", it) }
+        resource?.let { request.headers.add("Resource-Priority", it) }
         val (contentType, body) = Multipart.encode(parts)
         request.headers.add("Content-Type", contentType)
         val reinvite = SipRequest(request.method, request.uri, request.headers, body)
-        val response = ua.send(reinvite, dialog)
+        // The states as the request goes, and those before it for a refused cancellation.
+        val meaBefore = group?.let { groupStore.of(it).mea } ?: Mea.NO_ALERT
+        val mpeaBefore = call.privateStates.mpea
+        val other = cancelAlertOf != null
+        when {
+            enabled -> if (!call.isAdhoc) requested(call, emergency, alertInd == true && alertReport != null)
+            emergency -> {
+                call.originatedBySent = other
+                moveCallGroup(call, "emergency cancel requested (${if (other) "§6.2.8.1.14" else "§6.2.8.1.3"})") {
+                    // With another user's alert too: the user's own emergency call cancelled clears the MCVideo emergency
+                    // state as the first case of §6.2.8.1.3 (annex G.1, cancelled by its initiator).
+                    PriorityTransitions.emergencyCancelRequested(it, cancelAlert, own = it.megc == Megc.GRANTED) }
+                movePrivate(call, "emergency cancel requested (${if (other) "§6.2.8.3.8" else "§6.2.8.3.6"})") {
+                    McvideoPriority.privateCancelRequested(it, alert, cancelAlert, own = it.mepc == Mepc.GRANTED) }
+            }
+            else -> moveCallGroup(call, "imminent peril cancel requested (§6.2.8.1.11)") { Step(PriorityTransitions.imminentCancelRequested(it)) }
+        }
+        fun settle(status: Int, warning: String?, answer: McvideoInfo?) = when {
+            call.isAdhoc -> if (status in 200..299) moveAdhoc(call, "changed by re-INVITE") {
+                Step(AdhocPriorityTransitions.indicated(it, if (emergency) enabled else null, if (emergency) null else enabled)) } else Unit
+            enabled -> answered(call, status, warning, alertReport != null)
+            emergency -> {
+                moveCallGroup(call, "emergency cancel answered $status (§9.2.1.2.1.4)") {
+                    PriorityTransitions.emergencyCancelAnswered(it, status, warning, other, answer?.alert, meaBefore) }
+                movePrivate(call, "emergency cancel answered $status (§10.2.2.2.4)") {
+                    Step(PriorityTransitions.privateCancelAnswered(it, status, warning, other, answer != null, answer?.emergency, answer?.alert, mpeaBefore)) }
+            }
+            else -> moveCallGroup(call, "imminent peril cancel answered $status (§9.2.1.2.1.5)") {
+                Step(PriorityTransitions.imminentCancelAnswered(it, status, imminent = answer?.imminentPeril)) }
+        }
+        val response = try { ua.send(reinvite, dialog) } catch (e: Exception) { settle(408, null, null); throw e }
         if (response.isSuccess) ua.ack(dialog, ua.lastSent[reinvite.callId] ?: reinvite)
+        settle(response.status, response.headers["Warning"], infoOf(response))
         if (!response.isSuccess) {
             val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
             throw CallError("${response.status} ${response.reason}$warning", response.status)
+        }
+        // §6.2.8.1.4 2) with warning 149: the imminent peril request is settled by the server's INFO (§6.2.8.1.13).
+        if (enabled && !emergency && PriorityTransitions.infoPending(response.headers["Warning"])) {
+            event("call ${call.id}: imminent peril request awaiting the server's INFO")
+            return
         }
         if (cancelAlertOf != null) { _alerts.value = _alerts.value - cancelAlertOf; call.events += "cancelled the alert of $cancelAlertOf" }
         call.priority = wanted
@@ -1436,6 +1752,10 @@ class McvideoService(
             dialog != null -> {
                 call.media?.takeIf { it.isStarted }?.let { m -> if (m.control.state.value == TxState.HAS_PERMISSION) m.control.release() }
                 val bye = ua.inDialog(dialog, "BYE")
+                if (releaseForAll && call.isAdhoc) {
+                    moveAdhoc(call, "release requested (annex G)") { Step(AdhocPriorityTransitions.releaseRequested(it)) }
+                    call.ending = AdhocPriorityTransitions.Release.BY_INITIATOR
+                }
                 if (releaseForAll && call.isAdhoc) bye.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
                 runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
                 val session = call.sessionUri
@@ -1457,6 +1777,11 @@ class McvideoService(
         if (call.state == "released") return@withLock
         call.state = "released"
         call.releaseReason = reason
+        // §6.2.8.1.17, §6.2.8.1.18, §6.2.8.1.25: a request still pending is over. The clause leaves a granted group call
+        // ("MVEGC 3", "MVIGC 3"); out of the call the client can make one again: "MVEGC 1", "MVIGC 1" (annex G.4, G.8).
+        moveCallGroup(call, "released (§6.2.8.1.17)") { Step(PriorityTransitions.groupReleased(it)) }
+        movePrivate(call, "released (§6.2.8.1.18)") { Step(PriorityTransitions.privateReleased(it)) }
+        moveAdhoc(call, "released (§6.2.8.1.25)") { AdhocPriorityTransitions.released(it, call.ending) }
         // In the history as soon as it is no longer active, so the last call is always there to look at.
         history += call
         while (history.size > 20) history.removeAt(0)
@@ -1526,6 +1851,17 @@ class McvideoService(
         val ONE_TO_ONE = setOf("private", PUSH, PULL, AMBIENT)
         /** Annex D.3: the release capability of an ambient viewing call, in Feature-Caps. */
         const val AMBIENT_RELEASE = "g.3gpp.mcvideo.ambient-viewing-call-release"
+
+        /**
+         * The answer of a client busy in another call to an invitation of [sessionType] (§9.2.1.2.1.2, §10.2.2.2.2, §15.2.1.2
+         * and §22.2.2.1.2 step 2)): 486 (Busy Here) with the warning text of §4.4.2; or 480 without one when the user may
+         * restrict the reason for the failure ([failureRestricted]: <allow-failure-restriction>, TS 24.484).
+         */
+        fun busyRefusal(sessionType: String, failureRestricted: Boolean): Pair<Int, String?> = when {
+            failureRestricted -> 480 to null
+            sessionType in ONE_TO_ONE -> 486 to "124 maximum number of private calls reached"
+            else -> 486 to "103 maximum simultaneous MCVideo group calls reached"
+        }
 
         fun releaseCapability(featureCaps: List<String>) = featureCaps.any { AMBIENT_RELEASE in it }
 

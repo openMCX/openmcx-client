@@ -27,6 +27,8 @@ data class McvideoInfo(
     val emergency: Boolean? = null,
     val alert: Boolean? = null,
     val imminentPeril: Boolean? = null,
+    /** <alert-ind-rcvd>: the server's receipt of an emergency alert or of its cancellation (§11.2.1.2). */
+    val alertReceived: Boolean? = null,
     /** Whose alert an authorised user cancels (§11.2.1.2). */
     val originatedBy: String? = null,
     /** The recording to pull from the server (§12.2.2.4). */
@@ -79,6 +81,7 @@ data class McvideoInfo(
             wrapped("imminentperil-ind", imminentPeril?.toString(), "mcvideoBoolean")
             wrapped("originated-by", originatedBy, "mcvideoURI")
             wrapped("mcvideo-client-id", clientId, "mcvideoString")
+            wrapped("alert-ind-rcvd", alertReceived?.toString(), "mcvideoBoolean")
             wrapped("video-pull-url", videoPullUrl, "mcvideoURI")
             // Annex F.1.2 types <associated-group-id> xs:string: the group identity is its text.
             leaf("associated-group-id", associatedGroupId)
@@ -128,6 +131,7 @@ data class McvideoInfo(
                 alert = value("alert-ind")?.toBooleanStrictOrNull(),
                 imminentPeril = value("imminentperil-ind")?.toBooleanStrictOrNull(),
                 originatedBy = value("originated-by"),
+                alertReceived = value("alert-ind-rcvd")?.trim()?.toBooleanStrictOrNull(),
                 videoPullUrl = value("video-pull-url"),
                 videoPushUrl = params.descendants("video-push-url").firstOrNull()?.text(),
                 ambientViewingType = params.descendants("ambient-viewing-type").firstOrNull()?.text(),

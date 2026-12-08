@@ -104,10 +104,10 @@ class EmergencyAlerts(
     private val _adhoc = MutableStateFlow<OwnAdhocAlert?>(null)
     /** This user's ad hoc group emergency alert, while it is up: initiated, or its cancellation not confirmed yet (MCPTT: AH-MEA 3, 4). */
     val adhoc: StateFlow<OwnAdhocAlert?> = _adhoc
-    /** TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state (AH-MEA), in the [groupStore]; MCPTT only. */
+    /** TS 24.379 annex G.20, TS 24.281 annex G: the ad hoc group emergency alert state (AH-MEA), in the [groupStore]; MCPTT and MCVideo. */
     val adhocAlertState: StateFlow<AhMea> = groupStore.adhocAlert
-    /** The ad hoc alert states of annex G.20 are the MCPTT client's (TS 24.379 §12.1A.1); the other services keep the alert alone. */
-    private val adhocStates = service == LocationService.MCPTT
+    /** The ad hoc alert states of annex G are the MCPTT client's (TS 24.379 §12.1A.1) and the MCVideo client's (TS 24.281 §12.1A.1). */
+    private val adhocStates = service != LocationService.MCDATA
     val notices: MutableList<AreaNotice> = CopyOnWriteArrayList()
     /** The emergency and imminent peril states of the groups not in their initial states (§12.1.1.3 steps 3 to 6), by group. */
     val groupStates: StateFlow<Map<String, GroupPriorityState>> = groupStore.shown
@@ -146,6 +146,9 @@ class EmergencyAlerts(
     /** TS 24.281 §12.1A.1.1 5) and §12.1A.1.4 5) with §6.2.9.1: an MCVideo ad hoc alert always carries the location. */
     private val adhocNeedsLocation = service == LocationService.MCVIDEO
 
+    /** Neither the report the location configuration asks for nor the phone's position is there to send with an ad hoc alert. */
+    private fun locationMissing(location: EmergencyLocation?) = adhocNeedsLocation && location == null && emergencyReport?.invoke() == null
+
     private fun event(text: String) {
         events += text
         while (events.size > 50) events.removeAt(0)
@@ -178,7 +181,7 @@ class EmergencyAlerts(
             originatedBy = f.originatedBy, adhocAlert = f.adhocAlert, participantCriteria = f.criteria, functionalAlias = f.functionalAlias).encode()
         LocationService.MCDATA -> McdataInfo(requestUri = f.requestUri, clientId = f.clientId, alert = f.alert, originatedBy = f.originatedBy).encode()
         LocationService.MCVIDEO -> McvideoInfo(requestUri = f.requestUri, clientId = f.clientId, adhocAlert = f.adhocAlert,
-            participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
+            originatedBy = f.originatedBy, participantCriteria = f.criteria, reqType = f.reqType, functionalAlias = f.functionalAlias).encode()
     }
 
     private fun decode(text: String): Fields = when (service) {
@@ -201,7 +204,8 @@ class EmergencyAlerts(
 
     // Sending.
 
-    private suspend fun message(fields: Fields, location: EmergencyLocation?): org.openmcx.client.sip.SipResponse {
+    /** [located]: the MESSAGE carries the location even without a position, as the configured report has it ([locationMissing]). */
+    private suspend fun message(fields: Fields, location: EmergencyLocation?, located: Boolean = location != null): org.openmcx.client.sip.SipResponse {
         val icsi = when (service) { LocationService.MCPTT -> Icsi.MCPTT; LocationService.MCDATA -> Icsi.MCDATA; LocationService.MCVIDEO -> Icsi.MCVIDEO }
         val request = client.ua.newRequest("MESSAGE", psi, NameAddr(psi))
         request.headers.add("P-Preferred-Service", icsi)
@@ -215,7 +219,7 @@ class EmergencyAlerts(
             LocationService.MCDATA -> null
         }
         val parts = mutableListOf(Part(infoType, encode(if (alias != null) fields.withAlias(alias) else fields).toByteArray()))
-        if (location != null) parts += Part(service.mime, (emergencyReport?.invoke() ?: location.encode(service)).toByteArray())
+        if (located) (emergencyReport?.invoke() ?: location?.encode(service))?.let { parts += Part(service.mime, it.toByteArray()) }
         // §6.5: a cancellation carries one body, sent as itself; an alert with its location, multipart/mixed.
         val (type, body) = Multipart.body(parts)
         request.headers.add("Content-Type", type)
@@ -439,12 +443,12 @@ class EmergencyAlerts(
         if (!adhocAuthorised(cancel = false)) throw AlertError("ad hoc group emergency alerts are not allowed for this user")
         if (service == LocationService.MCPTT && location == null) throw AlertError("an ad hoc emergency alert needs this phone's location")
         if (_adhoc.value != null) throw AlertError("an ad hoc alert is already active")
-        if (adhocNeedsLocation && location == null) throw AlertError("an ad hoc emergency alert needs this phone's location")
+        if (locationMissing(location)) throw AlertError("an ad hoc emergency alert needs this phone's location")
         // TS 24.281 §6.2.8.1.27: only an authorised request is sent.
         authoriseAdhoc?.invoke(false)
         // §12.1A.1.1 6) the MCPTT emergency state set, 7) "AH-MEA 2: adhoc-emergency-alert-confirm-pending".
         moveAdhocAlert("sent (§12.1A.1.1)") { AdhocPriorityTransitions.alertRequested(it) }
-        val response = try { message(Fields(clientId = client.config.clientId, adhocAlert = true, criteria = criteria), location) }
+        val response = try { message(Fields(clientId = client.config.clientId, adhocAlert = true, criteria = criteria), location, adhocNeedsLocation || location != null) }
             catch (e: Exception) { moveAdhocAlert("not sent") { Step(AdhocPriorityTransitions.alertAnswered(it, 408)) }; throw e }
         // §12.1A.1.1: 2xx "AH-MEA 3", 4xx to 6xx "AH-MEA 1" (the MCPTT emergency state left set, NOTE 5).
         moveAdhocAlert("answered ${response.status} (§12.1A.1.1)") { Step(AdhocPriorityTransitions.alertAnswered(it, response.status)) }
@@ -463,9 +467,9 @@ class EmergencyAlerts(
     suspend fun modifyAdhoc(criteria: String, location: EmergencyLocation?) {
         check(service == LocationService.MCVIDEO) { "participant criteria modification is the MCVideo procedure here" }
         val own = _adhoc.value ?: throw AlertError("no ad hoc alert to modify")
-        if (adhocNeedsLocation && location == null) throw AlertError("an ad hoc emergency alert needs this phone's location")
+        if (locationMissing(location)) throw AlertError("an ad hoc emergency alert needs this phone's location")
         val response = message(Fields(requestUri = own.group, clientId = client.config.clientId, adhocAlert = true, criteria = criteria,
-            reqType = "ad-hoc-emergency-alert-participant-criteria-modification"), location)
+            reqType = "ad-hoc-emergency-alert-participant-criteria-modification"), location, adhocNeedsLocation || location != null)
         if (!response.isSuccess) throw failure("ad hoc alert ${own.group} modification", response)
         _adhoc.value = OwnAdhocAlert(own.group, criteria)
         event("ad hoc alert ${own.group} criteria now $criteria: ${response.status}")
@@ -480,12 +484,11 @@ class EmergencyAlerts(
 
     /**
      * §12.1A.1.2: cancel this user's ad hoc alert, addressed to the group the server gave it (4) a)); with [originator]
-     * (MCPTT), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
+     * (MCPTT and MCVideo), the ad hoc alert another user originated (4) e): <originated-by>): in [group], else in the one ad hoc
      * group of that user's alerts this client was notified of (§12.1A.1.3 1)). This user's own ad hoc alert state is
      * left as it is (7) applies to a request without <originated-by>). The own cancellation: 4) f), 7) "AH-MEA 4:
      * adhoc-emergency-alert-cancel-pending" as it goes; its 2xx leaves it pending (the alert still shown), the receipt
-     * settles it ([adhoc]); a 4xx to 6xx with <adhoc-alert-ind> "true" or none, "AH-MEA 3". MCData and MCVideo end the
-     * alert at the 2xx, as before.
+     * settles it ([adhoc]); a 4xx to 6xx with <adhoc-alert-ind> "true" or none, "AH-MEA 3".
      */
     suspend fun cancelAdhoc(originator: String? = null, group: String? = null) {
         if (originator != null && originator != userId) return cancelAdhocOf(originator, group)
@@ -507,7 +510,7 @@ class EmergencyAlerts(
     }
 
     private suspend fun cancelAdhocOf(originator: String, named: String?) {
-        if (service != LocationService.MCPTT) throw AlertError("cancelling another user's ad hoc alert is the MCPTT procedure here")
+        if (!adhocStates) throw AlertError("cancelling another user's ad hoc alert is the MCPTT and MCVideo procedure")
         // §12.1A.1.2 1), 2) (§6.2.8.1.19): any cancellation, of this user's alert or of another user's, needs the right.
         if (!adhocAuthorised(cancel = true)) throw AlertError("cancelling ad hoc group emergency alerts is not allowed for this user")
         val group = named ?: _alerts.value.values.filter { it.adhoc && it.user == originator }.mapNotNull { it.group }.distinct().let {
@@ -517,6 +520,7 @@ class EmergencyAlerts(
                 else -> throw AlertError("several ad hoc alerts of $originator: name the ad hoc group")
             }
         }
+        authoriseAdhoc?.invoke(true)
         val response = message(Fields(requestUri = group, clientId = client.config.clientId, adhocAlert = false, originatedBy = originator), null)
         if (!response.isSuccess) throw failure("ad hoc alert $group of $originator cancel", response)
         event("ad hoc alert $group of $originator cancel requested: ${response.status}")
@@ -543,6 +547,12 @@ class EmergencyAlerts(
         val callNotice = groupAlerts && (info.emergency != null || info.imminentPeril != null) && (info.callingGroup ?: info.requestUri) != null
         if (!group && !callNotice && info.adhocAlert == null && info.alertArea == null && info.groupArea == null) return false
         val location = parts.firstOrNull { it.mediaType == service.mime }?.let { runCatching { EmergencyLocation.parse(it.text) }.getOrNull() }
+        // TS 24.281 §12.1A.1.2: an MCVideo receipt for another client of the user is refused, as the Linux client.
+        if (service == LocationService.MCVIDEO && info.adhocAlertReceived == true && info.clientId != null && info.clientId != client.config.clientId) {
+            event("ad hoc alert receipt for client ${info.clientId} refused")
+            tx.respond(403)
+            return true
+        }
         tx.respond(200) // §12.1.1.3 steps 7, 8
         when {
             info.alertArea != null || info.groupArea != null -> area(info)

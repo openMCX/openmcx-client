@@ -317,8 +317,8 @@ Code in `core/…/mcdata/IpConnectivity.kt`, `EnhancedStatus.kt`, `MessageStore.
 | A remotely initiated ambient viewing offer has `mc_implicit_request` (the grant asked for the viewed-to user), without `mc_granted` and without a pending request of its own | TS 24.281 §15.2.1.1 step 13, §6.4; TS 24.581 §14.2.4 | `LocalVideoMedia.implicitForPeer`, `McvideoService.originateOnce` | `McvideoSdpTest.remoteInitAmbientOfferRequestsTheGrantForThePeer`; suite 6.7.1 |
 | The called user of a video push answers `recvonly` (a `sendrecv` offer) | RFC 3264 §6.1; TS 24.281 §13.2.2.2 | `McvideoSdp.answerDirection(receiveOnly)` | `McvideoSdpTest.pushIsAnsweredReceiveOnly`; suite S.1.1, S.1.3 |
 | Priority requests authorised by the MCVideo user profile, refused locally (nothing sent): the `<ruleset>` rights and the target entries (`<MCVideoGroupInitiation>` of `<EmergencyCall>`/`<ImminentPerilCall>`, `<EmergencyAlert>` with the group document's `<mcvideo-allow-emergency-alert>` for "UseCurrentlySelectedGroup", `<MCVideoPrivateRecipient>`); ad hoc rights; cancellations. Not checked before the profile is read | TS 24.281 §6.2.8.1.6, §6.2.8.1.7, §6.2.8.1.8, §6.2.8.1.10, §6.2.8.1.22, §6.2.8.1.27, §6.2.8.3.1.1, §9.2.1.2.1.4 1) b), §11.2.1.1; TS 24.484 §9.3.2.1, §9.3.2.3; TS 24.481 §7.2.2 | `McvideoAuthorisation`, `McvideoProfile`, `McvideoService.authorise` | `McvideoAuthorisationTest`, `McvideoPriorityAuthorisationTest`; V3; suite S.8.1, S.12.2, S.5.13 |
-| Emergency alert area notice (entering raises the alert on the selected group unless the user is in the MCVideo emergency state: `McvideoService.emergencyState`, set by this client's alert only) and group geographic area notice (affiliation change), for MCVideo | TS 24.281 §11.2.1.4, §11.2.1.5 1)a)ii) | `EmergencyAlerts.area` with `serviceGroupAlert`, `McvideoInfo` | `McvideoPriorityAuthorisationTest.alertAreaNoticeAndAdhocAlert`, `AlertInfoTest.mcvideoAreaNotices` |
-| An MCVideo ad hoc group emergency alert always carries the location (refused locally without one) and needs the profile right | TS 24.281 §12.1A.1.1 5), §12.1A.1.4 5), §6.2.9.1, §6.2.8.1.27 | `EmergencyAlerts.sendAdhoc`, `modifyAdhoc`, `cancelAdhoc` | `McvideoPriorityAuthorisationTest.alertAreaNoticeAndAdhocAlert` |
+| Emergency alert area notice (entering raises the alert on the selected group unless the user is in the MCVideo emergency state: `McvideoService.inEmergencyState`, set by this client's alert or emergency call, not by an alert only reported) and group geographic area notice (affiliation change), for MCVideo | TS 24.281 §11.2.1.4, §11.2.1.5 1)a)ii) | `EmergencyAlerts.area` with `serviceGroupAlert`, `McvideoInfo` | `McvideoPriorityAuthorisationTest.alertAreaNoticeAndAdhocAlert`, `AlertInfoTest.mcvideoAreaNotices` |
+| An MCVideo ad hoc group emergency alert always carries the location (the configured report or the position; refused locally without either) and needs the profile right | TS 24.281 §12.1A.1.1 5), §12.1A.1.4 5), §6.2.9.1, §6.2.8.1.27 | `EmergencyAlerts.sendAdhoc`, `modifyAdhoc`, `cancelAdhoc` | `McvideoPriorityAuthorisationTest.alertAreaNoticeAndAdhocAlert` |
 | **Not implemented:** other KMSs' certificates (KMS CertCache); ad hoc participant modification | | | |
 
 ## Android integration
@@ -392,10 +392,8 @@ Code in `core/…/mcdata/IpConnectivity.kt`, `EnhancedStatus.kt`, `MessageStore.
   present it, and a one-to-one SDS can go to an alias (§9.2.2.2.1 step 2b ii). The aliases come from the provisioning,
   else from the MCPTT user profile's <FunctionalAliasList> (TS 24.484 §8.3.2.1). Location based activation is in
   "Location rules" above. Not implemented: the per-alias user status subscription, and MCData file distribution to an alias.
-- **Location rules (limits):** the group configuration rules of §9.2.1.7.3 are evaluated for MCPTT only (TS 24.282
-  §8.2.6.3 is not, as in the Linux client); MCVideo evaluates its aliases' location criteria but no affiliation rules
-  and does not act on the MCVideo group geographic area notice (TS 24.281 §11.2.1.4: the McvideoInfo fields are
-  phase 7's); no hysteresis (TS 24.282 §8.2.6.2 NOTE).
+- **Location rules (limits):** the group configuration rules of §9.2.1.7.3 (TS 24.281 §8.2.1.7.3) are evaluated for MCPTT and
+  MCVideo only (TS 24.282 §8.2.6.3 is not, as in the Linux client); no hysteresis (TS 24.282 §8.2.6.2 NOTE).
 - **MCPTT call services (phase 3, limits):** the announced transfer (§11.1.8.2.3) does not check the target's Supported
   "replaces" (§11.1.8.2.1 3) d) ii) C)), as the Linux client. Its step 3) (the target already in a call with this user)
   is offered only where the app has that call, the held call of an announced transfer in progress (the app has no
