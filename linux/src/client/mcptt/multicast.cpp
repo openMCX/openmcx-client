@@ -224,8 +224,22 @@ void Client::mbms_floor_packet(const Datagram &datagram) {
 // already (client_rules::RtpReceiveWindow) is a copy that arrived the other way (unicast or multicast) during a change,
 // or an old one: it is dropped before it reaches the SRTP replay check (TS 24.380 annex A.6.2 step 22). A late one
 // the radio delayed past a unicast copy of a newer one is not a copy. Without a subchannel nothing is dropped.
+//
+// Without a subchannel, with media.reorder_ms (unicast_reorder_ms): a copy is dropped too, and so is a late packet,
+// one that comes after a newer one was decoded: the wait for it was over, and silence stands in its place
+// (conceal_lost_speech). One the window or more behind is not judged: it passes as without the setting.
 bool Client::duplicate_rtp(std::span<const std::uint8_t> packet, bool multicast) {
-  if (!multicast_socket_ || packet.size() < rtp_fixed_header_bytes) return false;
+  if (packet.size() < rtp_fixed_header_bytes) return false;
+  if (!multicast_socket_) {
+    if (!unicast_reorder_ms() || releasing_held_rtp_) return false;
+    const auto ssrc = wire_ssrc(packet, false);
+    const auto sequence = rtp_sequence(packet);
+    const bool copy = rtp_window_.copy(ssrc, sequence);
+    if (!copy && !rtp_window_.late(ssrc, sequence)) return false;
+    const char *counter = copy ? "rtp_duplicates_dropped" : "rtp_late_dropped";
+    status_[counter] = status_.value(counter, 0ULL) + 1;
+    return true;
+  }
   if (rtp_window_.fresh(wire_ssrc(packet, false), rtp_sequence(packet))) return false;
   // Counted by the way the dropped copy came, so that the copies the server sent each way can be accounted for.
   const char *counter = multicast ? "duplicates_dropped_multicast" : "duplicates_dropped_unicast";
@@ -238,8 +252,13 @@ bool Client::duplicate_rtp(std::span<const std::uint8_t> packet, bool multicast)
 // subchannel's delayed by the radio (an MCH scheduling period and more), so a unicast packet can overtake the last
 // ones sent over the subchannel. While the client has joined a subchannel, a packet that comes ahead of a gap is held
 // until the missing ones arrive or rtp_reorder_hold_ms has passed, so the speech is decoded in order.
+//
+// Without a subchannel the same holds for the speech received by unicast, which a network can reorder (RFC 3550
+// section 5.1: the sequence number restores the order), for media.reorder_ms (unicast_reorder_ms; 0: not held).
 bool Client::hold_rtp(const Datagram &datagram, bool multicast) {
-  if (!multicast_socket_ || releasing_held_rtp_ || datagram.bytes.size() < rtp_fixed_header_bytes) return false;
+  if ((!multicast_socket_ && !unicast_reorder_ms()) || releasing_held_rtp_ ||
+      datagram.bytes.size() < rtp_fixed_header_bytes)
+    return false;
   if (rtp_window_.ahead(wire_ssrc(datagram.bytes, false), rtp_sequence(datagram.bytes)) < 2) return false;
   const auto sequence = rtp_sequence(datagram.bytes);
   if (std::ranges::any_of(held_rtp_, [&](const HeldRtp &held) { return rtp_sequence(held.datagram.bytes) == sequence; }))
@@ -253,7 +272,8 @@ bool Client::hold_rtp(const Datagram &datagram, bool multicast) {
 // Helper: the held packets that follow the last one kept, in order; with all (or once the oldest has waited
 // rtp_reorder_hold_ms) the lowest one too, giving up on the gap before it.
 void Client::release_held_rtp(std::uint64_t now, bool all) {
-  constexpr std::uint64_t rtp_reorder_hold_ms = 160;
+  constexpr std::uint64_t subchannel_hold_ms = 160;
+  const auto rtp_reorder_hold_ms = multicast_socket_ ? subchannel_hold_ms : unicast_reorder_ms();
   while (!held_rtp_.empty()) {
     auto next = std::ranges::min_element(held_rtp_, [this](const HeldRtp &a, const HeldRtp &b) {
       return rtp_window_.ahead(wire_ssrc(a.datagram.bytes, false), rtp_sequence(a.datagram.bytes)) <
@@ -270,6 +290,11 @@ void Client::release_held_rtp(std::uint64_t now, bool all) {
     // goes through the checks as received, without being held again; only a packet that passes them moves the
     // window on (kept_rtp), past the gap given up on.
     if (step == 0 && !rtp_window_.fresh(ssrc, sequence)) continue;
+    // By unicast (media.reorder_ms) a held one that is not ahead any more is late: a newer one was decoded.
+    if (step == 0 && !multicast_socket_ && rtp_window_.late(ssrc, sequence)) {
+      status_["rtp_late_dropped"] = status_.value("rtp_late_dropped", 0ULL) + 1;
+      continue;
+    }
     releasing_held_rtp_ = true;
     try {
       audio_packet(held.datagram, held.multicast);
@@ -279,6 +304,73 @@ void Client::release_held_rtp(std::uint64_t now, bool all) {
     }
     releasing_held_rtp_ = false;
   }
+}
+
+//------------------------------------------------------------------------------
+// media.reorder_ms (default 160; 0: off): how long a packet received by unicast that comes ahead of a gap waits for
+// the missing ones.
+std::uint64_t Client::unicast_reorder_ms() const { return cfg_.at("media").value("reorder_ms", 160u); }
+
+//------------------------------------------------------------------------------
+// Loss concealment of the speech received by unicast (media.reorder_ms; client_rules::rtp_frames_to_conceal): each
+// 20 ms frame lost before this packet, the wait for it over, becomes 20 ms of silence in the received audio
+// (received_wav, media.speech_dir), which so keeps its timing. Not with media.live, where the silence would only add
+// delay, nor while the client has joined a subchannel, where a late packet is still decoded (duplicate_rtp).
+void Client::conceal_lost_speech(std::span<const std::uint8_t> packet, const std::string &sender, std::uint64_t now) {
+  if (packet.size() < rtp_fixed_header_bytes) return;
+  const auto ssrc = wire_ssrc(packet, false);
+  const auto sequence = rtp_sequence(packet);
+  // RFC 3550 section 5.1: the timestamp, octets 4 to 7 of the fixed header.
+  const auto timestamp = (std::uint32_t{packet[4]} << 24) | (std::uint32_t{packet[5]} << 16) |
+                         (std::uint32_t{packet[6]} << 8) | std::uint32_t{packet[7]};
+  const auto previous = std::exchange(last_decoded_rtp_, DecodedRtp{ssrc, sequence, timestamp});
+  // Decoded after a newer one of its talker (status "rtp_out_of_order"): what reordering leaves when it is off.
+  if (previous && previous->ssrc == ssrc && !client_rules::rtp_sequence_newer(sequence, previous->sequence))
+    status_["rtp_out_of_order"] = status_.value("rtp_out_of_order", 0ULL) + 1;
+  const auto hold_ms = unicast_reorder_ms();
+  if (multicast_socket_ || live_ || !hold_ms || !previous || previous->ssrc != ssrc) return;
+  const auto lost = client_rules::rtp_frames_to_conceal(previous->sequence, sequence, previous->timestamp, timestamp);
+  if (!lost) return;
+  const std::vector<std::int16_t> silence(320, 0);
+  for (unsigned frame = 0; frame < lost; ++frame) {
+    capture_speech(silence, receive_ssrc_, sender, now);
+    deliver_received_audio(silence);
+  }
+  status_["rtp_concealed_frames"] = status_.value("rtp_concealed_frames", 0ULL) + lost;
+}
+
+//------------------------------------------------------------------------------
+// RFC 6263 (OpenMCX, media.nat_keepalive_s; off unless configured): a client behind a NAT sends, while it is in a
+// call and not over a pre-established session, an RTCP receiver report without report blocks on the floor control
+// channel (section 4.3; SRTCP under the floor key when floor control is protected, TS 33.180 clause 9.4.2) and,
+// while it does not send speech, an RTP packet with a payload type the session did not negotiate on the speech port
+// (section 4.6). They open and keep the NAT's bindings, and a server that latches (RFC 4961; openmcx-server
+// media.latching) learns from them where to send. Twice a second for the first three seconds of a call (the server
+// takes them only once the call is established on its side), then every media.nat_keepalive_s seconds.
+void Client::nat_keepalive_tick(std::uint64_t now) {
+  const auto period_s = cfg_.at("media").value("nat_keepalive_s", 0u);
+  if (!period_s || !remote_ || pre_session_ || dialog_.empty()) return;
+  if (keepalive_dialog_ != dialog_) {
+    keepalive_dialog_ = dialog_;
+    keepalives_sent_ = 0;
+    next_keepalive_ = now;
+  }
+  if (now < next_keepalive_) return;
+  constexpr unsigned quick_keepalives = 6;
+  constexpr std::uint64_t quick_ms = 500;
+  next_keepalive_ = now + (keepalives_sent_++ < quick_keepalives ? quick_ms : period_s * 1000ULL);
+  if (!no_floor() && (!protected_floor() || protection_.floor_ready())) {
+    const auto report = client_rules::rtcp_keepalive(floor_ssrc_to_send());
+    std::vector<std::uint8_t> bytes(report.begin(), report.end());
+    if (protected_floor()) bytes = protection_.protect_floor(bytes);
+    floor_.send(bytes, server_target(remote_->floor_address, remote_->floor_port), remote_->floor_port);
+  }
+  if (!talking_) {
+    const auto packet =
+        client_rules::rtp_keepalive(remote_->payload_type, audio_ssrc_ ? audio_ssrc_ : local_.audio_ssrc);
+    audio_.send(packet, server_target(remote_->address, remote_->audio_port), remote_->audio_port);
+  }
+  status_["nat_keepalives_sent"] = status_.value("nat_keepalives_sent", 0ULL) + 1;
 }
 
 //------------------------------------------------------------------------------

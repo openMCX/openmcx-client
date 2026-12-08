@@ -370,6 +370,22 @@ void Client::mcdata_media_session_state(const SipMessage &invite, const mcdata::
 // session is protected like what it receives.
 void Client::mcdata_media_select_key(const mcdata::Info &info, bool adhoc) {
   mcdata_media_key_.reset();
+  mcdata_media_security_group_.clear();
+  if (adhoc) {
+    // TS 24.282 clause 24.2.2.1.2 step 6: "if the <preconfigured-group-id> element received [...], shall use the
+    // security related information from the group configuration associated with the received preconfigured group
+    // identity": the GMK of that group (TS 33.180 clause 8.4); without the element the ad hoc group is in the clear.
+    mcdata_adhoc_security_learned(info.calling_group, info.preconfigured_group);
+    mcdata_media_security_group_ = client_rules::adhoc_key_group(info.preconfigured_group, {});
+    if (mcdata_protected() && !mcdata_media_security_group_.empty()) {
+      try {
+        mcdata_media_key_ = gmk_for(mcdata_media_security_group_);
+      } catch (const std::exception &error) {
+        event("mcdata_media_key_unavailable",
+              {{"group", info.calling_group}, {"key_group", mcdata_media_security_group_}, {"reason", error.what()}});
+      }
+    }
+  }
   if (mcdata_protected() && !adhoc) {
     if (!info.calling_group.empty()) {
       try {
@@ -454,6 +470,7 @@ void Client::mcdata_media_close(const std::vector<SipHeader> &bye_headers) {
   mcdata_media_file_.clear();
   mcdata_media_offered_ = nullptr;
   mcdata_media_key_.reset();
+  mcdata_media_security_group_.clear();
   mcdata_media_peer_.clear();
   mcdata_priority_released();
 }
@@ -520,6 +537,7 @@ void Client::mcdata_media_incoming(const msrp::Message &message) {
                      {"conversation_id", mcdata::uuid_text(sds.conversation)},
                      {"from", mcdata_media_result_.is_object() ? mcdata_media_result_.value("from", "") : ""},
                      {"group", mcdata_media_group_},
+                     {"key_group", mcdata_media_security_group_},
                      {"payloads", Json::array()}};
     std::string data_body;
     if (const auto data = bodies.find(std::string(mcdata::payload_mime)); data != bodies.end())
@@ -549,6 +567,12 @@ void Client::mcdata_media_incoming(const msrp::Message &message) {
         event("mcdata_payload_undecryptable", {{"reason", error.what()}, {"media", true}});
         return;
       }
+    } else if (mcdata_protected() && !mcdata_media_security_group_.empty()) {
+      // TS 24.282 clause 24.2.2.1.2 step 6: a payload in the clear on an end-to-end protected ad hoc group is not
+      // rendered.
+      ++mcdata_protection_failures_;
+      event("mcdata_payload_unprotected", {{"key_group", mcdata_media_security_group_}, {"media", true}});
+      return;
     } else
       received["protected"] = false;
     const auto payload = data_body.empty() ? mcdata::DataPayload{} : mcdata::decode_data_payload(data_body);
@@ -603,7 +627,7 @@ void Client::mcdata_media_file_received(const std::string &transferred) {
   const bool transfer_verified = expected_transfer.empty() || expected_transfer == sha256_hex(transferred);
   std::string contents = transferred;
   const bool adhoc = mcdata_media_result_.is_object() && mcdata_media_result_.value("adhoc", false);
-  if (mcdata_protected() && !adhoc) {
+  if (mcdata_protected() && (!adhoc || !mcdata_media_security_group_.empty())) {
     try {
       contents = mcdata_open_file(transferred, mcdata_media_origin());
       file["protected"] = true;

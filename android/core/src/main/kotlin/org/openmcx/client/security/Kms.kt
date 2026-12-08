@@ -352,12 +352,44 @@ class KeyClient(private val http: HttpClient, kmsUri: String, val identity: Stri
     /** When this identity's keys expire (Unix seconds): the end of the key period. */
     fun periodEnd(): Long { val k = kms!!; return (keys!!.periodNumber + 1) * k.period + k.offset - Mikey.NTP_EPOCH }
 
-    /** A new CSK for the server [recipient] (TS 33.180 9.4), and its I_MESSAGE in base64. */
-    suspend fun makeCsk(recipient: String): Pair<KeyMessage, String> {
+    /** The length of the KMS's key period, seconds (TS 33.180 clause 5.3.1.2, annex F.2.1.1 UserKeyPeriod). */
+    fun keyPeriodS(): Long = kms?.period ?: 0
+
+    /**
+     * A new CSK for the server [recipient] (TS 33.180 clause 5.4, 9.4), and its I_MESSAGE in base64. Annex E.6.10
+     * bounds a CSK's use by its own Expiry time only: it is the end of the identity key period, and for a CSK that
+     * replaces one before its Expiry time ([outliveUnix], that Expiry time; clause 9.2.1.4) the end of the key period
+     * that contains that time, so that the renewal does not expire with the key it replaces (the Linux client's
+     * KeyClient::make_csk).
+     */
+    suspend fun makeCsk(recipient: String, outliveUnix: Long = 0): Pair<KeyMessage, String> {
         val (k, id) = current()
         val now = Mikey.nowNtp()
-        val key = Mikey.newKey(2, now, KeyProperties(2, 1, now - Mikey.NTP_EPOCH, periodEnd()))
+        val key = Mikey.newKey(2, now, KeyProperties(2, 1, now - Mikey.NTP_EPOCH,
+            KeyUse.cskExpiry(outliveUnix, k.period, k.offset, periodEnd())))
         return key to java.util.Base64.getEncoder().encodeToString(Mikey.create(k, id, recipient, key, profile))
+    }
+
+    /**
+     * TS 33.180 clauses 5.8 and 9.2.1.4 (TS 24.379 and TS 24.281 clause 7.2.5): opens a CSK key download from the
+     * participating function [expected] (its initiator, authenticated: steps 1 a) to d)), encrypted to this identity
+     * (clause 5.8.1); the key must be a CSK that may be used now ([KeyUse.requireCsk]); each CSK is accepted once.
+     */
+    suspend fun acceptCsk(expected: String, encoded: String): KeyMessage {
+        val message = decode(encoded)
+        val (k, id) = current()
+        val now = Mikey.nowNtp()
+        val key = Mikey.open(k, id, expected, message, now, profile, skew, warn = warn)
+        KeyUse.requireCsk(key, now - Mikey.NTP_EPOCH)
+        synchronized(received) {
+            received.entries.removeAll { it.value <= now }
+            val tag = "csk:$expected:${key.csbId}"
+            if (tag in received) throw KeyError("duplicate or replayed CSK")
+            // Remembered until it expires, or for the timestamp window (RFC 3830 5.4) when it has no Expiry time.
+            val expiry = key.properties?.expiry?.takeIf { it != 0L }?.plus(Mikey.NTP_EPOCH)
+            received[tag] = expiry ?: (key.ntpSeconds + 2 * skew)
+        }
+        return key
     }
 
     /** A new PCK for [recipient] (TS 33.180 7.4), and its I_MESSAGE in base64 for a=key-mgmt. */
@@ -523,6 +555,31 @@ object KeyUse {
         val p = key.properties ?: return
         if (p.status and 1L == 0L) throw KeyError("key revoked")
         if (p.expiry != 0L && nowUnix >= p.expiry) throw KeyError("key expired")
+    }
+
+    /**
+     * TS 33.180 annex E.6.10: the Expiry time of a new CSK (Unix seconds): the end of the identity key period
+     * ([identityEndUnix]), and for a CSK that must outlive [outliveUnix] (a renewal, clause 9.2.1.4) the end of the KMS
+     * key period ([periodS], offset [offsetNtp] in NTP seconds) that contains that time, whichever is later (the Linux
+     * client's KeyClient period_end_unix). 0: nothing to outlive.
+     */
+    fun cskExpiry(outliveUnix: Long, periodS: Long, offsetNtp: Long, identityEndUnix: Long): Long {
+        val ntp = outliveUnix + Mikey.NTP_EPOCH
+        if (outliveUnix == 0L || ntp < offsetNtp || periodS <= 0) return identityEndUnix
+        return maxOf(identityEndUnix, ((ntp - offsetNtp) / periodS + 1) * periodS + offsetNtp - Mikey.NTP_EPOCH)
+    }
+
+    /**
+     * TS 33.180 clause 9.2.1.4: a key download carries a CSK, told by the 4 most significant bits of its CSK-ID (purpose
+     * tag 2, annex G), with Key Type CSK (annex E.6.11) when it has key parameters, and it may be used now (annexes
+     * E.6.4, E.6.9 and E.6.10; without key parameters it has no Expiry time). Throws otherwise.
+     */
+    fun requireCsk(key: KeyMessage, nowUnix: Long) {
+        if (key.purpose != 2 || (key.properties != null && key.properties.type != 2)) throw KeyError("received key is not a CSK")
+        val p = key.properties ?: return
+        val activation = if (p.activation != 0L) p.activation else key.ntpSeconds - Mikey.NTP_EPOCH
+        if (p.status and 1L == 0L || nowUnix < activation || (p.expiry != 0L && nowUnix >= p.expiry))
+            throw KeyError("key inactive, expired or revoked")
     }
 
     /**

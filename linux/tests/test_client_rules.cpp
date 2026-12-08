@@ -116,6 +116,19 @@ void test_token_renewal() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10: the client renews a CSK the server has not renewed 30 s before its
+// Expiry time (a quarter of a short key period), or past it; never one without Expiry time.
+void Clause_9_2_1_4_CskRenewalDue() {
+  using namespace mcx::client_rules;
+  check(!csk_renewal_due(0, 5000, 2592000), "a CSK without Expiry time is never renewed");
+  check(!csk_renewal_due(2000, 1969, 2592000), "not before the margin");
+  check(csk_renewal_due(2000, 1970, 2592000), "30 s before the Expiry time");
+  check(csk_renewal_due(2000, 2100, 2592000), "past the Expiry time");
+  check(!csk_renewal_due(2000, 1984, 60), "a 60 s key period: 15 s margin");
+  check(csk_renewal_due(2000, 1985, 60), "a 60 s key period: 15 s before");
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 table B.4.2.2-1: the scopes follow the configured services, key management only with keys.
 void test_oidc_scope() {
   using mcx::client_rules::oidc_scope;
@@ -317,6 +330,63 @@ void test_rtp_sequence() {
 }
 
 //------------------------------------------------------------------------------
+// media.reorder_ms: the speech received by unicast is decoded in order (RFC 3550 section 5.1), the frames lost are
+// replaced by silence, and a client behind a NAT keeps its bindings open (RFC 6263 sections 4.3 and 4.6).
+void test_rtp_reordering() {
+  using mcx::client_rules::rtp_frames_to_conceal;
+  mcx::client_rules::RtpReceiveWindow window;
+  // A network that swaps packets: 12 comes before 11, which is ahead of a gap and waits; 11 then is the next one.
+  window.keep(7, 10);
+  check(window.ahead(7, 12) == 2, "a packet ahead of a gap is held");
+  check(window.ahead(7, 11) == 1 && !window.late(7, 11) && !window.copy(7, 11), "the missing packet is the next one");
+  window.keep(7, 11);
+  check(window.ahead(7, 12) == 1, "the held packet follows the one that was missing");
+  window.keep(7, 12);
+  check(window.copy(7, 12) && window.copy(7, 11) && !window.late(7, 12), "a packet decoded is a copy when it comes again");
+  // A loss: 13 never comes, 14 is decoded once the wait is over; 13 after that is late, and is not decoded.
+  window.keep(7, 14);
+  check(window.late(7, 13) && !window.copy(7, 13), "a packet that comes after a newer one was decoded is late");
+  check(!window.late(8, 13) && !window.copy(8, 13), "another SSRC is neither late nor a copy");
+  check(!window.late(7, static_cast<std::uint16_t>(14 - 64)) && !window.copy(7, static_cast<std::uint16_t>(14 - 64)),
+        "a packet the window behind is not judged");
+  window.keep(9, 65535);
+  window.keep(9, 1);
+  check(window.late(9, 0) && window.copy(9, 65535), "late and copy wrap with the sequence number");
+
+  // Loss concealment: one 20 ms frame of silence for each packet lost.
+  // Each 20 ms frame is 320 units of the RTP timestamp (16 kHz).
+  check(rtp_frames_to_conceal(10, 11, 3200, 3520) == 0, "consecutive packets conceal nothing");
+  check(rtp_frames_to_conceal(10, 12, 3200, 3840) == 1, "one packet lost is one frame concealed");
+  check(rtp_frames_to_conceal(10, 15, 3200, 4800) == 4, "four packets lost are four frames concealed");
+  check(rtp_frames_to_conceal(65534, 1, 3200, 4160) == 2, "the gap wraps with the sequence number");
+  check(rtp_frames_to_conceal(10, 12, 0xffffff00, 0x00000180) == 1, "the gap wraps with the timestamp");
+  check(rtp_frames_to_conceal(12, 10, 3840, 3200) == 0 && rtp_frames_to_conceal(10, 10, 3200, 3200) == 0,
+        "an older packet or a copy conceals nothing");
+  check(rtp_frames_to_conceal(10, 61, 0, 51 * 320) == 50 && rtp_frames_to_conceal(10, 62, 0, 52 * 320) == 0,
+        "a gap longer than the limit is not concealed");
+  check(rtp_frames_to_conceal(10, 15, 3200, 3200 + 5 * 320 + 16000) == 0 &&
+            rtp_frames_to_conceal(10, 15, 3200, 3520) == 0,
+        "a gap whose timestamps are not one frame for each packet is not concealed");
+  // Packets 188 to 195 of a talk burst are lost and the sender's packets from 196 on arrive in one burst 1.09 s
+  // after 187, then wait for the missing ones (media.reorder_ms): 1.25 s between the two decoded packets, and still
+  // eight frames lost, whatever the time of arrival.
+  check(rtp_frames_to_conceal(337 + 187, 337 + 196, 187 * 320, 196 * 320) == 8,
+        "packets lost before a stall of the network are concealed when the next ones arrive late");
+
+  // RFC 6263 section 4.6: the RTP fixed header, version 2, a payload type the session did not negotiate.
+  const auto rtp = mcx::client_rules::rtp_keepalive(96, 0x01020304);
+  check(rtp.size() == 12 && rtp[0] == 0x80 && rtp[1] == 127 && rtp[8] == 1 && rtp[11] == 4,
+        "the RTP keepalive is a header with an unknown payload type");
+  check(mcx::client_rules::rtp_keepalive(127, 1)[1] == 126, "the keepalive's payload type is never the session's");
+  // RFC 6263 section 4.3 and RFC 3550 section 6.4.2: a receiver report without report blocks, one 32-bit word after
+  // the header (length 1).
+  const auto rtcp = mcx::client_rules::rtcp_keepalive(0x0a0b0c0d);
+  check(rtcp.size() == 8 && rtcp[0] == 0x80 && rtcp[1] == 201 && rtcp[2] == 0 && rtcp[3] == 1 && rtcp[4] == 0x0a &&
+            rtcp[7] == 0x0d,
+        "the RTCP keepalive is an empty receiver report");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.581 clauses 14.2.3, 14.2.6, 14.3.3, 14.4, 12.1.2.2, 6.2.4.3.2 and 6.2.5.3.3: the offered, negotiated and
 // requested MCVideo transmission and reception priorities.
 void test_mc_priorities() {
@@ -487,6 +557,36 @@ void test_call_key_group() {
   check(of("sip:pre@x") && of("sip:pre@x")->activation == 30, "the newest GMK of the preconfigured group");
   check(of("sip:selected@x") && of("sip:selected@x")->activation == 40, "the selected group's GMK, not another's");
   check(!of("sip:other@x"), "no GMK for a group without one: the call is refused, not keyed with another's");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1, 24.2.2.1.1 (2xx step 3), 24.2.2.1.2 step 6, 24.2.7.2 and 9.2.2.2.1 3A) a) iv) A) with TS
+// 33.180 clause 8.4: the preconfigured group whose GMK protects the payloads of an MCData ad hoc group.
+void test_mcdata_adhoc_security() {
+  using mcx::client_rules::mcdata_adhoc_determines_first;
+  using mcx::client_rules::mcdata_adhoc_key_agreed;
+  using mcx::client_rules::mcdata_adhoc_key_group;
+  using mcx::client_rules::mcdata_payload_key_group;
+  const std::vector<std::string> configured{"sip:first@x", "sip:second@x"};
+  check(mcdata_adhoc_key_group("sip:told@x", configured) == "sip:told@x", "the group the ad hoc group was given");
+  check(mcdata_adhoc_key_group("", configured) == "sip:first@x", "a new ad hoc group: the first configured group");
+  check(mcdata_adhoc_key_group("", {}).empty(), "nothing configured, nothing told: in the clear");
+  check(mcdata_adhoc_key_group("", {"first", "sip:second@x"}) == "sip:second@x", "a configured group that is no URI");
+  check(mcdata_adhoc_key_group("told", {}).empty(), "a told group that is no SIP URI is none");
+  check(mcdata_adhoc_key_agreed("sip:first@x", "sip:first@x"), "the 2xx names the group the payload is under");
+  check(mcdata_adhoc_key_agreed("sip:first@x", " sip:first@x\n"), "white space around the element");
+  check(mcdata_adhoc_key_agreed("", ""), "a clear payload and no <preconfigured-group-id>");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", ""), "protected, and the 2xx names no group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", "sip:second@x"), "the 2xx names another group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("", "sip:first@x"), "a clear payload for a protected ad hoc group: nothing is sent");
+  check(mcdata_adhoc_determines_first(true, true, "sip:b@x,sip:c@x"), "users: the determination comes first");
+  check(mcdata_adhoc_determines_first(true, true, "criteria=member:sip:g@x"), "criteria: the determination first");
+  check(!mcdata_adhoc_determines_first(true, true, "group=sip:adhoc-1@x"), "an ad hoc group identity: sent at once");
+  check(!mcdata_adhoc_determines_first(false, true, "sip:b@x"), "no payload protection: no determination");
+  check(!mcdata_adhoc_determines_first(true, false, "sip:b@x"), "no preconfigured group configured: none either");
+  check(mcdata_payload_key_group("sip:adhoc-1@x", "sip:first@x") == "sip:first@x", "an ad hoc group's key group");
+  check(mcdata_payload_key_group("sip:group@x", "") == "sip:group@x", "a group's own GMK");
+  check(mcdata_payload_key_group("sip:group@x", "bogus") == "sip:group@x", "no SIP URI named: the group's own GMK");
 }
 
 //------------------------------------------------------------------------------
@@ -919,7 +1019,69 @@ void test_adhoc_priority_states() {
   check(adhoc_setup_connected(answer_first), "the Connect after the 2xx: check now");
 }
 
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 21.2.2.1 and 21.2.18.1 (OMA NMS clauses 6.8 and 6.14.3): the SelectionCriteria of a message store
+// search and the query of a folder's content.
+static void test_store_search() {
+  using mcx::client_rules::store_folder_query;
+  using mcx::client_rules::store_search;
+  auto search = store_search({"From=sip:a@mcx.test", "flag=\\Seen", "noflag=\\Flagged"});
+  check(search.logical == "And" && search.criteria.size() == 3 && search.sort.empty() && !search.max_entries,
+        "three criteria, And by default");
+  check(search.criteria[0].type == "Attribute" && search.criteria[0].name == "From" &&
+            search.criteria[0].value == "sip:a@mcx.test",
+        "an attribute criterion");
+  check(search.criteria[1].type == "Flag" && search.criteria[1].name == "\\Seen" && search.criteria[1].value == "true",
+        "a flag that is set: its name, value true");
+  check(search.criteria[2].type == "Flag" && search.criteria[2].name == "\\Flagged" &&
+            search.criteria[2].value == "false",
+        "a flag that is not set: value false");
+  search = store_search({"since=2026-01-01T00:00:00Z", "before=2026-02-01T00:00:00Z", "or", "word=squad", "text=rep",
+                         "file=plan.txt"});
+  check(search.logical == "Or" && search.criteria.size() == 4 && search.criteria[0].type == "WholeWord" &&
+            search.criteria[1].type == "AllTextAttributes" && search.criteria[2].type == "FileName" &&
+            search.criteria[3].type == "Date" &&
+            search.criteria[3].value == "minDate=2026-01-01T00:00:00Z&maxDate=2026-02-01T00:00:00Z",
+        "a date range is one Date criterion");
+  check(store_search({"before=2026-02-01T00:00:00Z"}).criteria[0].value == "maxDate=2026-02-01T00:00:00Z" &&
+            store_search({"since=2026-01-01T00:00:00Z"}).criteria[0].value == "minDate=2026-01-01T00:00:00Z",
+        "minDate or maxDate alone");
+  search = store_search({"not", "scope=f1", "flat", "sort=date", "sort=From:asc", "sort=urn:x:desc", "max=2",
+                         "cursor=s2"});
+  check(search.logical == "Not" && search.criteria.empty() && search.scope == "f1" && search.non_recursive &&
+            search.max_entries == 2 && search.cursor == "s2",
+        "operator, scope, batch");
+  check(search.sort.size() == 3 && search.sort[0].type == "Date" && search.sort[0].order == "Descending" &&
+            search.sort[1].type == "Attribute" && search.sort[1].name == "From" && search.sort[1].order == "Ascending" &&
+            search.sort[2].name == "urn:x" && search.sort[2].order == "Descending",
+        "sort criteria, descending by default");
+  for (const auto *bad : {"Seen", "=x", "max=two", "sort="}) {
+    bool refused = false;
+    try {
+      (void)store_search({bad});
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    check(refused, bad);
+  }
+  check(store_folder_query({}) == "?listFilter=All&path=Yes", "a folder's content: everything, with its path");
+  check(store_folder_query({"objects", "max=2", "cursor=3"}, "3") ==
+            "?listFilter=Objects&path=Yes&maxEntries=2&fromCursor=3",
+        "a batch of a folder's objects");
+  check(store_folder_query({"subfolders", "counts"}).starts_with("?listFilter=Subfolders&path=Yes&attrFilter=MsgCount&"),
+        "the computed attributes");
+  bool refused = false;
+  try {
+    (void)store_folder_query({"everything"});
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  check(refused, "an unknown folder word");
+}
+
 int main() {
+  test_store_search();
+  Clause_9_2_1_4_CskRenewalDue();
   test_application_priority();
   test_alert_notice_effect();
   test_own_alert();
@@ -927,6 +1089,7 @@ int main() {
   test_floor_multiplexing();
   test_call_key_group();
   test_adhoc_security();
+  test_mcdata_adhoc_security();
   test_data_pck_end();
   test_notifiers();
   test_has_warning();
@@ -938,6 +1101,7 @@ int main() {
   test_profile_groups();
   test_floor_and_audio();
   test_rtp_sequence();
+  test_rtp_reordering();
   test_authorization_retry();
   test_alias_outcome();
   test_counts_as_affiliated();

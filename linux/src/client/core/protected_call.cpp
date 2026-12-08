@@ -274,6 +274,70 @@ bool Client::use_adhoc_security(const std::string &preconfigured) {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clauses 7.3.4 and 7.3.5: "the GMK associated to the broadcast group" keys a broadcast hierarchy call (TS
+// 23.379 clauses 10.6.2.5.2.1 and 10.6.2.5.2.2). A client invited through its selected group (<associated-group-id>)
+// learns of the broadcast group only from the invitation, so it asks for the group's GMK then: a GKTP subscription
+// (TS 24.481 clause 6.3.13.2.1; the GMS gives the GMK to the members of the group, TS 33.180 clause 7.3.1), kept for
+// later calls on the group (broadcast_key_groups_). Meanwhile the invitation has a 183 (Session Progress) and the
+// client stays busy for other calls. False when the key cannot be asked for: another call waits for its key, the
+// client is not signed in for keys, or 16 broadcast groups are held.
+bool Client::await_broadcast_key(const SipMessage &message, const std::string &broadcast_group) {
+  if (call_key_wait_ || !keys_ || !authorized_ || broadcast_group.empty()) return false;
+  if (!broadcast_key_groups_.contains(broadcast_group)) {
+    if (broadcast_key_groups_.size() >= 16) return false;
+    broadcast_key_groups_.insert(broadcast_group);
+    try {
+      update_key_subscriptions();
+    } catch (const std::exception &error) {
+      broadcast_key_groups_.erase(broadcast_group);
+      event("group_key_subscription_failed", {{"group_id", broadcast_group}, {"reason", error.what()}});
+      return false;
+    }
+  }
+  if (!extra_key_subscriptions_.contains(broadcast_group)) return false;
+  call_key_wait_ = CallKeyWait{broadcast_group, message, monotonic_ms() + broadcast_key_wait_ms};
+  dialog_ = message.dialog_id;
+  status_["call_state"] = "awaiting_key";
+  status_["broadcast_key_groups"] = broadcast_key_groups_;
+  event("broadcast_call_waiting_for_key", {{"group_id", broadcast_group}, {"dialog", message.dialog_id}});
+  return true;
+}
+
+//------------------------------------------------------------------------------
+// The broadcast hierarchy call waiting for the GMK of [key_group] (await_broadcast_key): with the key installed, the
+// invitation is taken as when it arrived (incoming_group: keyed with the broadcast group's GMK, answered at once or
+// ringing); otherwise, or past the deadline (key_group empty, from tick), it is refused with 488 (Not Acceptable
+// Here), as a protected call without its key is. Nothing is answered for an invitation that ended meanwhile.
+void Client::call_key_wait_done(const std::string &key_group, bool installed) {
+  if (!call_key_wait_) return;
+  if (!key_group.empty() && call_key_wait_->key_group != key_group) return;
+  if (key_group.empty() && monotonic_ms() < call_key_wait_->deadline_ms) return;
+  auto waiting = std::move(*call_key_wait_);
+  call_key_wait_.reset();
+  status_["broadcast_key_groups"] = broadcast_key_groups_;
+  if (dialog_ != waiting.invite.dialog_id) return;
+  dialog_.clear();
+  SipResponse response;
+  response.status_code = 488;
+  if (installed) {
+    try {
+      response = incoming_group(waiting.invite);
+    } catch (const std::exception &error) {
+      failure(error.what());
+      response = {};
+      response.status_code = 488;
+    }
+  }
+  event("broadcast_call_key_wait_ended",
+        {{"group_id", waiting.key_group}, {"installed", installed}, {"status", response.status_code}});
+  if (response.status_code >= 300) {
+    if (dialog_ == waiting.invite.dialog_id) dialog_.clear();
+    status_["call_state"] = "idle";
+  }
+  sip_.answer(waiting.invite.dialog_id, response);
+}
+
+//------------------------------------------------------------------------------
 // Helper: after a call keyed with another group's GMK, the selected group's GMK (if held) is selected again; the
 // other epochs keep their replay state (ProtectedCall).
 void Client::restore_group_key() {
@@ -308,6 +372,13 @@ void Client::update_key_subscriptions() {
   for (const auto &configured : cfg_.at("mcptt").value("adhoc_security_groups", std::vector<std::string>{}))
     wanted.insert(configured);
   wanted.insert(adhoc_security_groups_.begin(), adhoc_security_groups_.end());
+  // TS 24.282 clause 24.1: the preconfigured groups providing the security of ad hoc group data communications.
+  if (mcdata_protected()) {
+    for (const auto &configured : mcdata_adhoc_security_groups()) wanted.insert(configured);
+    wanted.insert(mcdata_adhoc_key_groups_.begin(), mcdata_adhoc_key_groups_.end());
+  }
+  // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast groups of the hierarchy calls this client was invited to.
+  wanted.insert(broadcast_key_groups_.begin(), broadcast_key_groups_.end());
   wanted.erase(key_group_of(group()));
   for (auto it = extra_key_subscriptions_.begin(); it != extra_key_subscriptions_.end();) {
     if (wanted.contains(it->first)) {
@@ -347,6 +418,10 @@ void Client::update_key_subscriptions() {
             key_subscriptions_.erase(found->second);
             extra_key_refresh_at_.erase(found->second);
             extra_key_subscriptions_.erase(found);
+            // A broadcast group whose GMK the GMS does not give this user: its waiting call is refused, and the key
+            // is asked for again only by the group's next invitation.
+            broadcast_key_groups_.erase(key_group);
+            schedule([this, key_group] { call_key_wait_done(key_group, false); });
             return;
           }
           extra_key_refresh_at_[found->second] = key_refresh_time(response);

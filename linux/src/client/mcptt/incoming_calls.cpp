@@ -299,6 +299,17 @@ SipResponse Client::priority_notice(const SipMessage &message) {
     response.status_code = 403;
     return response;
   }
+  // TS 24.379 clause 6.3.3.3 (its last list) and annex F.1.3 n): the controlling function's SIP INFO request in the
+  // dialog of a group call that went ahead without all required members (2xx with warning 111), with a
+  // <non-acknowledged-user> element for each "of the invited members that have not sent a SIP 200 (OK) response":
+  // answered 200 (OK) and shown to the user. It carries no priority indication and changes no group state.
+  if (in_call_info && !info.non_acknowledged_users.empty()) {
+    if (!status_.contains("acknowledged_call") || !status_["acknowledged_call"].is_object())
+      status_["acknowledged_call"] = Json::object();
+    status_["acknowledged_call"]["non_acknowledged_users"] = info.non_acknowledged_users;
+    event("non_acknowledged_users", {{"group", info.calling_group}, {"users", info.non_acknowledged_users}});
+    return response;
+  }
   if (info.broadcast == true) {
     response.status_code = 488;
     return response;
@@ -539,6 +550,9 @@ SipResponse Client::incoming_clear_notify(const SipMessage &message) {
     return mcdata_conference_notify(message);
   // TS 24.379 clause 9A.2.1.3: this user's functional alias status.
   if (!message.dialog_id.empty() && message.dialog_id == alias_status_dialog_) return alias_status_notify(message);
+  // TS 24.379 clause 9A.2.1.3 step 2a: the users of a functional alias.
+  if (!message.dialog_id.empty() && alias_user_dialogs_.contains(message.dialog_id))
+    return alias_users_notify(message);
   if (get_header(message.headers, "Event") == "conference") return conference_notify(message);
 
   // TS 24.282 clause 22.2.1.3: this user's MCData functional alias status.
@@ -599,6 +613,9 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
         extra != extra_key_subscriptions_.end() && extra->second == message.dialog_id) {
       extra_key_refresh_at_.erase(message.dialog_id);
       extra_key_subscriptions_.erase(extra);
+      // A broadcast group's GMK is asked for again only by its next invitation.
+      broadcast_key_groups_.erase(found->second);
+      schedule([this, group = found->second] { call_key_wait_done(group, false); });
     }
     key_subscriptions_.erase(found);
     return response;
@@ -632,6 +649,9 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
     if (desired_affiliation_ && !affiliated_) schedule([this] { affiliate(); });
   }
   event("group_key_installed", {{"group_id", key_group}, {"key_id", key.csb_id}, {"selected", key_group == in_use}});
+  // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast hierarchy call that waited for this group's GMK is answered.
+  if (call_key_wait_ && call_key_wait_->key_group == key_group)
+    schedule([this, key_group] { call_key_wait_done(key_group, true); });
   return response;
 }
 
@@ -957,9 +977,18 @@ SipResponse Client::incoming_group(const SipMessage &message) {
   const auto mode = answer_mode_value(get_header(message.headers, "Answer-Mode"));
   // TS 33.180 clauses 7.3.4 and 7.3.5 (a broadcast group's own GMK), 7.3.11 and 7.3.12 (a regroup's preconfigured
   // group's GMK) and 7.4.2: the call is keyed with the GMK of its group; a protected call whose GMK this client does
-  // not hold is refused, not keyed with another group's.
+  // not hold is refused, not keyed with another group's. The broadcast group of a hierarchy call, known only from the
+  // invitation, has its GMK asked for now; the call is answered once it is installed (await_broadcast_key).
   const auto key_call_group = via_hierarchy || via_regroup || via_monitor ? info.calling_group : group();
   if (protected_media() && !select_call_key(key_call_group)) {
+    if (via_hierarchy && await_broadcast_key(message, info.calling_group)) {
+      // RFC 3261 section 21.1.5: 183 (Session Progress) "conveys information about the progress of the call".
+      // The SDP answer comes with the 200 (OK): the engine keeps the dialog for SipEngine::answer (deferred).
+      response.status_code = 183;
+      response.reason = "Session Progress";
+      response.deferred = true;
+      return response;
+    }
     response.status_code = 488;
     return response;
   }
@@ -1039,8 +1068,15 @@ SipResponse Client::incoming_private(const SipMessage &message, const McpttInfo 
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
     // Steps 1) a) and 2) (8) c) for a first-to-answer call: 486): a client busy in another call rejects the INVITE
-    // with "appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", busy_warning}};
+    // with "appropriate reject code [...] and warning texts as specified in clause 4.4.2", or "with SIP 480
+    // (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>" (not a first-to-answer call: step 8) c)).
+    if (!dialog_.empty()) {
+      if (failure_restricted() && info.session_type != "first-to-answer")
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   if (info.request_uri != user() || info.calling_user.empty() || info.calling_user == user() ||
@@ -1193,8 +1229,15 @@ SipResponse Client::incoming_ambient(const SipMessage &message, const McpttInfo 
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486; // step 1a
-    // Step 2) a) i): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", busy_warning}};
+    // Step 2) a) i): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2"; ii): "a SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   const auto type = info.ambient_listening_type;
@@ -1273,8 +1316,15 @@ SipResponse Client::incoming_adhoc(const SipMessage &message, const McpttInfo &i
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
-    // Steps 1) a), 2): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2".
-    if (!dialog_.empty()) response.headers = {{"Warning", adhoc_busy_warning}};
+    // Steps 1) a), 2): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2 or with SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", adhoc_busy_warning}};
+    }
     return response;
   }
   // TS 24.379 clause 17.2.2.1.2 1) c), 2): an invitation refused for its content is answered with a reject code and a

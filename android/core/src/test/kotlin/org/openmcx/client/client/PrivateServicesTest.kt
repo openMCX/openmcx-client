@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.openmcx.client.body.Affiliation
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
 import org.openmcx.client.body.ResourceLists
@@ -28,10 +29,15 @@ import org.openmcx.client.media.AudioSource
 import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
+import org.openmcx.client.mcptt.AhMea
 import org.openmcx.client.mcptt.CallError
 import org.openmcx.client.mcptt.CallType
 import org.openmcx.client.mcptt.LocalMedia
+import org.openmcx.client.mcptt.ForwardingEntry
+import org.openmcx.client.mcptt.ForwardingLists
 import org.openmcx.client.mcptt.McpttInfo
+import org.openmcx.client.mcptt.Mea
+import org.openmcx.client.mcptt.Mig
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.McpttService
 import org.openmcx.client.mcptt.Commencement
@@ -55,13 +61,13 @@ class PrivateServicesTest {
     private val group = "sip:operations@mcx.test"
     private val psi = "sip:mcptt@mcx.test"
 
-    private fun config(floorPriority: String = "") = ClientConfig.parse("""{
+    private fun config(floorPriority: String = "", groups: List<String> = emptyList()) = ClientConfig.parse("""{
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
         "idms": {"issuer": "https://idms", "client_id": "mcx-client", "redirect_uri": "http://127.0.0.1:8903/callback"},
         "cms": "https://cms", "gms": "https://gms",
-        "mcptt": {"user_id": "$alice", "psi": "$psi", "groups": [], "answer_mode": "automatic",
+        "mcptt": {"user_id": "$alice", "psi": "$psi", "groups": [${groups.joinToString { "\"$it\"" }}], "answer_mode": "automatic",
                   "session_expires": 1800, "manual_answer_timeout": 20, "subscribe_configuration": false,
                   "subscribe_group_documents": false $floorPriority},
         "media": {"port_range": [21000, 21400], "amr_wb_mode": 2}}""")
@@ -106,10 +112,11 @@ class PrivateServicesTest {
     private fun start(floorPriority: String = "", status: (SipRequest) -> Int? = { null },
                       headers: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
                       answer: (SipRequest) -> Pair<String, ByteArray>? = { null }, hold: (SipRequest) -> Boolean = { false },
-                      http: HttpClient = noHttp): Lab {
+                      http: HttpClient = noHttp, groups: List<String> = emptyList(),
+                      afterOk: (SipRequest, FakeSipCore) -> Unit = { _, _ -> }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
-        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), http,
-            connector = { _, _ -> FakeSipCore(statusFor = status, holdFor = hold, bodyFor = answer, headersFor = { r -> headers(r) +
+        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority, groups), http,
+            connector = { _, _ -> FakeSipCore(statusFor = status, holdFor = hold, bodyFor = answer, afterOk = afterOk, headersFor = { r -> headers(r) +
                 // The MCPTT session identity in the 200 (OK)'s Contact (§17.2.5.1.1).
                 (if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList()) }).also { cores += it } })
         client.tokens = tokens()
@@ -287,7 +294,8 @@ class PrivateServicesTest {
     /**
      * §11.1.5.2.1: the call-back request: <request-type>, <urgency-ind>, <time-of-request> (annex F.1.3, no zone), the
      * client ID, the target in a resource list, to the PSI; the target's response confirms it ("PCCB-I3"); its call
-     * fulfils it (§11.1.5.2.3). The cancel request, and its response.
+     * fulfils it once answered, a declined one does not (§11.1.5.2.3: the entry is deleted when the 200 (OK) is sent).
+     * The cancel request, and its response.
      */
     @Test
     fun callBackRequested() = runBlocking {
@@ -304,7 +312,16 @@ class PrivateServicesTest {
         assertEquals("PCCB-I2: confirm-pending", lab.service.services.state.value.callBacksSent[bob])
         fromServer(lab, McpttInfo(callingUserId = bob, service = mapOf("response-type" to "private-call-call-back-response")))
         waitFor("confirmed") { lab.service.services.state.value.callBacksSent[bob] == "PCCB-I3: confirmed" }
-        // bob calls back.
+        // bob calls back, alice declines: the request stays in force until a call from bob is answered (the 200 (OK)).
+        invite(lab, "cb0", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob), listOf("Answer-Mode" to "Manual"))
+        assertEquals(180, lab.core.answer().status)
+        waitFor("ringing") { lab.service.calls.value.any { it.state == "ringing" } }
+        assertEquals("PCCB-I3: confirmed", lab.service.services.state.value.callBacksSent[bob])
+        assertTrue(lab.service.reject())
+        assertEquals(480, lab.core.answer().status)
+        waitFor("released") { lab.service.calls.value.none { it.state == "ringing" } }
+        assertEquals("PCCB-I3: confirmed", lab.service.services.state.value.callBacksSent[bob])
+        // bob calls back again, answered.
         invite(lab, "cb1", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob), listOf("Answer-Mode" to "Auto"))
         assertEquals(200, lab.core.answer().status)
         waitFor("fulfilled") { bob !in lab.service.services.state.value.callBacksSent }
@@ -389,6 +406,98 @@ class PrivateServicesTest {
         assertEquals(listOf(bob), ResourceLists.parse(part(report, ResourceLists.CONTENT_TYPE)!!))
         assertEquals(false, lab.service.services.state.value.handled.last().notify)
         lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /**
+     * A core that keeps alice's affiliation to [group]: the NOTIFY of her affiliation status (§9.2.1.3) after her
+     * SUBSCRIBE, and after each PUBLISH (§9.2.1.2) one saying she is affiliated while [affiliating] says so.
+     */
+    private fun affiliationCore(affiliating: () -> Boolean): (SipRequest, FakeSipCore) -> Unit = { r, core ->
+        val presence = r.headers["Event"]?.substringBefore(';')?.trim() == "presence"
+        if (presence && (r.method == "SUBSCRIBE" && r.headers["Expires"] != "0" || r.method == "PUBLISH")) {
+            val subscribe = core.requests.first { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true }
+            val status = if (r.method == "PUBLISH" && affiliating()) "<mcpttPI10:affiliation group=\"$group\" status=\"affiliated\"/>" else ""
+            core.notify(subscribe, "presence", "active;expires=3600", Affiliation.CONTENT_TYPE, """<?xml version="1.0"?><presence
+                xmlns="${Affiliation.PIDF}" xmlns:mcpttPI10="urn:3gpp:ns:mcpttPresInfo:1.0" entity="$alice"><tuple id="urn:uuid:1"><status>$status</status></tuple></presence>""")
+        }
+    }
+
+    /** The first group call INVITE refused 403 with warning 120 (§10.1.1.2.1.1 p5), the later ones answered. */
+    private fun refuseFirstGroupInvite(): Pair<(SipRequest) -> Int?, (SipRequest) -> List<Pair<String, String>>> {
+        val refused = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun initial(r: SipRequest) = r.method == "INVITE" && r.to.tag == null
+        return { r: SipRequest -> if (initial(r) && refused.compareAndSet(false, true)) 403 else null } to
+            { r: SipRequest -> if (initial(r) && !refused.get()) listOf("Warning" to "399 mcptt-server \"120 user is not affiliated to this group\"") else emptyList() }
+    }
+
+    /**
+     * §10.1.5.2.2 with §10.1.1.2.1.1 14) g) and p5: the group call of a remotely initiated group call request carries
+     * <remotely-initiated-call-request-ind>; refused 403 "120", the client affiliates again (a PUBLISH, whatever it
+     * believed) and, the NOTIFY saying it is affiliated, initiates the call again (4)); the outcome is a success.
+     */
+    @Test
+    fun remoteGroupCallAffiliatesAgainAfter403() = runBlocking {
+        val (status, headers) = refuseFirstGroupInvite()
+        val lab = start(groups = listOf(group), status = status, headers = headers, afterOk = affiliationCore { true },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        val publishes = lab.core.requests.count { it.method == "PUBLISH" }
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = group, requestType = PrivateServiceRules.REMOTE_GROUP))
+        waitFor("reported", 20) { messages(lab).any { info(it).service["response-type"] == "remotely-initiated-group-call-response" } }
+        val invites = lab.core.requests.filter { it.method == "INVITE" && it.to.tag == null }
+        assertEquals(2, invites.size)
+        assertTrue(invites.all { info(it).remotelyInitiatedCallRequest == true })
+        assertEquals(publishes + 1, lab.core.requests.count { it.method == "PUBLISH" })
+        assertEquals("success", info(messages(lab).last()).service["remotely-initiated-call-outcome"])
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.7.2.2 3) a) ii), 4) a) ii): with <notify-remote-user> "false" the call is placed "without any indication [...]
+     * that the origination of the [...] call is in progress": hidden while it is set up, shown once established. With
+     * "true" it is shown at once.
+     */
+    @Test
+    fun remoteCallPlacedSilently() = runBlocking {
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(hold = toCarol, answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = carol)) })
+        fromServer(lab, McpttInfo(callingUserId = bob, calledPartyId = carol, requestType = PrivateServiceRules.REMOTE_PRIVATE,
+            service = mapOf("notify-remote-user" to "false")))
+        waitFor("the INVITE") { lab.core.requests.any(toCarol) }
+        val call = lab.service.calls.value.single()
+        assertTrue("hidden while set up", call.hidden)
+        lab.core.releaseHeld()
+        waitFor("established") { call.state == "established" }
+        assertFalse("shown once established", call.hidden)
+        lab.service.hangup()
+        waitFor("released") { lab.service.calls.value.isEmpty() || lab.service.calls.value.all { it.state == "released" } }
+        fromServer(lab, McpttInfo(callingUserId = bob, calledPartyId = carol, requestType = PrivateServiceRules.REMOTE_PRIVATE,
+            service = mapOf("notify-remote-user" to "true")))
+        waitFor("the second INVITE") { lab.core.requests.count(toCarol) == 2 }
+        waitFor("the second call") { lab.service.calls.value.any { it !== call && it.state != "released" } }
+        val second = lab.service.calls.value.last()
+        assertFalse("shown at once", second.hidden)
+        lab.core.releaseHeld()
+        waitFor("second established") { second.state == "established" }
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /** §10.1.1.2.1.1 p5 3) B): not affiliated after the new PUBLISH, the call is not initiated again; the outcome fails. */
+    @Test
+    fun remoteGroupCallFailsWhenStillNotAffiliated() = runBlocking {
+        val (status, headers) = refuseFirstGroupInvite()
+        var affiliating = true
+        val lab = start(groups = listOf(group), status = status, headers = headers, afterOk = affiliationCore { affiliating },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        affiliating = false
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = group, requestType = PrivateServiceRules.REMOTE_GROUP))
+        waitFor("reported", 30) { messages(lab).any { info(it).service["response-type"] == "remotely-initiated-group-call-response" } }
+        assertEquals(1, lab.core.requests.count { it.method == "INVITE" && it.to.tag == null })
+        assertEquals("fail", info(messages(lab).last()).service["remotely-initiated-call-outcome"])
         lab.client.stop()
     }
 
@@ -482,8 +591,10 @@ class PrivateServicesTest {
      */
     @Test
     fun forwardedByTheServer() = runBlocking {
-        val lab = start(status = { r -> if (r.method == "INVITE" && carol in String(r.body)) 480 else null },
-            headers = { r -> if (r.method == "INVITE" && carol in String(r.body)) listOf("Warning" to "399 mcx \"175 call is forwarded\"") else emptyList() },
+        // The call to client-c: its resource list names carol (the forwarded call's lists name her as well).
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(status = { r -> if (toCarol(r)) 480 else null },
+            headers = { r -> if (toCarol(r)) listOf("Warning" to "399 mcx \"175 call is forwarded\"") else emptyList() },
             answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
         assertTrue(runCatching { lab.service.privateCall(carol, Commencement.MANUAL) }.isFailure)
         fromServer(lab, McpttInfo(callingUserId = carol, requestType = PrivateServiceRules.FORWARD, service = mapOf(
@@ -493,6 +604,12 @@ class PrivateServicesTest {
         assertEquals("true", info(invite).service["call-forwarding-ind"])
         assertEquals(1, info(invite).forwardingSequenceNumber)
         assertEquals("Manual", invite.headers["Priv-Answer-Mode"])
+        // 14C) b), e) ii) C), D): the immediate list has carol's entry; the other list is written empty.
+        assertEquals(ForwardingLists(immediate = listOf(ForwardingEntry(carol, linkedMapOf("forwarding-sequence-number" to "1",
+            "forwarded-by-mcptt-id" to carol, "forwarding-target-orig-id" to bob, "forwarding-target-id" to bob)))), info(invite).forwardingLists)
+        assertTrue("<forwarding-other-list/>" in String(invite.body) || "<forwarding-other-list></forwarding-other-list>" in String(invite.body))
+        // 14C) d): the 200 to the forwarded call ends the cache.
+        waitFor("cache cleared") { lab.service.forwardingLists == ForwardingLists() }
         val report = messages(lab).last()
         assertEquals("success", info(report).service["forwarding-call-outcome"])
         assertEquals(listOf(carol), ResourceLists.parse(part(report, ResourceLists.CONTENT_TYPE)!!))
@@ -507,7 +624,7 @@ class PrivateServicesTest {
      */
     @Test
     fun forwardingRequestBeforeThe480() = runBlocking {
-        val toCarol = { r: SipRequest -> r.method == "INVITE" && carol in String(r.body) }
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
         val lab = start(status = { r -> if (toCarol(r)) 480 else null }, hold = toCarol,
             headers = { r -> if (toCarol(r)) listOf("Warning" to "399 mcx \"175 call is forwarded\"") else emptyList() },
             answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
@@ -524,6 +641,11 @@ class PrivateServicesTest {
         assertTrue(bob in String(invite.body))
         assertEquals("Manual", invite.headers["Priv-Answer-Mode"])
         assertEquals(1, info(invite).forwardingSequenceNumber)
+        // 14C) c): a "no-answer" forwarding goes to the other list, with its <forwarding-reason>.
+        val lists = info(invite).forwardingLists!!
+        assertTrue(lists.immediate.isEmpty())
+        assertEquals("no-answer", lists.other.single().fields["forwarding-reason"])
+        assertEquals(carol, lists.other.single().user)
         lab.service.hangup()
         lab.client.stop()
     }
@@ -555,9 +677,45 @@ class PrivateServicesTest {
         lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true).encode(), from = psi)
         assertEquals(200, lab.core.answer().status)
         waitFor("emergency") { alerts.groupStates.value[group]?.emergency == true }
+        // §6.2.8.1.13 3) a) i): the emergency state takes over from the imminent peril state.
+        assertEquals(false, alerts.groupStates.value[group]!!.imminentPeril)
+        // A call's indications set the group's state as well (§10.1.1.2.1.6).
+        alerts.callIndication("sip:south@mcx.test", carol, null, true)
+        assertEquals(true, alerts.groupStates.value["sip:south@mcx.test"]?.imminentPeril)
+        alerts.callIndication("sip:south@mcx.test", carol, false, false)
+        assertNull(alerts.groupStates.value["sip:south@mcx.test"])
         lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, imminentPeril = false, emergency = false).encode(), from = psi)
         assertEquals(200, lab.core.answer().status)
         waitFor("cancelled") { group !in alerts.groupStates.value }
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled in a call re-INVITE (McpttService.onAlertCancelledInCall)
+     * ends this user's own alert and its emergency state, the user told who cancelled it; another user's alert leaves
+     * the list.
+     */
+    @Test
+    fun alertCancelledInCall() {
+        val lab = start()
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        val told = CopyOnWriteArrayList<String?>()
+        alerts.listener = object : org.openmcx.client.alert.AlertListener {
+            override fun alert(alert: org.openmcx.client.alert.EmergencyAlert, active: Boolean) {}
+            override fun ownCancelled(service: LocationService, group: String, by: String?) { told += by }
+            override fun area(notice: org.openmcx.client.alert.AreaNotice) {}
+        }
+        lab.client.handlers.add(0, alerts)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = alice, alert = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = carol, alert = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("both alerts") { alerts.alerting.value == setOf(group) && alerts.alerts.value.values.any { it.user == carol } }
+        alerts.cancelledInCall(group, alice, bob)
+        assertTrue(alerts.alerting.value.isEmpty())
+        assertEquals(listOf<String?>(bob), told.toList())
+        alerts.cancelledInCall(group, carol, bob)
+        assertTrue(alerts.alerts.value.values.none { it.user == carol })
         lab.client.stop()
     }
 
@@ -623,7 +781,7 @@ class PrivateServicesTest {
             if (method != "GET" || "byGroupID" !in url) return HttpResponse(404, emptyMap(), ByteArray(0))
             gets.incrementAndGet()
             val doc = """<?xml version="1.0"?><group xmlns="urn:oma:xml:poc:list-service"><list-service uri="$group">""" +
-                """<list><entry uri="sip:alice.mcptt@mcx.test"/></list><preconfigured-group-use-only>$useOnly</preconfigured-group-use-only>""" +
+                """<list><entry uri="sip:alice.mcptt@mcx.test"/></list><preconfigured-group-use-only>${useOnly && java.net.URLDecoder.decode(url, "UTF-8").contains(group)}</preconfigured-group-use-only>""" +
                 """<supported-services><service enabler="urn:urn-7:3gpp-service.ims.icsi.mcptt"/></supported-services></list-service></group>"""
             return HttpResponse(200, mapOf("Content-Type" to listOf("application/vnd.oma.poc.groups+xml")), doc.toByteArray())
         }
@@ -699,10 +857,14 @@ class PrivateServicesTest {
         assertEquals("organization=mcx.test", info(alert).participantCriteria)
         assertTrue(part(alert, "application/vnd.3gpp.mcptt-location-info+xml")!!.contains("Report"))
         assertEquals(adhocGroup, alerts.adhoc.value?.group)
+        // Annex G.20 with §12.1A.1.1 6), 7) and its 2xx: "AH-MEA 3", the MCPTT emergency state set (G.1).
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
         // An unauthorised cancellation stays here; then the authorised one goes, one body and not multipart.
         lab.client.profile = adhocProfile(true, false)
         assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
         assertEquals(1, messages(lab).size)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
         lab.client.profile = adhocProfile(true, true)
         alerts.cancelAdhoc()
         val cancel = messages(lab).last()
@@ -710,7 +872,740 @@ class PrivateServicesTest {
         val cancelled = McpttInfo.parse(String(cancel.body))
         assertEquals(false, cancelled.adhocAlert)
         assertEquals(adhocGroup, cancelled.requestUri)
+        // §12.1A.1.2 7): "AH-MEA 4" until the receipt, the alert still up and the MCPTT emergency state cleared (G.20);
+        // a second cancellation is not sent meanwhile.
+        assertEquals(AhMea.CANCEL_PENDING, alerts.adhocAlertState.value)
+        assertEquals(adhocGroup, alerts.adhoc.value?.group)
+        assertFalse(alerts.inEmergencyState())
+        assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
+        assertEquals(2, messages(lab).size)
+        // A receipt for another client of the user is not this client's; this client's ends the alert ("AH-MEA 1").
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = adhocGroup, requestUri = alice, clientId = "urn:uuid:other",
+            adhocAlert = false, adhocAlertReceived = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        assertEquals(AhMea.CANCEL_PENDING, alerts.adhocAlertState.value)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = adhocGroup, requestUri = alice, clientId = "urn:uuid:1",
+            adhocAlert = false, adhocAlertReceived = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("AH-MEA 1") { alerts.adhocAlertState.value == AhMea.NO_ALERT }
         assertNull(alerts.adhoc.value)
+        assertFalse(alerts.inEmergencyState())
+        lab.client.stop()
+    }
+
+    /**
+     * §12.1A.1.1: a refused ad hoc alert "AH-MEA 1", the MCPTT emergency state left set (NOTE 5); §12.1A.1.2: a refused
+     * cancellation without <adhoc-alert-ind> in the answer restores "AH-MEA 3" (2)), the state set again (G.20).
+     */
+    @Test
+    fun adhocAlertStatesOnRefusals() = runBlocking {
+        val adhocGroup = "sip:adhoc-alert-3@mcx.test"
+        var refuse = true
+        val lab = start(status = { r -> if (r.method == "MESSAGE" && refuse) 403 else null },
+            answer = { r -> if (r.method == "MESSAGE" && "adhoc-alert-ind>true" in String(r.body))
+                McpttInfo.CONTENT_TYPE to McpttInfo(callingGroupId = adhocGroup).encode().toByteArray() else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers += alerts
+        lab.client.profile = adhocProfile(true, true)
+        val here = org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0)
+        assertTrue(runCatching { alerts.sendAdhoc("organization=mcx.test", here) }.isFailure)
+        assertEquals(AhMea.NO_ALERT, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
+        refuse = false
+        alerts.sendAdhoc("organization=mcx.test", here)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        refuse = true
+        assertTrue(runCatching { alerts.cancelAdhoc() }.isFailure)
+        assertEquals(AhMea.INITIATED, alerts.adhocAlertState.value)
+        assertTrue(alerts.inEmergencyState())
+        assertEquals(adhocGroup, alerts.adhoc.value?.group)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §12.1A.1.2 4) e) and §12.1A.1.3: an authorised user cancels the ad hoc alert carol originated
+     * (<originated-by> carol, her ad hoc group from the notification); the cancellation notice withdraws it. A notice
+     * cancelling this user's own ad hoc alert (<originated-by> alice, by bob) ends it: "AH-MEA 1" (2) b)).
+     */
+    @Test
+    fun adhocAlertCancelledForAnotherUser() = runBlocking {
+        val ownGroup = "sip:adhoc-alert-1@mcx.test"
+        val carolGroup = "sip:adhoc-alert-2@mcx.test"
+        val lab = start(answer = { r -> if (r.method == "MESSAGE" && "adhoc-alert-ind>true" in String(r.body))
+            McpttInfo.CONTENT_TYPE to McpttInfo(callingGroupId = ownGroup).encode().toByteArray() else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers.add(0, alerts)
+        lab.client.profile = adhocProfile(true, true)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = carolGroup, callingUserId = carol, adhocAlert = true,
+            participantCriteria = "organization=mcx.test").encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("carol's ad hoc alert") { alerts.alerts.value.values.any { it.adhoc && it.user == carol } }
+        alerts.cancelAdhoc(carol)
+        val cancel = McpttInfo.parse(String(messages(lab).last().body))
+        assertEquals(false, cancel.adhocAlert)
+        assertEquals(carol, cancel.originatedBy)
+        assertEquals(carolGroup, cancel.requestUri)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = carolGroup, callingUserId = alice, adhocAlert = false,
+            originatedBy = carol).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("withdrawn") { alerts.alerts.value.values.none { it.user == carol } }
+        // This user's own ad hoc alert, cancelled by bob.
+        alerts.sendAdhoc("organization=mcx.test", org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0))
+        assertEquals(ownGroup, alerts.adhoc.value?.group)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = ownGroup, callingUserId = bob, adhocAlert = false,
+            originatedBy = alice).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("own ad hoc alert ended") { alerts.adhoc.value == null }
+        assertEquals(AhMea.NO_ALERT, alerts.adhocAlertState.value) // §12.1A.1.3 2) b)
+        // Not allowed: nothing sent.
+        lab.client.profile = adhocProfile(true, false)
+        val sent = messages(lab).size
+        assertTrue(runCatching { alerts.cancelAdhoc(carol, carolGroup) }.exceptionOrNull()!!.message!!.contains("not allowed"))
+        assertEquals(sent, messages(lab).size)
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §12.1.1.1 4) a) i): the user profile's <EmergencyAlert> sets the alert's group: "DedicatedGroup" always,
+     * "UseCurrentlySelectedGroup" when no group is selected. p1 1), 2): no alert on a preconfigured-use-only group (nothing
+     * sent). §6.2.9.1 2) c): the alert carries the report the location configuration asks for.
+     */
+    @Test
+    fun alertTargetRefusalAndConfiguredReport() = runBlocking {
+        val preconf = "sip:operations-preconf@mcx.test"
+        val lab = start(http = GroupGms(preconf, useOnly = true))
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers += alerts
+        val dedicated = "sip:emergency-desk@mcx.test"
+        fun profile(info: String) = org.openmcx.client.documents.UserProfile.parse("<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" " +
+            "XUI-URI=\"$alice\" user-profile-index=\"1\"><Common index=\"1\"><MCPTT-group-call><EmergencyAlert><entry entry-info=\"$info\">" +
+            "<uri-entry>$dedicated</uri-entry></entry></EmergencyAlert></MCPTT-group-call></Common></mcptt-user-profile>")
+        assertNull(alerts.alertTarget(group))
+        lab.client.profile = profile("DedicatedGroup")
+        assertEquals(dedicated, alerts.alertTarget(group))
+        lab.client.profile = profile("UseCurrentlySelectedGroup")
+        assertNull(alerts.alertTarget(group))
+        assertEquals(dedicated, alerts.alertTarget(null))
+        val here = org.openmcx.client.mcvideo.EmergencyLocation(48.0, 2.0)
+        assertTrue(runCatching { alerts.send(preconf, true, here) }.exceptionOrNull()!!.message!!.contains("not allowed"))
+        assertTrue("nothing sent", messages(lab).isEmpty())
+        val configured = "<?xml version=\"1.0\"?><location-info xmlns=\"urn:3gpp:ns:mcpttLocationInfo:1.0\"><Report ReportType=\"Emergency\">" +
+            "<CurrentLocation/></Report></location-info>"
+        alerts.emergencyReport = { configured }
+        alerts.send(group, true, here)
+        assertEquals(configured, part(messages(lab).single(), "application/vnd.3gpp.mcptt-location-info+xml"))
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.1.2.1.1 (480 "175") 1) to 4): after the 480 and no forwarding request within the wait, the forwarding private
+     * call response "fail" goes to the user called (resource list), <response-type> "forward-private-call-response". A
+     * forwarding request in time ends the wait; its call to a functional alias carries <called-functional-alias-URI> set
+     * to the <forwarding-target-orig-id> (14C) e) ii) F)).
+     */
+    @Test
+    fun forwardedWithoutAndWithARequest() = runBlocking {
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(status = { r -> if (toCarol(r)) 480 else null },
+            headers = { r -> if (toCarol(r)) listOf("Warning" to "399 mcx \"175 call is forwarded\"") else emptyList() },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
+        lab.service.services.forwardingWaitMs = 300
+        fun fails() = messages(lab).filter { info(it).service["forwarding-call-outcome"] == "fail" }
+        assertTrue(runCatching { lab.service.privateCall(carol, Commencement.AUTOMATIC) }.isFailure)
+        waitFor("the fail response") { fails().isNotEmpty() }
+        val fail = fails().single()
+        assertEquals("forward-private-call-response", info(fail).service["response-type"])
+        assertEquals(listOf(carol), ResourceLists.parse(part(fail, ResourceLists.CONTENT_TYPE)!!))
+        // Again, with the forwarding request in time: to the functional alias "dispatch".
+        val dispatch = "sip:dispatch@mcx.test"
+        assertTrue(runCatching { lab.service.privateCall(carol, Commencement.AUTOMATIC) }.isFailure)
+        fromServer(lab, McpttInfo(callingUserId = carol, requestType = PrivateServiceRules.FORWARD, service = mapOf(
+            "forwarding-reason" to "immediate", "forwarded-by-mcptt-id" to carol, "forwarding-target-id" to bob,
+            "forwarding-target-orig-id" to dispatch, "forwarding-target-is-functional-alias" to "true")))
+        waitFor("reported") { messages(lab).any { info(it).service["forwarding-call-outcome"] == "success" } }
+        Thread.sleep(600)
+        assertEquals(1, fails().size)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        assertEquals(dispatch, info(invite).calledFunctionalAlias)
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    // The remote change of a user's selected group (§10.1.4).
+
+    private val other = "sip:logistics@mcx.test"
+
+    private fun profile(remoteSelection: List<String>) = org.openmcx.client.documents.UserProfile(mcpttId = alice, clientId = null,
+        groups = listOf(group, other), actions = emptySet(), privateCallTargets = emptyList(), remoteSelectionTargets = remoteSelection)
+
+    /**
+     * A core that affiliates alice to the groups of each PUBLISH that are among [grantable] (§9.2.1.2), and notifies
+     * her affiliation status (§9.2.1.3) on her latest presence subscription after each SUBSCRIBE and PUBLISH.
+     */
+    private fun selectionCore(grantable: Set<String>): (SipRequest, FakeSipCore) -> Unit {
+        val affiliated = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        return { r, core ->
+            val presence = r.headers["Event"]?.substringBefore(';')?.trim() == "presence"
+            if (presence && (r.method == "SUBSCRIBE" && r.headers["Expires"] != "0" || r.method == "PUBLISH")) {
+                if (r.method == "PUBLISH") { affiliated.clear(); affiliated += grantable.filter { it in String(r.body) } }
+                val subscribe = core.requests.last { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true && it.headers["Expires"] != "0" }
+                val status = affiliated.joinToString("") { "<mcpttPI10:affiliation group=\"$it\" status=\"affiliated\"/>" }
+                core.notify(subscribe, "presence", "active;expires=3600", Affiliation.CONTENT_TYPE, """<?xml version="1.0"?><presence
+                    xmlns="${Affiliation.PIDF}" xmlns:mcpttPI10="urn:3gpp:ns:mcpttPresInfo:1.0" entity="$alice"><tuple id="urn:uuid:1"><status>$status</status></tuple></presence>""")
+            }
+        }
+    }
+
+    private fun selectionResponses(lab: Lab) = messages(lab).filter { info(it).service["response-type"] == PrivateServiceRules.GROUP_SELECTION_RESPONSE }
+
+    /**
+     * §10.1.4.2.1: the request goes to the PSI with the MCPTT ICSI (2) a), b)), <mcptt-request-uri> the group and
+     * <request-type> "group-selection-change-request" (2) d)) and the targeted user in the resource list (2) e)); the
+     * target's response gives the outcome (1)), told to the user (2)).
+     */
+    @Test
+    fun groupSelectionRequested() = runBlocking {
+        val lab = start()
+        lab.client.profile = profile(listOf(bob))
+        val result = lab.service.services.changeSelectedGroup(bob, group)
+        assertEquals(200, result.status)
+        val request = messages(lab).single()
+        assertEquals(psi, request.uri)
+        assertEquals("urn:urn-7:3gpp-service.ims.icsi.mcptt", request.headers["P-Preferred-Service"])
+        assertTrue(request.headers.all("Accept-Contact").any { "g.3gpp.icsi-ref" in it && "require" in it && "explicit" in it })
+        val sent = info(request)
+        assertEquals(PrivateServiceRules.GROUP_SELECTION, sent.requestType)
+        assertEquals(group, sent.requestUri)
+        assertEquals(listOf(bob), ResourceLists.parse(part(request, ResourceLists.CONTENT_TYPE)!!))
+        val outcomes = CopyOnWriteArrayList<org.openmcx.client.mcptt.ServiceRecord>()
+        lab.service.services.listener = { outcomes += it }
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = group, service = mapOf(
+            "response-type" to PrivateServiceRules.GROUP_SELECTION_RESPONSE, "selected-group-change-outcome" to "success")))
+        waitFor("the outcome") { lab.service.services.state.value.outcomes.isNotEmpty() }
+        val outcome = lab.service.services.state.value.outcomes.last()
+        assertEquals(PrivateServiceRules.GROUP_SELECTION_RESPONSE, outcome.type)
+        assertEquals(bob, outcome.peer)
+        assertEquals(group, outcome.target)
+        assertEquals("success", outcome.outcome)
+        waitFor("told") { outcomes.any { it.outcome == "success" } }
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.4.2.1 step 1: a user missing from <RemoteGroupSelectionURIList> (or no list) is not authorised, step 1A: a
+     * group with <preconfigured-group-use-only> "true" is not allowed; nothing is sent. A 4xx to the MESSAGE is the
+     * failure of the request.
+     */
+    @Test
+    fun groupSelectionRefused() = runBlocking {
+        val lab = start(status = { r -> if (r.method == "MESSAGE") 403 else null }, http = GroupGms(other, useOnly = true),
+            headers = { r -> if (r.method == "MESSAGE") listOf("Warning" to "399 mcx \"155 user not authorised to change user's selected group\"") else emptyList() })
+        lab.client.profile = profile(emptyList())
+        assertTrue(runCatching { lab.service.services.changeSelectedGroup(bob, group) }.exceptionOrNull() is CallError)
+        lab.client.profile = profile(listOf(carol))
+        assertTrue(runCatching { lab.service.services.changeSelectedGroup(bob, group) }.exceptionOrNull() is CallError)
+        lab.client.profile = profile(listOf(bob))
+        assertTrue(runCatching { lab.service.services.changeSelectedGroup(bob, other) }.exceptionOrNull() is CallError)
+        assertTrue(messages(lab).isEmpty())
+        val refused = runCatching { lab.service.services.changeSelectedGroup(bob, group) }.exceptionOrNull()
+        assertEquals(403, (refused as CallError).status)
+        assertTrue(refused.message!!.contains("155"))
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.4.2.2 without <affiliation-required>: 2) the group in <mcptt-calling-group-id> becomes the selected one at
+     * once (no PUBLISH); 3) the response to the requester (its MCPTT ID in the resource list) with the group in
+     * <mcptt-request-uri> and the outcome "success"; 4) the user is told.
+     */
+    @Test
+    fun groupSelectionChanged() = runBlocking {
+        val lab = start(groups = listOf(group), afterOk = selectionCore(setOf(group)))
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        lab.service.services.select(other)
+        val publishes = lab.core.requests.count { it.method == "PUBLISH" }
+        val told = CopyOnWriteArrayList<org.openmcx.client.mcptt.ServiceRecord>()
+        lab.service.services.listener = { told += it }
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = group, requestType = PrivateServiceRules.GROUP_SELECTION))
+        waitFor("the response") { selectionResponses(lab).isNotEmpty() }
+        val response = selectionResponses(lab).single()
+        assertEquals(psi, response.uri)
+        assertEquals("urn:urn-7:3gpp-service.ims.icsi.mcptt", response.headers["P-Preferred-Service"])
+        assertEquals(group, info(response).requestUri)
+        assertEquals("success", info(response).service["selected-group-change-outcome"])
+        assertEquals(listOf(bob), ResourceLists.parse(part(response, ResourceLists.CONTENT_TYPE)!!))
+        assertEquals(group, lab.service.services.state.value.selectedGroup)
+        assertEquals(publishes, lab.core.requests.count { it.method == "PUBLISH" })
+        assertEquals("success", told.single().outcome)
+        assertEquals(PrivateServiceRules.GROUP_SELECTION, told.single().type)
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.4.2.2 1) with <affiliation-required> "true": a) the PUBLISH names the group, c) the NOTIFY says the user is
+     * affiliated, 2) the group is selected and 3) the response says "success". b) With no affiliation status
+     * subscription in force (the server ended it), the client subscribes first.
+     */
+    @Test
+    fun groupSelectionAffiliatesFirst() = runBlocking {
+        val lab = start(groups = listOf(group), afterOk = selectionCore(setOf(group, other)))
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        val subscribe = lab.core.requests.first { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true }
+        lab.core.notify(subscribe, "presence", "terminated;reason=noresource", null, null)
+        Thread.sleep(300)
+        val subscribes = lab.core.requests.count { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true }
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = other, requestType = PrivateServiceRules.GROUP_SELECTION,
+            service = mapOf("affiliation-required" to "true")))
+        waitFor("the response", 20) { selectionResponses(lab).isNotEmpty() }
+        assertEquals(subscribes + 1, lab.core.requests.count { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true })
+        val subscribed = lab.core.requests.indexOfLast { it.method == "SUBSCRIBE" && it.headers["Event"]?.startsWith("presence") == true }
+        val published = lab.core.requests.indexOfLast { it.method == "PUBLISH" }
+        assertTrue("subscribed before the PUBLISH", subscribed < published)
+        assertTrue(other in String(lab.core.requests[published].body))
+        assertEquals("affiliated", lab.client.status.value.mcptt.affiliations[other])
+        assertEquals("success", info(selectionResponses(lab).single()).service["selected-group-change-outcome"])
+        assertEquals(other, lab.service.services.state.value.selectedGroup)
+        lab.client.stop()
+    }
+
+    /**
+     * §10.1.4.2.2 3) e) ii) C) I): the affiliation asked for fails (no NOTIFY says the user is affiliated): the selected
+     * group stays, the response says "fail", and the group is not asked for again in later PUBLISHes.
+     */
+    @Test
+    fun groupSelectionFailsWithoutAffiliation() = runBlocking {
+        val lab = start(groups = listOf(group), afterOk = selectionCore(setOf(group)))
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        fromServer(lab, McpttInfo(callingUserId = bob, callingGroupId = other, requestType = PrivateServiceRules.GROUP_SELECTION,
+            service = mapOf("affiliation-required" to "true")))
+        waitFor("the response", 30) { selectionResponses(lab).isNotEmpty() }
+        assertEquals("fail", info(selectionResponses(lab).single()).service["selected-group-change-outcome"])
+        assertEquals(other, info(selectionResponses(lab).single()).requestUri)
+        assertEquals(group, lab.service.services.state.value.selectedGroup)
+        assertFalse(other in lab.client.wantedGroups(org.openmcx.client.body.McService.MCPTT))
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 annex G.5 with §12.1.1.1 and §12.1.1.2: the alert's MESSAGE sets the MCPTT emergency state and "MEA 2"
+     * (not up yet), its 2xx "MEA 3"; a refused cancellation (4xx without <alert-ind>, §12.1.1.2 2)) leaves "MEA 3" and
+     * the emergency state set; an accepted one "MEA 1" (the 2xx, as before; the receipt confirms it), the state clear.
+     */
+    @Test
+    fun alertStatesFollowTheAnswers() = runBlocking {
+        var refuse = false
+        val lab = start(status = { r -> if (refuse && r.method == "MESSAGE") 403 else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers.add(0, alerts)
+        val where = org.openmcx.client.mcvideo.EmergencyLocation(48.05, 2.05)
+        alerts.send(group, true, where)
+        assertEquals(Mea.INITIATED, alerts.groupStore.of(group).mea)
+        assertEquals(setOf(group), alerts.alerting.value)
+        assertTrue(alerts.inEmergencyState())
+        refuse = true
+        assertTrue(runCatching { alerts.send(group, false, null) }.isFailure)
+        assertEquals(Mea.INITIATED, alerts.groupStore.of(group).mea)
+        assertTrue(alerts.inEmergencyState())
+        refuse = false
+        alerts.send(group, false, null)
+        assertEquals(Mea.NO_ALERT, alerts.groupStore.of(group).mea)
+        assertTrue(alerts.alerting.value.isEmpty())
+        assertFalse(alerts.inEmergencyState())
+        lab.client.stop()
+    }
+
+    /**
+     * §12.1.1.1 (4xx to 6xx): a refused alert is "MEA 1: no-alert", but NOTE 3 leaves the MCPTT emergency state set (the
+     * user is best placed to judge it), so an emergency alert area notice raises no alert after it (§12.1.1.6 1)a)ii)).
+     */
+    @Test
+    fun refusedAlertLeavesTheEmergencyState() = runBlocking {
+        val lab = start(status = { r -> if (r.method == "MESSAGE") 403 else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers.add(0, alerts)
+        assertTrue(runCatching { alerts.send(group, true, org.openmcx.client.mcvideo.EmergencyLocation(48.05, 2.05)) }.isFailure)
+        assertEquals(Mea.NO_ALERT, alerts.groupStore.of(group).mea)
+        assertTrue(alerts.alerting.value.isEmpty())
+        assertTrue(alerts.inEmergencyState())
+        lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §10.1.6.2.1: the in-progress imminent peril state of a group with no call ongoing cancelled by MESSAGE:
+     * 1) without <allow-cancel-imminent-peril> nothing is sent; 2), 3) the MCPTT ICSI, 5) the group, <imminentperil-ind>
+     * "false" and the client ID, 6) to the PSI, 7) "MIG 3"; a 4xx "MIG 2: in-progress", the 2xx "MIG 1".
+     */
+    @Test
+    fun imminentStateCancelledOutOfCall() = runBlocking {
+        var refuse = true
+        val lab = start(status = { r -> if (refuse && r.method == "MESSAGE") 403 else null })
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers.add(0, alerts)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, imminentPeril = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("in progress") { alerts.groupStates.value[group]?.imminentPeril == true }
+        lab.client.profile = org.openmcx.client.documents.UserProfile(mcpttId = alice, clientId = null, groups = listOf(group),
+            actions = setOf("allow-activate-emergency-alert"), privateCallTargets = emptyList())
+        val unauthorised = runCatching { alerts.cancelGroupImminent(group) }.exceptionOrNull()
+        assertTrue("$unauthorised", unauthorised is org.openmcx.client.alert.AlertError && "not authorised" in unauthorised.message!!)
+        assertTrue(messages(lab).isEmpty())
+        lab.client.profile = null
+        assertTrue(runCatching { alerts.cancelGroupImminent(group) }.isFailure)
+        assertEquals(Mig.IN_PROGRESS, alerts.groupStore.of(group).mig)
+        val request = messages(lab).single()
+        assertEquals(psi, request.uri)
+        assertEquals("urn:urn-7:3gpp-service.ims.icsi.mcptt", request.headers["P-Preferred-Service"])
+        assertTrue(request.headers.all("Accept-Contact").any { "g.3gpp.icsi-ref" in it && "require" in it && "explicit" in it })
+        val sent = info(request)
+        assertEquals(group, sent.requestUri)
+        assertEquals(false, sent.imminentPeril)
+        assertEquals("urn:uuid:1", sent.clientId)
+        refuse = false
+        alerts.cancelGroupImminent(group)
+        assertEquals(Mig.NO_IMMINENT_PERIL, alerts.groupStore.of(group).mig)
+        assertNull(alerts.groupStates.value[group])
+        lab.client.stop()
+    }
+
+    // The in-progress emergency group state cancelled with no call ongoing (§12.1.1.5).
+
+    /** An affiliated client with its own alert up on [group] ("MEA 3", as the server reports it) and bob's emergency on it. */
+    private fun emergencyLab(): Pair<Lab, EmergencyAlerts> {
+        val lab = start(groups = listOf(group), afterOk = affiliationCore { true })
+        waitFor("affiliated") { lab.client.status.value.mcptt.affiliations[group] == "affiliated" }
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCPTT, psi, alice)
+        lab.client.handlers.add(0, alerts)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = alice, alert = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(callingGroupId = group, callingUserId = bob, emergency = true).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+        waitFor("alert and emergency") { alerts.alerting.value == setOf(group) && alerts.groupStates.value[group]?.emergency == true }
+        return lab to alerts
+    }
+
+    /** The controlling function's receipt (§12.1.3.3 2) g) to k)): to this user, naming the client of the request. */
+    private fun stateCancelReceipt(lab: Lab, alert: Boolean?, clientId: String = "urn:uuid:1") {
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(requestUri = alice, emergency = false, emergencyReceived = true, alert = alert,
+            clientId = clientId).encode(), from = psi)
+        assertEquals(200, lab.core.answer().status)
+    }
+
+    /**
+     * §12.1.1.5 with the own alert: 2), 3) the MCPTT ICSI, 5) <mcptt-request-uri> the group and <emergency-ind>
+     * "false", 6) <alert-ind> "false", 7) to the PSI, one body; 8) "MEA 4". The receipt (<emergency-ind-rcvd> "true",
+     * this client's ID, in <anyExt>) with <emergency-ind> "false" sets "MEG 1" (1)), and with <alert-ind> "false"
+     * "MEA 1" (3)).
+     */
+    @Test
+    fun emergencyStateCancelledOutOfCall() = runBlocking {
+        val (lab, alerts) = emergencyLab()
+        alerts.cancelGroupEmergency(group, withAlert = true)
+        val request = messages(lab).single()
+        assertEquals(psi, request.uri)
+        assertEquals(McpttInfo.CONTENT_TYPE, request.contentType?.substringBefore(';')?.trim())
+        assertEquals("urn:urn-7:3gpp-service.ims.icsi.mcptt", request.headers["P-Preferred-Service"])
+        assertTrue(request.headers.all("Accept-Contact").any { "g.3gpp.icsi-ref" in it && "require" in it && "explicit" in it })
+        val sent = info(request)
+        assertEquals(group, sent.requestUri)
+        assertEquals(false, sent.emergency)
+        assertEquals(false, sent.alert)
+        assertEquals("urn:uuid:1", sent.clientId)
+        assertEquals(setOf(group), alerts.alertCancelPending())
+        assertEquals(setOf(group), alerts.alerting.value)
+        val receipt = McpttInfo(requestUri = alice, emergency = false, emergencyReceived = true, alert = false, clientId = "urn:uuid:1")
+        assertTrue(Regex("<anyExt>.*<emergency-ind-rcvd[^>]*><mcpttBoolean>true</mcpttBoolean>", RegexOption.DOT_MATCHES_ALL).containsMatchIn(receipt.encode()))
+        assertEquals(true, McpttInfo.parse(receipt.encode()).emergencyReceived)
+        stateCancelReceipt(lab, alert = false)
+        waitFor("MEA 1") { alerts.alerting.value.isEmpty() }
+        assertNull(alerts.groupStates.value[group])
+        assertTrue(alerts.alertCancelPending().isEmpty())
+        lab.client.stop()
+    }
+
+    /**
+     * §12.1.1.5 2): the receipt says <alert-ind> "true" (the user may not cancel the alert, NOTE 2): "MEA 3", the alert
+     * stays; the group's emergency state is cancelled all the same (1)).
+     */
+    @Test
+    fun emergencyStateCancelKeepsRefusedAlert() = runBlocking {
+        val (lab, alerts) = emergencyLab()
+        alerts.cancelGroupEmergency(group, withAlert = true)
+        stateCancelReceipt(lab, alert = true)
+        waitFor("MEG 1") { alerts.groupStates.value[group] == null }
+        assertTrue(alerts.alertCancelPending().isEmpty())
+        assertEquals(setOf(group), alerts.alerting.value)
+        lab.client.stop()
+    }
+
+    /**
+     * §12.1.1.5 1): a user not affiliated to the group is not authorised (§6.2.8.1.7, as the Linux client): nothing is
+     * sent. 6): without an own alert up ("MEA 1") or the right to cancel it (§6.2.8.1.6), the emergency state alone is
+     * cancelled (no <alert-ind>). A receipt naming another client of the user changes nothing here; a 4xx leaves the
+     * state as it was.
+     */
+    @Test
+    fun emergencyStateCancelWithoutAlert() = runBlocking {
+        val (lab, alerts) = emergencyLab()
+        val refused = runCatching { alerts.cancelGroupEmergency("sip:south@mcx.test") }.exceptionOrNull()
+        assertTrue("$refused", refused is org.openmcx.client.alert.AlertError && "not authorised" in refused.message!!)
+        assertTrue(messages(lab).isEmpty())
+        lab.client.profile = org.openmcx.client.documents.UserProfile(mcpttId = alice, clientId = null, groups = listOf(group),
+            actions = setOf("allow-activate-emergency-alert"), privateCallTargets = emptyList())
+        alerts.cancelGroupEmergency(group, withAlert = true)
+        val sent = info(messages(lab).single())
+        assertEquals(false, sent.emergency)
+        assertNull("no <alert-ind> without the right to cancel the alert", sent.alert)
+        assertTrue(alerts.alertCancelPending().isEmpty())
+        stateCancelReceipt(lab, alert = null, clientId = "urn:uuid:other")
+        Thread.sleep(300)
+        assertEquals(true, alerts.groupStates.value[group]?.emergency)
+        stateCancelReceipt(lab, alert = null)
+        waitFor("MEG 1") { alerts.groupStates.value[group] == null }
+        assertEquals(setOf(group), alerts.alerting.value)
+        lab.client.stop()
+    }
+
+    // The announced transfer (§11.1.8.2.3, §11.1.8.2.2, §11.1.1.2.1.3 5A)).
+
+    /** Annex F.1.3 ad) and RFC 3891 §6.1: the <replaces-header-value> forms and the Replaces header field made of them. */
+    @Test
+    fun replacesHeaderValueForms() {
+        assertEquals("c1@x;f1;t1", PrivateServiceRules.replacesHeaderValue("c1@x", "f1", "t1"))
+        assertEquals("c1@x;to-tag=t1;from-tag=f1", PrivateServiceRules.replacesHeader("c1@x;f1;t1"))
+        assertEquals("c1@x;to-tag=t1;from-tag=f1", PrivateServiceRules.replacesHeader("c1@x;from-tag=f1;to-tag=t1"))
+        assertNull(PrivateServiceRules.replacesHeader("c1@x;f1"))
+        assertNull(PrivateServiceRules.replacesHeader("c1@x;to-tag=t1"))
+    }
+
+    /** The final answer of the client to the core's request [method] with [callId] (provisional ones skipped). */
+    private fun finalAnswer(lab: Lab, callId: String, method: String = "INVITE"): org.openmcx.client.sip.SipResponse {
+        while (true) {
+            val r = lab.core.answer()
+            if (r.callId == callId && r.status >= 200 && r.headers["CSeq"]!!.endsWith(method)) return r
+        }
+    }
+
+    private fun answerInfo(response: org.openmcx.client.sip.SipResponse) =
+        Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { McpttInfo.parse(it.text) }
+
+    /**
+     * Target side: §6.2.3.1.1 7a) an INVITE with <transfer-announced-ind> is answered with <replaces-header-value>
+     * naming its dialog (Call-ID, the caller's from-tag, this client's to-tag), and §11.1.1.2.1.3 5A) a re-INVITE with
+     * <transfer-announced-ind> "true" the same; an INVITE without it carries none.
+     */
+    @Test
+    fun announcedTransferTargetNamesDialog() = runBlocking {
+        val lab = start()
+        invite(lab, "at1", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob,
+            service = mapOf("transfer-announced-ind" to "true")), listOf("Answer-Mode" to "Auto"))
+        val ok = finalAnswer(lab, "at1")
+        assertEquals(200, ok.status)
+        val toTag = ok.to.tag!!
+        assertEquals("at1;srv;$toTag", answerInfo(ok)?.service?.get("replaces-header-value"))
+        assertNotNull("the SDP answer", Multipart.parse(ok.contentType, ok.body).firstOrNull { it.mediaType == "application/sdp" })
+        waitFor("established") { lab.service.active?.state == "established" }
+        val offer = McpttSdp.offer(LocalMedia("127.0.0.1", 4002, 5002, 777))
+        fromCore(lab.core, "INVITE", "at1", Multipart.encode(listOf(Part("application/sdp", offer.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "private", callingUserId = bob, service = mapOf("transfer-announced-ind" to "true")).encode().toByteArray()))),
+            toTag = toTag)
+        val reOk = finalAnswer(lab, "at1")
+        assertEquals(200, reOk.status)
+        assertEquals("at1;srv;$toTag", answerInfo(reOk)?.service?.get("replaces-header-value"))
+        lab.service.hangup()
+        invite(lab, "at2", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob), listOf("Answer-Mode" to "Auto"))
+        val plain = finalAnswer(lab, "at2")
+        assertNull(answerInfo(plain)?.service?.get("replaces-header-value"))
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /**
+     * Target side, RFC 3891 §3 (§11.1.8.2.2): the transferred user's call whose Replaces names this user's established
+     * call is accepted at once (no ringing, even with manual commencement asked) and the replaced call ends (BYE).
+     */
+    @Test
+    fun announcedTransferReplacesTheCall() = runBlocking {
+        val lab = start()
+        invite(lab, "rp1", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob), listOf("Answer-Mode" to "Auto"))
+        val toTag = finalAnswer(lab, "rp1").to.tag!!
+        waitFor("established") { lab.service.active?.state == "established" }
+        val replaced = lab.service.active!!
+        invite(lab, "rp2", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = carol, service = mapOf("call-transfer-ind" to "true")),
+            listOf("Answer-Mode" to "Manual", "Replaces" to "rp1;to-tag=$toTag;from-tag=srv"))
+        assertEquals(200, finalAnswer(lab, "rp2").status)
+        waitFor("replaced call ended") { replaced.state == "released" }
+        assertTrue(lab.core.requests.any { it.method == "BYE" && it.callId == "rp1" })
+        assertEquals(carol, lab.service.active?.peer)
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /**
+     * Transferred side, §11.1.8.2.2 3) with §11.1.1.2.1.1 14) b1): a transfer request with <replaces-header-value>
+     * ("Call-ID;from-tag;to-tag") has the call to the target carry the Replaces header field (RFC 3891, the to-tag the
+     * target's); the outcome is reported.
+     */
+    @Test
+    fun announcedTransferPlacedWithReplaces() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = carol)) })
+        invite(lab, "tr9", McpttInfo(sessionType = "private", requestUri = alice, callingUserId = bob), listOf("Answer-Mode" to "Auto"))
+        assertEquals(200, finalAnswer(lab, "tr9").status)
+        waitFor("established") { lab.service.active?.state == "established" }
+        fromServer(lab, McpttInfo(callingUserId = bob, calledPartyId = carol, requestType = PrivateServiceRules.TRANSFER,
+            service = mapOf("replaces-header-value" to "dlg9@srv;ctag;ttag")))
+        waitFor("reported") { messages(lab).any { info(it).service["response-type"] == "transfer-private-call-response" } }
+        val invite = lab.core.requests.last { it.method == "INVITE" && it.to.tag == null }
+        assertEquals("dlg9@srv;to-tag=ttag;from-tag=ctag", invite.headers["Replaces"])
+        assertEquals("true", info(invite).service["call-transfer-ind"])
+        assertEquals("success", info(messages(lab).last()).service["transfer-call-outcome"])
+        lab.service.hangup()
+        lab.client.stop()
+    }
+
+    /**
+     * Requesting side, §11.1.8.2.3: 1) the call with bob is put on hold (a re-INVITE offering "sendonly", RFC 5359
+     * §2.1); 2) a) carol is called with <transfer-announced-ind>, b) her 200 (OK)'s <replaces-header-value> goes in the
+     * transfer request (§11.1.8.2.1 3) d) ii) C)) to bob; on its success both calls end (§11.1.8.2.1 2), 2) a)).
+     */
+    @Test
+    fun announcedTransferRequested() = runBlocking {
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && r.to.tag == null && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(answer = { r -> if (toCarol(r)) ok(r, McpttInfo(sessionType = "private", requestUri = carol,
+                service = mapOf("replaces-header-value" to "cdlg;atag;ctag"))) else ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
+        val call = lab.service.privateCall(bob)
+        val announcing = lab.service.services.announceTransfer(carol)
+        val hold = lab.core.requests.first { it.method == "INVITE" && it.to.tag != null && it.callId == call.dialog!!.callId }
+        assertEquals("sendonly", McpttSdp.remote(part(hold, "application/sdp")!!).direction)
+        assertTrue(call.held)
+        val toTarget = lab.core.requests.single(toCarol)
+        assertEquals("true", info(toTarget).service["transfer-announced-ind"])
+        assertEquals("cdlg;atag;ctag", announcing.transferReplaces)
+        assertEquals("announcing", lab.service.services.state.value.announced?.state)
+        lab.service.services.completeTransfer()
+        val request = messages(lab).last()
+        assertEquals(PrivateServiceRules.TRANSFER, info(request).requestType)
+        assertEquals(carol, info(request).calledPartyId)
+        assertEquals(false, info(request).callToFunctionalAlias)
+        assertEquals("cdlg;atag;ctag", info(request).service["replaces-header-value"])
+        assertEquals(listOf(bob), ResourceLists.parse(part(request, ResourceLists.CONTENT_TYPE)!!))
+        fromServer(lab, McpttInfo(callingUserId = bob, calledPartyId = carol,
+            service = mapOf("response-type" to "transfer-private-call-response", "transfer-call-outcome" to "success")))
+        waitFor("both calls ended") { call.state == "released" && announcing.state == "released" }
+        assertNull(lab.service.services.state.value.announced)
+        lab.client.stop()
+    }
+
+    /** §11.1.8.2.3 2) e): the announced transfer abandoned: the call with the target ends, the held call is resumed. */
+    @Test
+    fun announcedTransferCancelled() = runBlocking {
+        val lab = start(answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) })
+        val call = lab.service.privateCall(bob)
+        val announcing = lab.service.services.announceTransfer(carol)
+        lab.service.services.cancelTransfer()
+        waitFor("target call ended") { announcing.state == "released" }
+        assertFalse(call.held)
+        val resume = lab.core.requests.last { it.method == "INVITE" && it.callId == call.dialog!!.callId }
+        assertEquals("sendrecv", McpttSdp.remote(part(resume, "application/sdp")!!).direction)
+        assertTrue(messages(lab).isEmpty())
+        lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * Requesting side, §11.1.8.2.3 3): an announced transfer to a user this client already has a call with. During the
+     * announced transfer of bob to carol (bob held, the call with carol established), the user transfers carol to bob
+     * instead: 1) the call with carol is put on hold; 3) a), b) the call with bob is re-INVITEd with
+     * <transfer-announced-ind> "true" and its media as established ("sendonly": still held); c) the
+     * <replaces-header-value> of its 200 (OK) goes in the transfer request to carol; on its success both calls end.
+     */
+    @Test
+    fun announcedTransferToATargetAlreadyInACall() = runBlocking {
+        val announcing = { r: SipRequest -> r.method == "INVITE" && r.to.tag != null &&
+            runCatching { info(r).service["transfer-announced-ind"] }.getOrNull() == "true" }
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && r.to.tag == null && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(answer = { r -> when {
+            announcing(r) -> ok(r, McpttInfo(service = mapOf("replaces-header-value" to "bdlg;atag;btag")))
+            toCarol(r) -> ok(r, McpttInfo(sessionType = "private", requestUri = carol))
+            else -> ok(r, McpttInfo(sessionType = "private", requestUri = bob)) } })
+        val withBob = lab.service.privateCall(bob)
+        val withCarol = lab.service.services.announceTransfer(carol)
+        assertTrue(withBob.held)
+        assertFalse(lab.service.services.state.value.announced!!.existing)
+        val target = lab.service.services.announceTransfer(bob)
+        assertTrue(target === withBob)
+        assertTrue(withCarol.held)
+        val hold = lab.core.requests.last { it.method == "INVITE" && it.callId == withCarol.dialog!!.callId }
+        assertEquals("sendonly", McpttSdp.remote(part(hold, "application/sdp")!!).direction)
+        val reinvite = lab.core.requests.single(announcing)
+        assertEquals(withBob.dialog!!.callId, reinvite.callId)
+        assertEquals("sendonly", McpttSdp.remote(part(reinvite, "application/sdp")!!).direction)
+        assertEquals("private", info(reinvite).sessionType)
+        val announced = lab.service.services.state.value.announced!!
+        assertEquals(carol, announced.transferred)
+        assertEquals(bob, announced.target)
+        assertEquals("bdlg;atag;btag", announced.replaces)
+        assertTrue(announced.existing)
+        assertEquals("announcing", announced.state)
+        lab.service.services.completeTransfer()
+        val request = messages(lab).last()
+        assertEquals(PrivateServiceRules.TRANSFER, info(request).requestType)
+        assertEquals(bob, info(request).calledPartyId)
+        assertEquals("bdlg;atag;btag", info(request).service["replaces-header-value"])
+        assertEquals(listOf(carol), ResourceLists.parse(part(request, ResourceLists.CONTENT_TYPE)!!))
+        fromServer(lab, McpttInfo(callingUserId = carol, calledPartyId = bob,
+            service = mapOf("response-type" to "transfer-private-call-response", "transfer-call-outcome" to "success")))
+        waitFor("both calls ended") { withBob.state == "released" && withCarol.state == "released" }
+        assertNull(lab.service.services.state.value.announced)
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.8.2.3 3) d): the re-INVITE to the target already in a call answered without <replaces-header-value> (here
+     * the OpenMCX server's 488, which answers in-call re-INVITEs itself): the failure is indicated and the rest skipped;
+     * the call put on hold in 1) is resumed, and the announced transfer in progress before stays as it was.
+     */
+    @Test
+    fun announcedTransferToATargetAlreadyInACallWithoutTheDialog() = runBlocking {
+        val announcing = { r: SipRequest -> r.method == "INVITE" && r.to.tag != null &&
+            runCatching { info(r).service["transfer-announced-ind"] }.getOrNull() == "true" }
+        val toCarol = { r: SipRequest -> r.method == "INVITE" && r.to.tag == null && carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "") }
+        val lab = start(status = { r -> if (announcing(r)) 488 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = if (toCarol(r)) carol else bob)) })
+        val withBob = lab.service.privateCall(bob)
+        val withCarol = lab.service.services.announceTransfer(carol)
+        val failed = runCatching { lab.service.services.announceTransfer(bob) }.exceptionOrNull()
+        assertTrue(failed is CallError)
+        assertTrue(lab.core.requests.any(announcing))
+        assertFalse(withCarol.held)
+        val resume = lab.core.requests.last { it.method == "INVITE" && it.callId == withCarol.dialog!!.callId }
+        assertEquals("sendrecv", McpttSdp.remote(part(resume, "application/sdp")!!).direction)
+        val announced = lab.service.services.state.value.announced!!
+        assertEquals(bob, announced.transferred)
+        assertEquals(carol, announced.target)
+        assertFalse(announced.existing)
+        assertTrue(messages(lab).isEmpty())
+        lab.service.services.cancelTransfer()
+        waitFor("target call ended") { withCarol.state == "released" }
+        assertFalse(withBob.held)
+        lab.service.hangup(withBob)
+        lab.client.stop()
+    }
+
+    /** RFC 3261 §14.1 for the hold of §11.1.8.2.3 1): a 491 (crossing re-INVITEs) is retried after 2.1 to 4 s (this client owns the Call-ID). */
+    @Test
+    fun holdRetriedAfter491() = runBlocking {
+        val refused = java.util.concurrent.atomic.AtomicInteger()
+        val lab = start(status = { r -> if (r.method == "INVITE" && r.to.tag != null && refused.getAndIncrement() == 0) 491 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "private", requestUri = if (carol in (part(r, ResourceLists.CONTENT_TYPE) ?: "")) carol else bob)) })
+        val call = lab.service.privateCall(bob)
+        val started = System.currentTimeMillis()
+        lab.service.services.announceTransfer(carol)
+        assertTrue(call.held)
+        val holds = lab.core.requests.filter { it.method == "INVITE" && it.callId == call.dialog!!.callId && it.to.tag != null }
+        assertEquals(2, holds.size)
+        assertTrue(System.currentTimeMillis() - started >= 2_100)
+        lab.service.services.cancelTransfer()
+        lab.service.hangup(call)
         lab.client.stop()
     }
 }

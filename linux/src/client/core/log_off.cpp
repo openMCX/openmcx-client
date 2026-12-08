@@ -96,6 +96,7 @@ void Client::end_service_subscriptions(bool send) {
   }
   extra_key_subscriptions_.clear();
   extra_key_refresh_at_.clear();
+  broadcast_key_groups_.clear(); // asked for again by the next invitation on each
   end(mcvideo_key_subscription_, "xcap-diff", mcvideo_service.icsi);
   for (auto &[key_group, dialog] : mcvideo_extra_key_subscriptions_) end(dialog, "xcap-diff", mcvideo_service.icsi);
   mcvideo_extra_key_subscriptions_.clear();
@@ -162,8 +163,10 @@ void Client::drop_service_state() {
   protection_ = ProtectedCall{};
   mcvideo_protection_ = ProtectedCall(true);
   csk_.reset();
+  csk_replaced_.reset();
   csk_upload_.clear();
   mcvideo_csk_.reset();
+  mcvideo_csk_replaced_.reset();
   mcvideo_csk_upload_.clear();
   mcdata_csk_.reset();
   mcdata_csk_upload_.clear();

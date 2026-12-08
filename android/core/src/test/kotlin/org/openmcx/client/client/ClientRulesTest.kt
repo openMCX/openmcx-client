@@ -12,6 +12,20 @@ import org.junit.Test
 import org.openmcx.client.mcptt.FloorIndicator
 
 class ClientRulesTest {
+    /**
+     * TS 33.180 annex E.6.10 with TS 24.379 clause 7.2.2 step 3: the client renews a CSK 30 s before its Expiry time, at
+     * most a quarter of the key period before it, or past it; never one that does not expire.
+     */
+    @Test fun cskRenewalBeforeItsExpiryTime() {
+        val expiry = 2_000_000_000L
+        assertFalse(ClientRules.cskRenewalDue(expiry, expiry - 31, 120))
+        assertTrue(ClientRules.cskRenewalDue(expiry, expiry - 30, 120))
+        assertTrue(ClientRules.cskRenewalDue(expiry, expiry + 5, 120))
+        assertFalse(ClientRules.cskRenewalDue(expiry, expiry - 21, 80)) // a quarter of an 80 s period: 20 s
+        assertTrue(ClientRules.cskRenewalDue(expiry, expiry - 20, 80))
+        assertFalse(ClientRules.cskRenewalDue(0, expiry, 120))
+    }
+
     /** RFC 5373 §2: the answer mode is the token before any parameter, without case. */
     @Test fun answerModeIsComparedByToken() {
         assertEquals("auto", ClientRules.answerModeToken("Auto;require"))

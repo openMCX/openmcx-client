@@ -40,7 +40,9 @@ import org.openmcx.client.idms.IdmsClient
 import org.openmcx.client.idms.IdmsRefused
 import org.openmcx.client.security.UserTransportKeys
 import org.openmcx.client.security.KeyClient
+import org.openmcx.client.security.KeyError
 import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.Mikey
 import org.openmcx.client.idms.LoopbackRedirect
 import org.openmcx.client.idms.Tokens
 import org.openmcx.client.mcdata.IpConn
@@ -130,6 +132,12 @@ interface ServiceHandler {
     suspend fun flowLost() {}
     /** The user logs off (TS 24.379 §7.2.1A step 4): end the service's calls while the flow is still up. */
     suspend fun logOff() {}
+    /**
+     * The CSK of [service] changed (a key download, TS 33.180 clause 9.2.1.4, or this client's upload of a new one in a
+     * service authorisation, TS 24.379 clause 7.2.2 step 3): the floor or transmission control of the service's calls in
+     * progress goes on under [csk] ([org.openmcx.client.mcvideo.CallProtection.rekeyControl]).
+     */
+    fun cskChanged(service: McService, csk: KeyMessage) {}
 }
 
 /**
@@ -140,7 +148,9 @@ interface ServiceHandler {
 data class ServiceState(val authorised: Boolean = false, val affiliations: Map<String, String> = emptyMap(),
     val refused: String? = null, val nextRetryAt: Long? = null,
     /** Successful service authorisations, so each new one (a new registration's) can be followed (pre-established sessions). */
-    val authorisations: Int = 0)
+    val authorisations: Int = 0,
+    /** The last authorisation was by REGISTER (TS 24.379 §7.2.1, `mcptt.authorise_by_register`), not by PUBLISH (§7.2.2). */
+    val byRegister: Boolean = false)
 
 /** What the client reports: its start-up phase and the state of each service. */
 data class ClientStatus(
@@ -250,9 +260,20 @@ class McxClient(
     private val keyClients = java.util.concurrent.ConcurrentHashMap<McService, KeyClient>()
     private val csks = java.util.concurrent.ConcurrentHashMap<McService, KeyMessage>()
     private val cskUploads = java.util.concurrent.ConcurrentHashMap<McService, String>()
+    /**
+     * TS 24.379 clause 7.2.2 step 3 (TS 24.281 likewise): the CSK that the upload in a renewed service authorisation
+     * replaces, until the server answers it: still accepted for received XML (the server's requests protected under it
+     * before it held the new CSK can arrive after the upload went out), never used to send. A key download (TS 33.180
+     * clause 9.2.1.4) puts the CSK it replaces here likewise. As the Linux client's csk_replaced_.
+     */
+    private val cskReplaced = java.util.concurrent.ConcurrentHashMap<McService, KeyMessage>()
+    /** When the client's own CSK renewal ([renewDueCsks]) may be tried again after a failure, Unix seconds. */
+    @Volatile private var cskRenewalRetryAt = 0L
 
     fun keysOf(service: McService): KeyClient? = keyClients[service]
     fun cskOf(service: McService): KeyMessage? = csks[service]
+    /** The CSK of [service] a renewal's upload or a key download replaced, while it is still accepted ([cskReplaced]). */
+    fun replacedCskOf(service: McService): KeyMessage? = cskReplaced[service]
     val videoKeys: KeyClient? get() = keyClients[McService.MCVIDEO]
     val videoCsk: KeyMessage? get() = csks[McService.MCVIDEO]
 
@@ -290,7 +311,8 @@ class McxClient(
      * CSK, and MCData signalling under the MCData CSK, on every message the user agent sends and receives.
      */
     val protection = SignallingProtection(config, { serviceProtection[it] }, { csks[it] },
-        { csks[it] != null && cskUploads[it] == null }, clock)
+        // A renewal's upload (a replaced CSK) does not stop XML protection: the new CSK protects what is sent from now on.
+        { csks[it] != null && (cskUploads[it] == null || cskReplaced[it] != null) }, clock, { cskReplaced[it] })
 
     /** The GMKs of the MCPTT groups (the MCPTT service's, TS 33.180 clause 5.7), which also protect MCData payloads. */
     @Volatile var mcpttGroupKeys: org.openmcx.client.security.GroupKeys? = null
@@ -313,14 +335,45 @@ class McxClient(
         keys.provision(token)
         if (csks[service] == null && uploadsCsk(service)) {
             val (csk, upload) = keys.makeCsk(psi(service))
-            csks[service] = csk; cskUploads[service] = upload
+            cskUploads[service] = upload
+            useCsk(service, csk)
             event("${service.name} keys: KMS ${security.kmsUri}, CSK %08x".format(csk.csbId) +
                 if (keys.signedExchange) ", signed KMS exchange" else "")
         }
     }
 
+    /**
+     * TS 24.379 and TS 24.281 clause 7.2.2 step 3 and clause 7.2.1: each service authorisation, the renewals with a
+     * renewed access token as well, carries "an application/mikey MIME body with the CSK" when confidentiality or
+     * integrity protection is enabled (the MCPTT and MCVideo services keyed, [keyed]). TS 33.180 clause 9.2.1.2: the
+     * client generates the CSK; a new one each time (an I_MESSAGE is accepted once, RFC 3830 section 5.4, and the server
+     * refuses a CSK-ID it holds), one that outlives [outliveUnix] (the Expiry time of the CSK it replaces,
+     * [KeyClient.makeCsk]). The new CSK protects what is sent from now on, the renewal request included, and
+     * the floor or transmission control of the calls in progress goes on under it ([useCsk]); the CSK it replaces is
+     * still accepted for received XML until the server answers ([cskReplaced]). As the Linux client's new_csk_upload.
+     * Not for MCData (no new MCData CSK in its renewals; the MCData server takes none, see docs/CONFORMANCE.md).
+     */
+    private suspend fun renewalCsk(service: McService, outliveUnix: Long) {
+        val keys = keyClients[service] ?: return
+        val (csk, upload) = keys.makeCsk(psi(service), outliveUnix)
+        csks[service]?.let { cskReplaced[service] = it }
+        cskUploads[service] = upload
+        useCsk(service, csk)
+        event("${service.name} new CSK %08x with the service authorisation".format(csk.csbId))
+    }
+
+    /**
+     * [csk] becomes the CSK of [service], for the XML and floor or transmission control protection sent from now on
+     * (TS 33.180 clause 9.2.1.4: "use the new CSK for uplink signaling"); the calls in progress go on under it
+     * ([ServiceHandler.cskChanged], RFC 3711 section 3.4).
+     */
+    private fun useCsk(service: McService, csk: KeyMessage) {
+        csks[service] = csk
+        handlers.forEach { runCatching { it.cskChanged(service, csk) } }
+    }
+
     /** The CSKs go (TS 33.180 9.2.1: a new one with the next service authorisation). */
-    private fun dropCsks() { csks.clear(); cskUploads.clear() }
+    private fun dropCsks() { csks.clear(); cskUploads.clear(); cskReplaced.clear() }
 
     internal val documents = DocumentClient(http, config.cms, config.gms)
 
@@ -341,6 +394,18 @@ class McxClient(
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
+    /** TS 24.379 §17.2.2.1.1 p1: whether the MCPTT service configuration allows ad hoc group calls (null: not read). */
+    @Volatile var mcpttAdhocSupported: Boolean? = null
+
+    /**
+     * TS 24.379 §17.2.2.1.1 p1 (§17.2.5.1.1, the rejoin, follows it; §17.2.2.2.1 p1 over the session): whether ad hoc
+     * group calls are allowed, from the MCPTT service configuration read at login, else read now; one that cannot be
+     * read allows none (as the Linux client, and this client's MCVideo).
+     */
+    suspend fun mcpttAdhocSupport(): Boolean {
+        if (mcpttAdhocSupported == null) tokens?.accessToken?.let { readServiceConfiguration("mcptt", it) }
+        return mcpttAdhocSupported ?: false
+    }
     /** The GMS group documents fetched at login, by group ID. */
     @Volatile var groupDocuments: Map<String, GroupDocument> = emptyMap()
         private set
@@ -573,7 +638,13 @@ class McxClient(
         endDocumentSubscriptions(send = true)
         val answers = mutableMapOf<String, Int>()
         for (service in listOf(McService.MCVIDEO, McService.MCDATA, McService.MCPTT)) {
-            val etag = authEtags.remove(service) ?: continue
+            val etag = authEtags.remove(service)
+            if (etag == null) {
+                // Authorised by REGISTER with no publication (MCData, §7.2.1): the de-registration below is its log-off
+                // (the SIP core's third-party REGISTER with Expires 0, TS 24.282 §7.3.2).
+                if (serviceState(service).byRegister) updateService(service) { ServiceState() }
+                continue
+            }
             val request = ua.newRequest("PUBLISH", psi(service), NameAddr(psi(service)))
             request.headers.add("P-Preferred-Service", icsi(service)).add("Event", "poc-settings")
                 .add("Expires", "0").add("SIP-If-Match", etag)
@@ -637,19 +708,35 @@ class McxClient(
             "register" -> register(registerExpires())
             "subscription" -> refreshSubscription(McService.MCPTT)
             "video-subscription" -> refreshSubscription(McService.MCVIDEO)
-            "token" -> renewToken()
+            "token" -> renewToken(throwServiceFailure = true)
             else -> throw IllegalArgumentException("refresh register|subscription|video-subscription|token")
         }
         setPhase("ready")
     }
 
-    private suspend fun renewToken() {
+    /**
+     * The access token renewed, then the authorised services' authorisations with it. A service's failed renewal is
+     * thrown with [throwServiceFailure] (the debug command), else reported in the last error: the housekeeping goes on.
+     */
+    private suspend fun renewToken(throwServiceFailure: Boolean = false) {
         event("renewing the access token")
         refreshTokens()
-        // A refused service is not authorised again here: its retry ([retryService]) takes the new token.
-        if (config.mcptt != null && _status.value.mcptt.authorised) authorise(McService.MCPTT)
-        if (config.mcdata != null && _status.value.mcdata.authorised) authorise(McService.MCDATA)
-        if (config.mcvideo != null && _status.value.mcvideo.authorised) authorise(McService.MCVIDEO)
+        // A refused service is not authorised again here: its retry ([retryService]) takes the new token. One service's
+        // failure (e.g. MCData XML protection under its CSK past the Expiry time: no new MCData CSK in its renewals, see
+        // docs/CONFORMANCE.md) does not keep the others from their renewal (each with a new CSK); the first is thrown.
+        var failure: Exception? = null
+        for (service in listOf(McService.MCPTT, McService.MCDATA, McService.MCVIDEO)) {
+            if (!serviceState(service).authorised) continue
+            try {
+                authorise(service)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                event("${service.name} service authorisation renewal failed: ${e.message}")
+                if (failure == null) failure = IllegalStateException("${service.name} service authorisation renewal: ${e.message}", e)
+            }
+        }
+        failure?.let { if (throwServiceFailure) throw it else _status.update { s -> s.copy(lastError = it.message) } }
     }
 
     private suspend fun refreshTokens() {
@@ -856,6 +943,7 @@ class McxClient(
     private suspend fun readServiceConfiguration(service: String, token: String) {
         runCatching { documents.serviceConfiguration(service, token) }
             .mapCatching { text ->
+                if (service == "mcptt") mcpttAdhocSupported = ServiceConfig.adhocSupport(text)
                 if (service == "mcptt") mcpttFloorQueue = ServiceConfig.floorQueue(text)
                 serviceProtection = serviceProtection + (service to ServiceConfig.signallingProtection(text))
                 if (service == "mcdata") mcdataTxLimits = runCatching { org.openmcx.client.mcdata.McdataTxLimits.parse(text) }
@@ -965,12 +1053,28 @@ class McxClient(
     private suspend fun register(expires: Int): Int {
         setPhase("registering")
         imsAka?.let { aka ->
-            val granted = aka.register(expires)
+            val granted = registerLock.withLock { aka.register(expires) }
             registrationDurationS = granted.toLong()
             nextRegisterAt = clock() + RegEventRules.refreshDelayS(granted.toLong(), granted.toLong())
             event("registered with IMS AKA for $granted s, P-Associated-URI ${aka.associatedUris.joinToString(", ")}")
             return granted
         }
+        val (request, response) = sendRegister(expires, null)
+        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        return registered(request, response, expires)
+    }
+
+    /**
+     * One REGISTER at a time ([register], [deregister], the service authorisation by REGISTER): the reregistrations of the
+     * housekeeping and a service's retried authorisation share the registration's Call-ID and CSeq.
+     */
+    private val registerLock = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * A REGISTER on this client's registration (a new one when there is none): RFC 3261 §10.2.4 the same Call-ID, the
+     * next CSeq; with [parts] as its body (TS 24.379, TS 24.281, TS 24.282 §7.2.1: the service authorisation).
+     */
+    private suspend fun sendRegister(expires: Int, parts: List<Part>?): Pair<SipRequest, SipResponse> = registerLock.withLock {
         val previous = registration
         val request = if (previous == null) ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId))
         else ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
@@ -978,8 +1082,16 @@ class McxClient(
         request.headers.add("Contact", registerContact())
             .add("Supported", "outbound, path")
             .add("Expires", expires.toString())
-        val response = ua.send(request)
-        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        val sent = if (parts == null) request else {
+            val (type, body) = Multipart.encode(parts)
+            request.headers.add("Content-Type", type)
+            SipRequest(request.method, request.uri, request.headers, body)
+        }
+        sent to ua.send(sent)
+    }
+
+    /** A REGISTER answered 2xx: the registration kept, its expiry and the time of the next reregistration; the expiry. */
+    private fun registered(request: SipRequest, response: SipResponse, expires: Int): Int {
         registration = request
         val mine = response.headers.values("Contact").map(NameAddr::parse)
             .firstOrNull { it.params["+sip.instance"]?.contains(config.clientId) == true }
@@ -994,13 +1106,13 @@ class McxClient(
     }
 
     /** RFC 3261 §10.2.2: remove this registration (its Contact, Expires 0); the final status. */
-    private suspend fun deregister(): Int? {
-        imsAka?.let { return it.deregister() }
-        val previous = registration ?: return null
+    private suspend fun deregister(): Int? = registerLock.withLock {
+        imsAka?.let { return@withLock it.deregister() }
+        val previous = registration ?: return@withLock null
         val request = ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
             callId = previous.callId, cseq = (ua.lastSent[previous.callId] ?: previous).cseq.number + 1)
         request.headers.add("Contact", registerContact()).add("Expires", "0")
-        return ua.send(request).status
+        ua.send(request).status
     }
 
     // The reg event package (TS 24.229 §5.1.1.3, §5.1.1.5A, §5.1.1.7; RFC 3680, RFC 6665).
@@ -1308,8 +1420,12 @@ class McxClient(
         return null
     }
 
-    /** The service authorisation; false (and the reason in the service's state) when the service is not started. */
-    private suspend fun authorise(service: McService): Boolean {
+    /**
+     * The service authorisation; false (and the reason in the service's state) when the service is not started. A
+     * renewal (the service authorised, its publication held) of MCPTT or MCVideo carries a new CSK ([renewalCsk]),
+     * one that outlives [cskOutliveUnix] for the client's renewal of a CSK before its Expiry time ([renewDueCsks]).
+     */
+    private suspend fun authorise(service: McService, cskOutliveUnix: Long = 0): Boolean {
         notStarted(service)?.let { reason ->
             updateService(service) { it.copy(authorised = false, refused = reason) }
             event(reason)
@@ -1319,9 +1435,14 @@ class McxClient(
         val token = tokens?.accessToken ?: throw IllegalStateException("no access token")
         val answerMode = answerModeOf(service)
         if (keyed(service)) provisionKeys(service, token)
-        // TS 24.281 7.2.5: the MCVideo CSK goes to the MCVideo server with the authorisation, in application/mikey.
-        // TS 33.180 9.2.1.2 and 9.2.1.3: it is uploaded at the initial connection and stays in use for the session, so a
-        // later authorisation (a renewed access token) carries none; the server keeps it with the publication.
+        // TS 24.379 and TS 24.281 clause 7.2.2 step 3: the CSK goes to the server with each authorisation, in
+        // application/mikey, a renewal's a new one ([renewalCsk]; MCData: its first authorisation only).
+        val renewal = serviceState(service).authorised && (authEtags[service] != null || serviceState(service).byRegister)
+        if (renewal && service != McService.MCDATA && keyed(service) && csks[service] != null && cskUploads[service] == null)
+            // Never one that expires before the CSK it replaces (a token renewal near the end of the key period
+            // would otherwise get a CSK the server renews again at once).
+            renewalCsk(service, maxOf(cskOutliveUnix, csks[service]?.properties?.expiry ?: 0))
+        if (authorisesByRegister()) return authoriseByRegister(service, token, renewal)
         val parts = { listOfNotNull(infoPart(service, token = token), Part(PocSettings.CONTENT_TYPE, pocSettings(service, answerMode).toByteArray()),
             cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) }) }
         var request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
@@ -1335,6 +1456,8 @@ class McxClient(
             request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
             response = ua.send(request)
         }
+        // The server answered: the CSK the upload replaced is no longer accepted for received XML.
+        cskReplaced.remove(service)
         // §7.2.2: not authorised; this service is tried again after a growing delay, on the same registration
         // ([refuseService]). A 486 (§7.3.3 steps 3a and 3b,
         // warning 164, MCVideo 166, MCData 228) means the user is authorised on another client: the retry succeeds
@@ -1347,6 +1470,50 @@ class McxClient(
         cskUploads.remove(service) // the server has the CSK
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1) }
         event("${service.name} authorised")
+        return true
+    }
+
+    /**
+     * TS 24.379 §7.1 ("based on implementation"), as the Linux client's `mcptt.authorise_by_register`: the services are
+     * authorised in a REGISTER (`mcptt.authorise_by_register`, off by default). Not with IMS AKA, whose reregistrations
+     * the registrar challenges over the security associations ([ImsAkaRegistrar]) without a body: there the PUBLISH.
+     */
+    private fun authorisesByRegister(): Boolean = config.mcptt?.authoriseByRegister == true && imsAka == null
+
+    /**
+     * TS 24.379, TS 24.281 and TS 24.282 §7.2.1 (the SIP core passes the body to the server in a third-party REGISTER,
+     * §7.3.2): a REGISTER on the existing registration whose body is the service's info with the access token and the
+     * client ID (steps 1), 2); with protection enabled encrypted and signed under the CSK, [SignallingProtection]) and
+     * the CSK upload (application/mikey, protection step 1)), one REGISTER per service as the Linux client (§7.1 asks for
+     * a single REGISTER with a body per service; the services are authorised one after the other here). A REGISTER
+     * carries no service settings: after the first authorisation the MCPTT and MCVideo settings are set by the
+     * settings-only PUBLISH of §7.2.3 ("to set ... the MCPTT service settings"), whose entity-tag the log-off names
+     * (§7.2.1A NOTE 3); MCData has none (TS 24.282 §7.2.3 is for its settings only). A renewal (a renewed access token)
+     * is a REGISTER again with a new CSK ([renewalCsk]). The 200 (OK) is the registrar's: a server that refuses the
+     * third-party REGISTER cannot tell the client (TS 24.229 §5.4.1.7).
+     */
+    private suspend fun authoriseByRegister(service: McService, token: String, renewal: Boolean): Boolean {
+        val parts = listOfNotNull(infoPart(service, token = token), cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) })
+        event("${service.name} service authorisation by REGISTER (§7.2.1)")
+        val (request, response) = sendRegister(registerExpires(), parts)
+        cskReplaced.remove(service)
+        if (!response.isSuccess && cskUploads[service] != null) csks.remove(service)
+        if (!response.isSuccess) throw AuthorisationRefused("${service.name} service authorisation by REGISTER: ${response.status} ${response.reason}" +
+            (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
+        registered(request, response, registerExpires())
+        cskUploads.remove(service)
+        updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1, byRegister = true) }
+        event("${service.name} authorised by REGISTER")
+        if (!renewal) proceduresOf(service)?.let { procedures ->
+            // The registrar's 200 (OK) may come before the server has the third-party REGISTER: a refused PUBLISH is
+            // sent again, a few times.
+            for (attempt in 1..SETTINGS_AFTER_REGISTER_ATTEMPTS) {
+                val outcome = procedures.settingsPublish()
+                event("${service.name} service settings after the authorisation by REGISTER (§7.2.3): ${outcome.status}")
+                if (outcome.status in 200..299 || attempt == SETTINGS_AFTER_REGISTER_ATTEMPTS) break
+                delay(SETTINGS_AFTER_REGISTER_RETRY_MS)
+            }
+        }
         return true
     }
 
@@ -1770,6 +1937,15 @@ class McxClient(
      * alias comes in the status NOTIFY. A take-over carries <take-over> only for the aliases offered as
      * `take-over-possible` (step 6 d); the others are asked for as activations, and taken over once the NOTIFY offers them.
      */
+    /**
+     * The user's own alias request ([aliasRequest]): TS 24.379 §9A.2.1.2 p3 (TS 24.282 §22.2.1.2, TS 24.281 §20.2.1.2),
+     * a deactivation of an alias that a met location criterion activated and locks is suppressed, the user told.
+     */
+    suspend fun userAliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
+        if (action == "deactivate") locationRules.checkUserDeactivation(service, aliases)
+        aliasRequest(action, aliases, service)
+    }
+
     suspend fun aliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
         require(action in setOf("activate", "takeover", "deactivate") && aliases.isNotEmpty()) { "usage: activate|takeover|deactivate <alias>..." }
         val channel = aliasChannels[service] ?: throw IllegalStateException("${service.name} not provisioned")
@@ -1921,10 +2097,49 @@ class McxClient(
         reaffiliate(service)
     }
 
+    /**
+     * TS 24.379 §10.1.1.2.1.1 p5 1) to 3): a call to [group] refused 403 "120 user is not affiliated to this group". The
+     * server has just said the user is not affiliated, so what this client believed is set aside: the PUBLISH of
+     * §9.2.1.2 goes out whatever it was, and true only when a NOTIFY after it (§9.2.1.3) says the user is affiliated;
+     * false when the PUBLISH fails, no such NOTIFY comes, or [group] is not one this client wants.
+     */
+    suspend fun affiliateAfterRefusal(service: McService, group: String): Boolean {
+        val subscription = subscriptions[service] ?: return false
+        if (group !in wantedGroups(service)) return false
+        subscription.affiliations = subscription.affiliations - group
+        return runCatching { reaffiliate(service) }.onFailure { event("${service.name} affiliation after a 403 \"120\": ${it.message}") }
+            .isSuccess && Affiliation.counts(subscription.affiliations[group])
+    }
+
+    /**
+     * TS 24.379 §10.1.4.2.2 step 1 (<affiliation-required> "true" in a remote group selection change request): b) the
+     * affiliation status subscription of §9.2.1.3 made first when none is in force (never made, or ended), so that the
+     * NOTIFY of c) reaches this client; a) the PUBLISH of §9.2.1.2 with [group] among the groups wanted; c) true when a
+     * NOTIFY after it says the user is affiliated to [group]. As every affiliation of this client ([affiliate]), c) is
+     * judged from the affiliation status the NOTIFYs give rather than their <p-id>. A failed affiliation leaves [group]
+     * out of the groups wanted again, so that later PUBLISHes do not keep asking for it.
+     */
+    suspend fun affiliateForSelection(service: McService, group: String): Boolean {
+        if (subscriptions[service] == null) {
+            if (runCatching { subscribe(service) }.onFailure { event("${service.name} remote group selection: subscription: ${it.message}") }.isFailure)
+                return false
+        }
+        val wanted = group in wantedGroups(service)
+        val done = runCatching { changeAffiliation(service, listOf(group), emptyList()) }
+            .onFailure { event("${service.name} remote group selection: affiliation to $group: ${it.message}") }.isSuccess
+        val affiliated = done && Affiliation.counts(subscriptions[service]?.affiliations?.get(group))
+        if (!affiliated && !wanted) extraGroups[service] = extraGroups[service].orEmpty() - group
+        return affiliated
+    }
+
     /** The affiliation PUBLISH of [service]'s wanted groups while up: the phase returns to what it was ("ready"). */
     private suspend fun reaffiliate(service: McService) {
         val phase = _status.value.phase
         try { affiliate(service, wantedGroups(service)) } finally { if (_status.value.phase.startsWith("affiliating")) setPhase(phase) }
+    }
+
+    private fun serviceState(service: McService): ServiceState = when (service) {
+        McService.MCPTT -> _status.value.mcptt; McService.MCDATA -> _status.value.mcdata; McService.MCVIDEO -> _status.value.mcvideo
     }
 
     private fun updateService(service: McService, change: (ServiceState) -> ServiceState) = _status.update {
@@ -1936,6 +2151,37 @@ class McxClient(
     }
 
     // Refreshes.
+
+    /**
+     * TS 33.180 clause 9.2.1.4 lets the server renew a CSK by a key download, "due to CSK revocation or expiry" (TS
+     * 24.379 and TS 24.281 clause 7.3.7: only with confidentiality protection enabled); annex E.6.10: past its Expiry
+     * time the CSK "shall no longer be used", and XML and floor control protection under it stop. An MCPTT or MCVideo
+     * CSK the server has not renewed [ClientRules.CSK_RENEWAL_MARGIN_S] before its Expiry time (integrity protection
+     * only, or a server that does not renew) is replaced by the client: its service authorisation is renewed with the
+     * access token it holds and a new CSK that outlives the old one (TS 24.379 and TS 24.281 clause 7.2.2 step 3,
+     * [authorise]). Once per CSK: none while an upload is pending. A failure is tried again after
+     * [ClientRules.CSK_RENEWAL_RETRY_S]. As the Linux client's csk_renewal_tick.
+     */
+    private suspend fun renewDueCsks(now: Long) {
+        if (loggedOff || signedOut || now < cskRenewalRetryAt) return
+        for (service in listOf(McService.MCPTT, McService.MCVIDEO)) {
+            val csk = csks[service] ?: continue
+            val keys = keyClients[service] ?: continue
+            val expiry = csk.properties?.expiry ?: continue
+            if (!serviceState(service).authorised || authEtags[service] == null || cskUploads[service] != null) continue
+            if (!ClientRules.cskRenewalDue(expiry, now, keys.keyPeriodS())) continue
+            event("${service.name} CSK %08x renewal before its Expiry time $expiry".format(csk.csbId))
+            try {
+                authorise(service, cskOutliveUnix = expiry)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                event("${service.name} CSK renewal failed: ${e.message}")
+                _status.update { it.copy(lastError = "${service.name} CSK renewal: ${e.message}") }
+                cskRenewalRetryAt = now + ClientRules.CSK_RENEWAL_RETRY_S
+            }
+        }
+    }
 
     private suspend fun housekeeping() {
         val started = clock()
@@ -1949,6 +2195,7 @@ class McxClient(
                 renewToken()
                 setPhase("ready")
             }
+            renewDueCsks(now)
             if (now >= nextRegisterAt) {
                 // A failed reregistration ends the flow, so that [start] makes an initial registration (TS 24.229
                 // §5.1.1.4.1: the UE can reregister "via an initial registration" at any time; it shall after a 403,
@@ -2002,6 +2249,7 @@ class McxClient(
             if ((request.headers["Subscription-State"] ?: "").trim().startsWith("terminated")) endingSubscriptions.remove(request.callId)
             return
         }
+        if (request.method == "MESSAGE" && cskKeyDownload(tx)) return
         // TS 24.379 §7.2.4, §9.2.1.3, §9.2.1.6: the NOTIFYs of the procedures' subscriptions; §9.2.1.5: an affiliation
         // command in a MESSAGE (TS 24.281 §8.2.1.5 for MCVideo's, application/vnd.3gpp.mcvideo-affiliation-command+xml).
         for (p in allProcedures) if (p.handle(tx)) return
@@ -2056,6 +2304,48 @@ class McxClient(
         notHandled(tx)
     }
 
+    /**
+     * TS 24.379 clause 7.2.5 and TS 24.281 clause 7.2.5 with TS 33.180 clauses 5.8 and 9.2.1.4: a SIP MESSAGE with the
+     * MCPTT or MCVideo ICSI in P-Asserted-Service and an application/mikey body whose CSB-ID is a CSK-ID (four most
+     * significant bits '2') is a CSK key download, as the Linux client takes it. The I_MESSAGE is opened with the
+     * service's key material (TS 33.180 clause 5.8.1: the key is "encrypted specifically to the MC user"), its
+     * initiator (IDRi) being the participating function's public service identity (step 1 a) i)) and its signature
+     * verified with that identity (steps 1 c) and d)); any failure is answered 488 with warning 136. On success the CSK
+     * replaces the one held (step 2; TS 33.180 clause 9.2.1.4: "discard any previous CSKs ... and use the new CSK for
+     * uplink signaling") and the answer is 200 (OK) (TS 33.180 clause 5.8.2 step 2). False when the MESSAGE is none.
+     * Not done: the identity hiding of step 1 b), the MCData key download (TS 24.282 clause 7.2.5: the signalling
+     * algorithm has no coding, spec defect).
+     */
+    private suspend fun cskKeyDownload(tx: ServerTransaction): Boolean {
+        val request = tx.request
+        val service = when (request.headers["P-Asserted-Service"]?.trim()) {
+            Icsi.MCPTT -> McService.MCPTT.takeIf { config.mcptt != null }
+            Icsi.MCVIDEO -> McService.MCVIDEO.takeIf { config.mcvideo != null }
+            else -> null
+        } ?: return false
+        val mikey = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == "application/mikey" }?.text?.trim()
+            ?: return false
+        val csbId = runCatching { Mikey.csbIdOf(java.util.Base64.getDecoder().decode(mikey)) }.getOrNull() ?: return false
+        if (csbId ushr 28 != 2L) return false
+        try {
+            val keys = keyClients[service] ?: throw KeyError("no key material for the service")
+            val csk = keys.acceptCsk(psi(service), mikey)
+            // The CSK replaced stays receive-only for the server's requests already protected under it (an OpenMCX
+            // choice, as the Linux client; clause 9.2.1.4 says to discard it), until the next authorisation answer or
+            // key download; the calls in progress go on under the new one ([useCsk], RFC 3711 section 3.4).
+            csks[service]?.let { cskReplaced[service] = it }
+            cskUploads.remove(service)
+            useCsk(service, csk)
+            event("${service.name} CSK key download: CSK %08x".format(csk.csbId))
+            tx.respond(200)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            event("${service.name} CSK key download refused: ${e.message}")
+            tx.respond(488, extra = listOf("Warning" to "399 mcx \"136 authentication of the MIKEY-SAKKE I_MESSAGE failed\""))
+        }
+        return true
+    }
+
     private suspend fun notHandled(tx: ServerTransaction) {
         when (tx.request.method) {
             "OPTIONS" -> tx.respond(200)
@@ -2097,3 +2387,7 @@ const val MAX_MONITORED = 16
 
 /** TS 24.229 §5.1.1.2.1: "the value of 600 000 seconds as the value desired for the duration of the registration". */
 private const val IMS_AKA_REGISTER_EXPIRES = 600_000
+
+/** The service settings PUBLISH after an authorisation by REGISTER (TS 24.379 §7.2.3): how often, and how far apart. */
+private const val SETTINGS_AFTER_REGISTER_ATTEMPTS = 3
+private const val SETTINGS_AFTER_REGISTER_RETRY_MS = 1_000L

@@ -30,8 +30,12 @@ import org.openmcx.client.media.AudioSource
 import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.SpeechDecoder
 import org.openmcx.client.media.SpeechEncoder
+import org.openmcx.client.mcptt.AdhocPriorityStates
 import org.openmcx.client.mcptt.CallType
 import org.openmcx.client.mcptt.LocalMedia
+import org.openmcx.client.mcptt.FloorField
+import org.openmcx.client.mcptt.FloorMessage
+import org.openmcx.client.mcptt.FloorType
 import org.openmcx.client.mcptt.McpcMessage
 import org.openmcx.client.mcptt.McpcReasonCode
 import org.openmcx.client.mcptt.McpcSessionType
@@ -40,6 +44,10 @@ import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcptt.McpttPreSession
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.McpttService
+import org.openmcx.client.mcptt.Meag
+import org.openmcx.client.mcptt.Meagc
+import org.openmcx.client.mcptt.Miag
+import org.openmcx.client.mcptt.Miagc
 import org.openmcx.client.mcptt.PreSessionControl
 import org.openmcx.client.mcptt.PreSessionControlState
 import org.openmcx.client.sip.Headers
@@ -57,6 +65,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 class McpttPreSessionTest {
     private val alice = "sip:alice.mcptt@mcx.test"
     private val bob = "sip:bob.mcptt@mcx.test"
+    private val carol = "sip:client-c.mcptt@mcx.test"
     private val group = "sip:operations@mcx.test"
     private val psi = "sip:mcptt@mcx.test"
     private val sessionUri = "sip:mcptt-session@mcx.test;mcptt-pre-session=x1"
@@ -107,14 +116,15 @@ class McpttPreSessionTest {
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
     /** The core answers the session's INVITE with the session's SDP answer and URI, every REFER 200 (or [referStatus]). */
-    private fun start(referStatus: Int? = null): Lab {
+    private fun start(referStatus: Int? = null, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), noHttp,
             connector = { _, _ -> FakeSipCore(
                 statusFor = { r -> if (r.method == "REFER" && r.headers["Refer-To"]?.contains("cid:") == true) referStatus else null },
                 headersFor = { r -> if (r.method == "INVITE" && r.uri.endsWith(";mcptt-pre-established")) listOf("Contact" to "<$sessionUri>") else emptyList() },
                 bodyFor = { r -> if (r.method == "INVITE" && r.body.isNotEmpty())
-                    "application/sdp" to McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia).toByteArray() else null }).also { cores += it } })
+                    "application/sdp" to McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia).toByteArray()
+                    else if (r.method == "REFER") referBody(r) else null }).also { cores += it } })
         labs += client
         client.tokens = tokens()
         client.serviceProtection = mapOf("mcptt" to (false to false))
@@ -238,6 +248,31 @@ class McpttPreSessionTest {
         assertEquals(CallType.PRIVATE, second.await().type)
     }
 
+    /**
+     * TS 24.379 §11.1.6.2.2.4: the participating function's INFO (g.3gpp.mcptt-info package) with a <release-reason> in
+     * the session's dialog, during this user's ambient listening call over the session: 200 (OK), the listening user is
+     * told the call is being terminated; §11.1.6.2.2.5: the Disconnect that follows ends it with that reason.
+     */
+    @Test fun anAmbientCallEndedByTheFunctionsInfo() = runBlocking {
+        val lab = established()
+        val call = async(Dispatchers.Default) { lab.service.ambientCall(bob) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PRIVATE, from = bob))
+        receiveControl()
+        val c = call.await()
+        assertEquals("listening", c.ambientRole)
+        inSession(lab, "INFO", listOf(Part(McpttInfo.CONTENT_TYPE, McpttInfo(releaseReason = "authorized-user-request").encode().toByteArray())),
+            listOf("Info-Package" to "g.3gpp.mcptt-info", "Content-Disposition" to "Info-Package"))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        waitFor("terminating") { c.terminating == "authorized-user-request" }
+        assertEquals("established", c.state)
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 778, ackRequired = true, sessionIdentity = callIdentity))
+        receiveControl()
+        waitFor("released") { c.state == "released" }
+        assertTrue(c.releaseReason!!.contains("authorized-user-request"))
+        assertTrue(lab.service.preSession.usable)
+    }
+
     @Test fun aRefusedReferFailsTheCallAndKeepsTheSession() = runBlocking {
         val lab = start(referStatus = 403).also { runBlocking { it.service.preSession.establish() } }
         assertTrue(runCatching { lab.service.groupCall(group) }.isFailure)
@@ -296,14 +331,214 @@ class McpttPreSessionTest {
         assertFalse(c.floorControl)
     }
 
+    /**
+     * TS 24.379 §17.2.2.2.2 with §17.2.2.1.2 9) a): an ad hoc call offered by re-INVITE with Answer-Mode "Auto" to a
+     * client answering automatically is answered 200 at once; 1) c), 2): one naming no ad hoc group is refused 488 with
+     * warning 150.
+     */
+    @Test fun anAdhocCallOfferedByReInvite() = runBlocking {
+        val lab = established()
+        val adhoc = "sip:adhoc-7@mcx.test"
+        val offer = McpttSdp.offer(serverMedia)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "adhoc", callingUserId = bob, requestUri = alice).encode().toByteArray())))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("150"))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "adhoc", callingGroupId = adhoc, requestUri = alice).encode().toByteArray())),
+            listOf("Answer-Mode" to "Auto"))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhoc, from = bob))
+        receiveControl()
+        val c = lab.service.calls.value.single()
+        waitFor("established") { c.state == "established" }
+        assertEquals(adhoc, c.groupId)
+    }
+
+    private val adhocGroup = "sip:adhoc-9@mcx.test"
+
+    /** The REFER's 2xx naming the ad hoc group (TS 24.379 §17.2.2.2.1 2xx 3)) and [preconfigured] (2xx 2)). */
+    private fun adhocAnswer(preconfigured: String? = null): (SipRequest) -> Pair<String, ByteArray>? = { r ->
+        if (r.headers["Refer-To"]?.contains("method=BYE") == true) null
+        else McpttInfo.CONTENT_TYPE to McpttInfo(callingGroupId = adhocGroup, preconfiguredGroupId = preconfigured).encode().toByteArray()
+    }
+
+    private fun adhocLab(rights: List<String> = emptyList()): Lab =
+        start(referBody = adhocAnswer()).also { lab ->
+            lab.client.mcpttAdhocSupported = true
+            lab.client.serviceResourcePriorities = mapOf("mcptt" to mapOf("emergency" to "mcpttp.15", "imminent" to "mcpttp.14"))
+            lab.client.profile = org.openmcx.client.documents.UserProfile.parse(
+                "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"$alice\"><ruleset xmlns=\"urn:ietf:params:xml:ns:common-policy\">" +
+                    "<rule id=\"r\"><actions>" + rights.joinToString("") { "<$it xmlns=\"urn:3gpp:mcptt:user-profile:1.0\">true</$it>" } +
+                    "</actions></rule></ruleset></mcptt-user-profile>")
+            runBlocking { lab.service.preSession.establish() }
+        }
+
+    private fun lastRefer(lab: Lab) = lab.core.requests.last { it.method == "REFER" }
+
+    /**
+     * TS 24.379 §17.2.2.2.1: an ad hoc group call over the session: the REFER to the session's identity, Refer-To a cid
+     * URL naming the resource list (7) a), c)), one entry per user with the two Accept-Contact and no hname "body" (7)
+     * b)), the MCPTT-Info a body of the REFER (12): <session-type> "adhoc", the client ID), no SDP without an implicit
+     * floor request (14)), the Contact with the MCPTT feature tags (17)); its 2xx names the ad hoc group (2xx 3)), the
+     * Connect establishes the call. §17.2.3.2.1: the originator's release for all: the REFER "BYE" with its Reason.
+     */
+    @Test fun anAdhocCallGoesByReferWithItsOwnBodies() = runBlocking {
+        val lab = adhocLab()
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(listOf(bob, "sip:carol.mcptt@mcx.test")) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        assertEquals(sessionUri, refer.uri)
+        assertEquals("false", refer.headers["Refer-Sub"])
+        assertEquals("multiple-refer", refer.headers["Require"])
+        assertTrue(refer.headers["Target-Dialog"]!!.startsWith(preInvite(lab).callId + ";local-tag="))
+        assertTrue(refer.headers["Contact"]!!.contains("+g.3gpp.mcptt"))
+        assertNull(refer.headers["Resource-Priority"])
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        assertTrue("no SDP offer without an implicit floor request", parts.none { it.mediaType == "application/sdp" })
+        val list = parts.single { it.mediaType == ResourceLists.CONTENT_TYPE }
+        assertTrue(list.headers.contains("Content-ID" to "<$cid>"))
+        val entries = ResourceLists.parse(list.text)
+        assertEquals(listOf(bob, "sip:carol.mcptt@mcx.test"), entries.map { it.substringBefore('?') })
+        entries.forEach { e ->
+            assertEquals(2, Regex("Accept-Contact=").findAll(e).count())
+            assertFalse(e.contains("body="))
+        }
+        val info = McpttInfo.parse(parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }.text)
+        assertEquals("adhoc", info.sessionType)
+        assertEquals("urn:uuid:1", info.clientId)
+        assertNull(info.adhocEmergency)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        assertEquals(McpcReasonCode.ACCEPTED, receiveControl().reasonCode)
+        val c = call.await()
+        assertEquals("established", c.state)
+        assertTrue(c.preEstablished)
+        assertEquals(adhocGroup, c.groupId)
+        assertEquals(callIdentity, c.sessionUri)
+        lab.service.hangup(c)
+        val leave = lastRefer(lab)
+        assertEquals("<$callIdentity;method=BYE>", leave.headers["Refer-To"])
+        assertEquals("SIP;cause=200;text=\"User requested release\"", leave.headers["Reason"])
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * TS 24.379 §17.2.5.2.1: the rejoin over the session: Refer-To the MCPTT session identity with the two Accept-Contact,
+     * Content-Type "application/vnd.3gpp.mcptt-info+xml" and the hname "body" the MCPTT-Info (<session-type> "adhoc")
+     * in its headers portion; no body. A call left in the emergency state is rejoined as an emergency call (§17.2.2.2.1
+     * 10), §6.2.8.1.21): <adhoc-emergency-ind> "true" and the emergency Resource-Priority.
+     */
+    @Test fun anEmergencyAdhocCallLeftIsRejoinedOverTheSession() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-emergency-adhoc-group-call"))
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(listOf(bob), priority = "emergency") }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val c = call.await()
+        assertEquals("emergency", c.priority)
+        // §6.2.8.1.21: "MEAGC 2", "MEAG 4" with the REFER; its 2xx and the Connect grant nothing (§17.2.2.2.1 has no
+        // §6.2.8.1.22): the participating function's re-INVITE does (§6.2.8.1.26 1) a)).
+        assertEquals(AdhocPriorityStates(meag = Meag.CONFIRM_PENDING, meagc = Meagc.REQUESTED), c.adhocStates)
+        assertTrue(lab.service.groupStore.emergencyState.value)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(adhocEmergency = true).encode().toByteArray())), listOf("Resource-Priority" to "mcpttp.15"))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        waitFor("MEAGC 3") { c.adhocStates == AdhocPriorityStates(meag = Meag.IN_PROGRESS, meagc = Meagc.GRANTED) }
+        lab.service.hangup(c, releaseAll = false)
+        assertNull(lastRefer(lab).headers["Reason"]) // left, not released for all (§17.2.4.2.1)
+        // §17.2.4.2.1 -> §6.2.8.1.27 3): "MEAG 1", "MEAGC 1"; a leave is no cancellation (G.1): the emergency state stays.
+        assertEquals(AdhocPriorityStates(), c.adhocStates)
+        assertTrue(lab.service.groupStore.emergencyState.value)
+        val rejoin = async(Dispatchers.Default) { lab.service.rejoinAdhoc() }
+        waitFor("rejoin REFER") { lab.core.requests.count { it.method == "REFER" } == 3 }
+        val refer = lastRefer(lab)
+        val referTo = refer.headers["Refer-To"]!!.removeSurrounding("<", ">")
+        assertEquals(callIdentity, referTo.substringBefore('?'))
+        assertEquals(2, Regex("Accept-Contact=").findAll(referTo).count())
+        val fields = referTo.substringAfter('?').split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+        val unescape = { v: String -> String(McdataPreSession.unescapeUriHeader(v)) }
+        assertEquals(McpttInfo.CONTENT_TYPE, unescape(fields.getValue("Content-Type")))
+        val info = McpttInfo.parse(unescape(fields.getValue("body")))
+        assertEquals("adhoc", info.sessionType)
+        assertEquals(true, info.adhocEmergency)
+        assertEquals("mcpttp.15", refer.headers["Resource-Priority"])
+        assertTrue(refer.body.isEmpty())
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val again = rejoin.await()
+        assertEquals("established", again.state)
+        assertEquals("emergency", again.priority)
+        assertEquals(AdhocPriorityStates(meag = Meag.CONFIRM_PENDING, meagc = Meagc.REQUESTED), again.adhocStates)
+        // The server's release over the media plane (Disconnect, TS 24.380 §9.2.2) with the request pending: §6.2.8.1.27 1).
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 778, ackRequired = true, sessionIdentity = callIdentity))
+        receiveControl()
+        waitFor("released") { again.state == "released" }
+        assertEquals(AdhocPriorityStates(), again.adhocStates)
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 8): an imminent peril ad hoc call by criteria (§6.2.8.1.25): Refer-To a cid URL naming the
+     * MCPTT-Info body (a), d)) with the criteria (f)) and <imminentperil-ind> "true", the two Accept-Contact on the
+     * REFER (b), c)), the imminent peril Resource-Priority. The re-INVITE in the session (§17.2.2.2.1, §6.2.8.1.26):
+     * 200 with the session's media; 2) b): <imminentperil-ind> "false" with <adhoc-emergency-ind> "true" makes it an
+     * emergency call (the NOTE).
+     */
+    @Test fun anImminentPerilAdhocCallByCriteriaAndTheFunctionsReInvite() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-imminent-peril-adhoc-group-call"))
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(emptyList(), "district-7", priority = "imminent") }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        assertEquals(2, refer.headers.all("Accept-Contact").size)
+        assertEquals("mcpttp.14", refer.headers["Resource-Priority"])
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        assertTrue(parts.none { it.mediaType == ResourceLists.CONTENT_TYPE })
+        val infoPart = parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }
+        assertTrue(infoPart.headers.contains("Content-ID" to "<$cid>"))
+        val info = McpttInfo.parse(infoPart.text)
+        assertEquals("district-7", info.participantCriteria)
+        assertEquals(true, info.imminentPeril)
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        receiveControl()
+        val c = call.await()
+        assertEquals("imminent", c.priority)
+        assertEquals(AdhocPriorityStates(miag = Miag.CONFIRM_PENDING, miagc = Miagc.REQUESTED), c.adhocStates) // §6.2.8.1.25 1) b), c)
+        // The participating function's re-INVITE: an SDP offer only grants the priority asked for.
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray())), listOf("Resource-Priority" to "mcpttp.14"))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        assertTrue(String(ok.body).contains("m=application ${clientFloorPort(lab)} "))
+        assertEquals("imminent", c.priority)
+        assertEquals(AdhocPriorityStates(miag = Miag.IN_PROGRESS, miagc = Miagc.GRANTED), c.adhocStates) // §6.2.8.1.26 2) a)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(imminentPeril = false, adhocEmergency = true).encode().toByteArray())))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        waitFor("emergency") { c.priority == "emergency" }
+        // The emergency of the ad hoc group indicated (§17.2.2.1.2 4) b), c)): "MEAG 2", "MIAGC 1", "MIAG 1".
+        assertEquals(AdhocPriorityStates(meag = Meag.IN_PROGRESS), c.adhocStates)
+    }
+
+    /** TS 24.379 §6.2.8.1.24: an emergency or imminent peril ad hoc call the user profile does not allow sends nothing. */
+    @Test fun anUnauthorisedPriorityAdhocCallIsNotPlaced() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-imminent-peril-adhoc-group-call"))
+        val refused = runCatching { lab.service.adhocCall(listOf(bob), priority = "emergency") }.exceptionOrNull()
+        assertTrue(refused?.message.orEmpty(), refused?.message?.contains("emergency ad hoc") == true)
+        assertTrue(lab.core.requests.none { it.method == "REFER" })
+        assertTrue(lab.service.preSession.usable)
+    }
+
     /** An on-demand INVITE of the controlling function, outside the session's dialog, with [replaces] (RFC 3891). */
-    private fun onDemand(lab: Lab, replaces: String, info: McpttInfo) {
-        val offer = McpttSdp.offer(serverMedia.copy(floorControl = false)) // as the suite's: no m=application
+    private fun onDemand(lab: Lab, replaces: String?, info: McpttInfo, floorControl: Boolean = false) {
+        val offer = McpttSdp.offer(serverMedia.copy(floorControl = floorControl)) // as the suite's: no m=application
         val (type, body) = Multipart.encode(listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
         val headers = Headers().add("Via", "SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bKod${cseq}").add("Max-Forwards", "70")
             .add("From", "<$psi>;tag=srv").add("To", "<sip:alice@mcx.test>").add("Call-ID", "on-demand-${cseq}")
             .add("CSeq", "${cseq++} INVITE").add("Contact", "<$callIdentity>;isfocus").add("P-Asserted-Identity", "<$psi>")
-            .add("Session-Expires", "90").add("Supported", "timer").add("Replaces", replaces).add("Content-Type", type)
+            .add("Session-Expires", "90").add("Supported", "timer").add("Content-Type", type)
+        replaces?.let { headers.add("Replaces", it) }
         lab.core.send(SipRequest("INVITE", lab.core.contact(), headers, body))
     }
 
@@ -329,10 +564,41 @@ class McpttPreSessionTest {
         assertEquals(session.address, answer.address)
         assertEquals(session.audioPort, answer.audioPort)
         waitFor("BYE") { lab.core.requests.any { it.method == "BYE" && it.callId == d.callId } }
-        assertEquals("replaced", lab.service.preSession.status.value!!.state)
+        // The session ends once the BYE's 200 (OK) is in (McpttPreSession.replacedBy), a moment after the core saw the BYE.
+        waitFor("replaced") { lab.service.preSession.status.value?.state == "replaced" }
         val c = lab.service.calls.value.single()
         assertEquals("established", c.state)
         assertFalse(c.floorControl)
+    }
+
+    /**
+     * §6.2.3.1.1 6) with TS 24.380 §6.2.4: the call that replaced the session takes over its floor port, read with the
+     * session's short timeout; a floor channel quiet for longer (another user talking) still delivers the Floor Granted
+     * to this client's later request.
+     */
+    @Test fun theReplacingCallKeepsReadingTheSessionsFloorPort() = runBlocking {
+        val lab = established()
+        val d = lab.service.preSession.dialog!!
+        onDemand(lab, "${d.callId};to-tag=${d.localTag};from-tag=${d.remoteTag}",
+            McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice), floorControl = true)
+        // A private call in automatic commencement: answered at once.
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        val c = lab.service.calls.value.single()
+        assertTrue(c.floorControl)
+        Thread.sleep(3 * McpttPreSession.SOCKET_TIMEOUT_MS.toLong())
+        lab.service.pttPress(c)
+        val buffer = ByteArray(1500)
+        var request: FloorMessage? = null
+        while (request == null) {
+            val packet = DatagramPacket(buffer, buffer.size)
+            serverFloor.receive(packet)
+            if (McpcMessage.isMcpc(buffer, packet.length)) continue
+            request = FloorMessage.decode(buffer, packet.length).takeIf { it.type == FloorType.REQUEST }
+        }
+        val granted = FloorMessage(FloorType.GRANTED, 777, true, listOf(FloorField.DURATION to FloorMessage.u16(30),
+            FloorField.SSRC to byteArrayOf(0, 0, 0, 9, 0, 0))).encode()
+        serverFloor.send(DatagramPacket(granted, granted.size, InetSocketAddress("127.0.0.1", clientFloorPort(lab))))
+        waitFor("granted") { lab.service.calls.value.single().floorEvents.any { it.startsWith("granted") } }
     }
 
     /** §6.2.3.1.1 7): a Replaces naming another dialog leaves the session alone; the call gets media of its own. */
@@ -346,6 +612,157 @@ class McpttPreSessionTest {
         assertTrue(answer.audioPort != session.audioPort)
         assertFalse(lab.core.requests.any { it.method == "BYE" })
         assertEquals("established", lab.service.preSession.status.value!!.state)
+    }
+
+    // The announced private call transfer (TS 24.379 §11.1.8.2.3, §11.1.8.2.2, §11.1.1.2.1.3 5A)) and the session.
+
+    private fun infoOf(parts: List<Part>) = parts.firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { McpttInfo.parse(it.text) }
+    private fun answerInfo(r: org.openmcx.client.sip.SipResponse) = infoOf(Multipart.parse(r.contentType, r.body))
+
+    /** The entry of the last REFER with a resource list: its header fields (unescaped) and its hname "body". */
+    private fun lastEntry(lab: Lab): Pair<Map<String, String>, List<Part>> {
+        val refer = lab.core.requests.last { it.method == "REFER" && it.headers["Refer-To"]?.startsWith("<cid:") == true }
+        val entry = ResourceLists.parse(Multipart.parse(refer.contentType, refer.body).single().text).single()
+        val fields = entry.substringAfter('?').split('&').associate { it.substringBefore('=') to
+            String(McdataPreSession.unescapeUriHeader(it.substringAfter('=')), Charsets.UTF_8) }
+        return fields to McdataPreSession.parseEntryUri(entry).second
+    }
+
+    /** A private call from bob offered on demand (the session free) and answered automatically. */
+    private fun onDemandCallFromBob(lab: Lab) {
+        onDemand(lab, null, McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice), floorControl = true)
+        while (true) { val r = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!; if (r.status >= 200) { assertEquals(200, r.status); break } }
+        waitFor("established") { lab.service.calls.value.singleOrNull()?.state == "established" }
+    }
+
+    /**
+     * Requesting side, the call with the transferred user over the session: §11.1.8.2.3 1) the hold (RFC 5359 §2.1) is
+     * a re-INVITE in the session's dialog with the call's MCPTT-Info, as the Linux client's; 2) a) the call to the
+     * target goes on demand (the session is the held call's) with <transfer-announced-ind>; d) its 200 (OK) names no
+     * dialog: the call with the target ends before the transfer request; on its success the held call is left by REFER
+     * "BYE" and the session stays.
+     */
+    @Test fun anAnnouncedTransferOfACallOverTheSession() = runBlocking {
+        val lab = established()
+        val d = lab.service.preSession.dialog!!
+        val placing = async(Dispatchers.Default) { lab.service.privateCall(bob) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, connect(McpcSessionType.PRIVATE))
+        receiveControl()
+        val call = placing.await()
+        assertTrue(call.preEstablished)
+        val announcing = lab.service.services.announceTransfer(carol)
+        assertTrue(call.held)
+        val hold = lab.core.requests.last { it.method == "INVITE" && it.callId == d.callId && it.to.tag != null }
+        val holdParts = Multipart.parse(hold.contentType, hold.body)
+        assertEquals("sendonly", McpttSdp.remote(holdParts.first { it.mediaType == "application/sdp" }.text).direction)
+        assertEquals("private", infoOf(holdParts)?.sessionType)
+        assertFalse(announcing.preEstablished)
+        val toCarol = lab.core.requests.last { it.method == "INVITE" && it.to.tag == null && it.callId != d.callId }
+        assertEquals("true", infoOf(Multipart.parse(toCarol.contentType, toCarol.body))?.service?.get("transfer-announced-ind"))
+        assertNull(announcing.transferReplaces)
+        lab.service.services.completeTransfer()
+        assertTrue(lab.core.requests.any { it.method == "BYE" && it.callId == toCarol.callId })
+        val request = lab.core.requests.last { it.method == "MESSAGE" }
+        val requested = infoOf(Multipart.parse(request.contentType, request.body))!!
+        assertEquals(carol, requested.calledPartyId)
+        assertNull(requested.service["replaces-header-value"])
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(requestUri = alice, callingUserId = bob, calledPartyId = carol,
+            service = mapOf("response-type" to "transfer-private-call-response", "transfer-call-outcome" to "success")).encode(), from = psi)
+        waitFor("left") { call.state == "released" }
+        assertTrue(lab.core.requests.any { it.method == "REFER" && it.headers["Refer-To"]?.endsWith(";method=BYE>") == true })
+        assertTrue(lab.core.requests.none { it.method == "BYE" && it.callId == d.callId })
+        waitFor("usable") { lab.service.preSession.usable }
+    }
+
+    /**
+     * Requesting side, the held call on demand and the session free: §11.1.8.2.3 2) a) the call to the target goes over
+     * the session (REFER), <transfer-announced-ind> in the entry's MCPTT-Info, as the Linux client; b) a
+     * <replaces-header-value> in the REFER's 2xx is the target's dialog. 2) e) cancelled: the call with the target is
+     * left (REFER "BYE"), the held call resumed.
+     */
+    @Test fun anAnnouncingCallGoesOverTheSession() = runBlocking {
+        val lab = start(referBody = { r -> if (r.headers["Refer-To"]?.startsWith("<cid:") == true) McpttInfo.CONTENT_TYPE to
+            McpttInfo(service = mapOf("replaces-header-value" to "cdlg;ctag2;ttag2")).encode().toByteArray() else null })
+            .also { runBlocking { it.service.preSession.establish() } }
+        onDemandCallFromBob(lab)
+        val withBob = lab.service.calls.value.single()
+        assertFalse(withBob.preEstablished)
+        val placing = async(Dispatchers.Default) { lab.service.services.announceTransfer(carol) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val (fields, body) = lastEntry(lab)
+        assertEquals("true", infoOf(body)?.service?.get("transfer-announced-ind"))
+        assertEquals("Auto", fields["Answer-Mode"])
+        sendControl(lab, connect(McpcSessionType.PRIVATE))
+        receiveControl()
+        val announcing = placing.await()
+        assertTrue(announcing.preEstablished)
+        assertTrue(withBob.held)
+        assertEquals("cdlg;ctag2;ttag2", announcing.transferReplaces)
+        assertEquals("cdlg;ctag2;ttag2", lab.service.services.state.value.announced?.replaces)
+        lab.service.services.cancelTransfer()
+        waitFor("left") { announcing.state == "released" }
+        assertFalse(withBob.held)
+        waitFor("usable") { lab.service.preSession.usable }
+        lab.service.hangup(withBob)
+    }
+
+    /**
+     * Transferred side: §11.1.8.2.2 5) with §11.1.1.2.2.1 8) b1), D) I): the call to the target, placed while the call
+     * with the requester (on demand) goes on, goes over the free session; its entry carries the Replaces made of the
+     * <replaces-header-value> (RFC 3891, the to-tag the target's) and the MCPTT-Info <call-transfer-ind>; the outcome is
+     * reported.
+     */
+    @Test fun aTransferredUsersCallWithReplacesGoesOverTheSession() = runBlocking {
+        val lab = established()
+        onDemandCallFromBob(lab)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(requestUri = alice, callingUserId = bob, calledPartyId = carol,
+            requestType = "transfer-private-call-request", service = mapOf("replaces-header-value" to "dlg9@srv;ctag;ttag")).encode(), from = psi)
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val (fields, body) = lastEntry(lab)
+        assertEquals("dlg9@srv;to-tag=ttag;from-tag=ctag", fields["Replaces"])
+        assertEquals("Auto", fields["Priv-Answer-Mode"])
+        assertEquals("true", infoOf(body)?.service?.get("call-transfer-ind"))
+        sendControl(lab, connect(McpcSessionType.PRIVATE))
+        receiveControl()
+        waitFor("reported") { lab.core.requests.any { it.method == "MESSAGE" &&
+            infoOf(Multipart.parse(it.contentType, it.body))?.service?.get("transfer-call-outcome") == "success" } }
+    }
+
+    /**
+     * Target side over the session: §11.1.1.2.2.2 with §6.2.3.1.1 7a) the call announcing a transfer offered by
+     * re-INVITE in the session's dialog is answered with the <replaces-header-value> naming that dialog (Call-ID, the
+     * function's from-tag, this client's tag), and §11.1.1.2.1.3 5A) so is a re-INVITE with <transfer-announced-ind>
+     * during the call, as the Linux client; RFC 3891: the transferred user's call whose Replaces names it takes the
+     * call's place without alerting, the call over the session is left by REFER "BYE" and the session stays.
+     */
+    @Test fun theTargetOverTheSessionNamesItsDialog() = runBlocking {
+        val lab = established()
+        val d = lab.service.preSession.dialog!!
+        val named = "${d.callId};core;${d.localTag}"
+        val announced = McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice, service = mapOf("transfer-announced-ind" to "true"))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()), Part(McpttInfo.CONTENT_TYPE, announced.encode().toByteArray())))
+        val ok = okAfterRinging(lab)
+        assertEquals(named, answerInfo(ok)?.service?.get("replaces-header-value"))
+        assertNotNull(Multipart.parse(ok.contentType, ok.body).firstOrNull { it.mediaType == "application/sdp" })
+        sendControl(lab, connect(McpcSessionType.PRIVATE, from = bob))
+        receiveControl()
+        val c = lab.service.calls.value.single()
+        waitFor("established") { c.state == "established" }
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "private", callingUserId = bob, service = mapOf("transfer-announced-ind" to "true")).encode().toByteArray())))
+        val reOk = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, reOk.status)
+        assertEquals(named, answerInfo(reOk)?.service?.get("replaces-header-value"))
+        onDemand(lab, "${d.callId};to-tag=${d.localTag};from-tag=core", McpttInfo(sessionType = "private", callingUserId = carol,
+            requestUri = alice, service = mapOf("call-transfer-ind" to "true")))
+        val replacing = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, replacing.status)
+        waitFor("left") { c.state == "released" }
+        assertTrue(lab.core.requests.any { it.method == "REFER" && it.headers["Refer-To"]?.endsWith(";method=BYE>") == true })
+        assertTrue(lab.core.requests.none { it.method == "BYE" && it.callId == d.callId })
+        assertEquals("established", lab.service.preSession.status.value!!.state)
+        assertEquals(carol, lab.service.calls.value.single { it.state == "established" }.peer)
     }
 
     @Test fun aModificationByTheFunctionTakesTheOfferedFloorPriority() = runBlocking {

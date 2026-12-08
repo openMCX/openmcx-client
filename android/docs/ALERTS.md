@@ -32,9 +32,10 @@ The Call tab has one **Emergency alert** section, after the calls and before the
 
   An ongoing notification per person goes with the banner.
 - **Emergency alert areas.** When the server says the phone entered an emergency alert area, the phone raises an
-  alert on MCPTT, MCData and MCVideo itself, on the selected group, unless the user's alert is already up, and says
-  so in a notification. No user request is needed (§12.1.1.6 1)a)ii), TS 24.281 §11.2.1.5 1)a)ii)). "Already up" is
-  the emergency state the phone's own alert set: an own alert the server only reports (one it kept across a restart
+  alert on MCPTT, MCData and MCVideo itself, on the selected group, unless the user is in the emergency state, and says
+  so in a notification. No user request is needed (§12.1.1.6 1)a)ii), TS 24.281 §11.2.1.5 1)a)ii)). For MCPTT that is
+  the emergency state of TS 24.379 annex G.1 (CONFORMANCE.md, "MCPTT priority state machines"): set by the phone's own
+  alert, even a refused one, or an emergency call, until cancelled. An own alert the server only reports (one it kept across a restart
   of the app) is shown and can be cancelled, but the notice still raises the alert. Leaving the area is notified too;
   the alert stays up until the user, or an authorised user, cancels it (§12.1.1.6 NOTE).
 - **Group geographic areas.** A notice of entering a group's geographic area affiliates the phone to the group it names
@@ -102,8 +103,9 @@ and S2 (38/38), then S14 again (17/17).
 | `alert-cancel-of <person>` | cancel someone's alert (e.g. `bob`) |
 | `alerts` | own alerts, received alerts per person, area notices (with the affiliation a group area notice made, and the time), the last result |
 | `location-position <lat> <lon>`, `location-position clear` | stand in for the phone's position (area tests) |
-| `group [group] emergency\|imminent`, `private <MCPTT ID> auto emergency` | an emergency or imminent peril call |
-| `priority emergency\|imminent on\|off` | raise or cancel the state of the call in progress |
+| `group [group] emergency\|imminent`, `private <MCPTT ID> auto emergency [alert]` | an emergency or imminent peril call; `alert` raises the user's alert with an emergency private call (§6.2.8.3.2 3)) |
+| `priority emergency\|imminent on\|off [alert]` | raise or cancel the state of the call in progress; `alert` cancels the user's own alert with the emergency |
+| `emergency-state-cancel [<group>] [alert]`, `imminent-state-cancel [<group>]` | cancel a group's in-progress emergency (§12.1.1.5) or imminent peril (§10.1.6.2.1) state with no call ongoing |
 
 ## Tests
 

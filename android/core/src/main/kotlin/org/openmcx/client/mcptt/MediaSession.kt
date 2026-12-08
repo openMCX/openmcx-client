@@ -141,20 +141,30 @@ class MediaSession(
      * the floor port is read, so that the messages that arrived before the 200 (OK) (held by the socket, step 2) are
      * received in its state.
      */
+    /**
+     * Start receiving the media of [remote], and its floor control; without floor control, speak at once unless
+     * [speakLater] (an answerer speaks once its answer is sent: [speakWithoutFloor]).
+     */
     fun start(remote: RemoteMedia, priority: Int? = remote.floorPriority, implicit: Boolean = false, grantedSsrc: Long? = null,
-              indicator: () -> Int = { FloorIndicator.NORMAL }) {
+              indicator: () -> Int = { FloorIndicator.NORMAL }, speakLater: Boolean = false) {
         this.remote = remote
         floor = FloorParticipant(scope, remote.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         if (!remote.floorControl) {
-            // No floor: speak at once, with the SSRC our SDP announced.
-            talking = scope.launch(Dispatchers.IO) { talk(remote, local.audioSsrc, null) }
+            if (!speakLater) speakWithoutFloor()
             return
         }
         jobs += scope.launch(Dispatchers.IO) {
             if (implicit) floor.startImplicit(grantedSsrc) else floor.start()
             if (!externalFloor) receiveFloor()
         }
+    }
+
+    /** A call without floor control: speak, with the SSRC our SDP announced (TS 24.379 §11.1.2). */
+    fun speakWithoutFloor() {
+        val r = remote ?: return
+        if (stopped || r.floorControl || talking != null) return
+        talking = scope.launch(Dispatchers.IO) { talk(r, local.audioSsrc, null) }
     }
 
     private suspend fun sendFloor(message: FloorMessage) {
@@ -179,7 +189,10 @@ class MediaSession(
         val buffer = ByteArray(1500)
         while (scope.isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.floor.receive(packet) } catch (e: Exception) { return }
+            // A floor socket handed over from a pre-established session (TS 24.379 §6.2.3.1.1 6)) keeps its read timeout
+            // (McpttPreSession.SOCKET_TIMEOUT_MS): a quiet floor channel is no reason to stop reading it.
+            try { ports.floor.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue }
+            catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("floor: packet failed authentication, dropped"); null } } ?: raw
             if (clear == null) continue

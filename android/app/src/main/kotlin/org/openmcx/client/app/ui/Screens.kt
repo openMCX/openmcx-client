@@ -201,6 +201,7 @@ object Tags {
     fun ambientLocal(target: String) = "ambient-local-$target"
     fun ambientStop(target: String) = "ambient-stop-$target"
     fun remoteGroup(target: String) = "remote-group-$target"
+    fun remoteSelect(target: String) = "remote-select-$target"
     fun transferTo(target: String) = "transfer-to-$target"
     fun forwardTo(target: String) = "forward-to-$target"
     const val TRANSFER = "transfer"
@@ -940,7 +941,7 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
         Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(when {
-                    call.ambientRole == "listening" -> "Ambient listening"
+                    call.ambientRole == "listening" -> call.terminating?.let { "Ambient listening: being terminated ($it)" } ?: "Ambient listening"
                     call.ambientRole == "listened-to" -> "Ambient listening: you are heard"
                     call.service == "transfer" -> "Transferred call"
                     call.service == "forwarding" -> "Forwarded call"
@@ -1257,6 +1258,9 @@ private fun CallOptions(target: String, enabled: Boolean, actions: UiActions, gr
             group?.let { g ->
                 DropdownMenuItem(text = { Text("Have them call ${g.short()}") }, modifier = Modifier.testTag(Tags.remoteGroup(target)),
                     onClick = { open = false; actions.remoteGroupCall(target, g) })
+                // §10.1.4.2.1: make the selected group theirs too.
+                DropdownMenuItem(text = { Text("Make ${g.short()} their selected group") }, modifier = Modifier.testTag(Tags.remoteSelect(target)),
+                    onClick = { open = false; actions.remoteSelectGroup(target, g) })
             }
         }
     }

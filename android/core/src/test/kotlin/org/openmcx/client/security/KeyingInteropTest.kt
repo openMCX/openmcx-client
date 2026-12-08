@@ -114,6 +114,40 @@ class KeyingInteropTest {
         assertEquals(csk.properties, opened.properties)
     }
 
+    /**
+     * TS 33.180 clauses 5.8 and 9.2.1.4: a CSK key download from the participating function opens with the user's key
+     * material and is taken as a CSK while it may be used; a PCK, a CSK past its Expiry time or a revoked one is not.
+     */
+    @Test fun cskKeyDownloadIsACskInUse() {
+        val user = keys("alice", "sip:alice.mcvideo@mcx.test")
+        val function = keys("bob", "sip:bob.mcvideo@mcx.test")
+        val unix = now - Mikey.NTP_EPOCH
+        val csk = Mikey.newKey(2, now, KeyProperties(2, 1, unix, unix + 240))
+        val opened = Mikey.open(kms, user, function.uri, Mikey.create(kms, function, user.uri, csk, profile), now, profile)
+        assertArrayEquals(csk.key, opened.key)
+        assertEquals(csk.csbId, opened.csbId)
+        KeyUse.requireCsk(opened, unix)
+        assertTrue(runCatching { KeyUse.requireCsk(opened, unix + 240) }.exceptionOrNull() is KeyError)
+        assertTrue(runCatching { KeyUse.requireCsk(Mikey.newKey(1, now), unix) }.exceptionOrNull() is KeyError)
+        val revoked = Mikey.newKey(2, now, KeyProperties(2, 0, unix, unix + 240))
+        assertTrue(runCatching { KeyUse.requireCsk(revoked, unix) }.exceptionOrNull() is KeyError)
+        KeyUse.requireCsk(Mikey.newKey(2, now), unix) // no key parameters: no Expiry time
+    }
+
+    /**
+     * TS 33.180 annex E.6.10 and clause 9.2.1.4: a new CSK expires at the end of the identity key period; one that
+     * renews a CSK before its Expiry time (the end of the current period) outlives it, to the end of the next period.
+     */
+    @Test fun renewedCskOutlivesTheOneItReplaces() {
+        val period = 120L
+        val offset = 0L
+        val end = 1_800_000_000L - (1_800_000_000L + Mikey.NTP_EPOCH) % period + period // a period end, Unix seconds
+        assertEquals(end, KeyUse.cskExpiry(0, period, offset, end))
+        assertEquals(end + period, KeyUse.cskExpiry(end, period, offset, end))
+        assertEquals(end + 2 * period, KeyUse.cskExpiry(end + period, period, offset, end + period))
+        assertEquals(end + period, KeyUse.cskExpiry(end - 1, period, offset, end + period)) // never before the identity's
+    }
+
     /** A GMK from alice to the GMS identity, as a GKTP document: tools feed it to mcx-keytool gktp-open (the reverse check). */
     @Test fun writesAMessageForTheServerToOpen() {
         val alice = keys("alice", "sip:alice.mcvideo@mcx.test")

@@ -35,8 +35,18 @@ data class UserProfile(
      * <entry> of <FunctionalAliasList> in the <anyExt> of <OnNetwork>.
      */
     val functionalAliases: List<String> = emptyList(),
+    /**
+     * §8.3.2.1 item 10 g i): the <uri-entry> of each <entry> of <RemoteGroupSelectionURIList> in the <anyExt> of
+     * <OnNetwork>, the users whose selected group this user may change (TS 24.379 §10.1.4.2.1 step 1).
+     */
+    val remoteSelectionTargets: List<String> = emptyList(),
     /** §8.3.2.1 item 8 e) v): the <Priority> of <MCPTT-group-call> in <Common>, the user's group call priority. */
     val groupCallPriority: Int? = null,
+    /**
+     * §8.3.2.1 item 8 e) iv): <EmergencyAlert> of <MCPTT-group-call>: its <entry>'s "entry-info" ("DedicatedGroup",
+     * "UseCurrentlySelectedGroup") and <uri-entry>, the group of an emergency alert (TS 24.379 §12.1.1.1 4) a)).
+     */
+    val emergencyAlertEntry: Pair<String, String?>? = null,
     /**
      * TS 24.484 §8.3.2.1 item 10 with TS 24.379 §9A.2.1.4, §9.2.1.7.2 and §9.2.1.2: the location criteria of the
      * functional aliases, the affiliation rules of the <MCPTTGroupInfo> entries and the manual de-affiliation locks
@@ -74,8 +84,12 @@ data class UserProfile(
                     .flatMap { it.kids("PrivateCallURI") }.mapNotNull { it.uriEntry() },
                 functionalAliases = root.kids("OnNetwork").flatMap { it.kids("anyExt") }.flatMap { it.kids("FunctionalAliasList") }
                     .flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() },
+                remoteSelectionTargets = root.kids("OnNetwork").flatMap { it.kids("anyExt") }.flatMap { it.kids("RemoteGroupSelectionURIList") }
+                    .flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() }.distinct(),
                 groupCallPriority = common.flatMap { it.kids("MCPTT-group-call") }.firstNotNullOfOrNull { it.kid("Priority") }
                     ?.text()?.trim()?.toIntOrNull(),
+                emergencyAlertEntry = common.flatMap { it.kids("MCPTT-group-call") }.flatMap { it.kids("EmergencyAlert") }
+                    .flatMap { it.kids("entry") }.firstOrNull()?.let { it.getAttribute("entry-info").trim() to it.uriEntry() },
             ).let { profile ->
                 runCatching { ProfileRules.parse(text) }
                     .fold({ profile.copy(locationRules = it) }, { profile.copy(locationRulesError = it.message) })
@@ -163,6 +177,16 @@ data class GroupDocument(val uri: String, val members: List<String>, val service
  * 0 to 15). MCData's are in the `<anyExt>` of `<on-network>` (§10.4.2.1 item 4).
  */
 object ServiceConfig {
+    /**
+     * TS 24.379 §17.2.2.1.1 p1, §17.2.2.2.1 p1 (TS 24.484 §8.4.2.1): <on-network>/<anyExt>/<adhoc-group-call>/
+     * <allow-adhoc-group-call-support> "true" in the service configuration [text]: ad hoc group calls are allowed.
+     */
+    fun adhocSupport(text: String): Boolean = runCatching {
+        Xml.parse(text).descendants("adhoc-group-call").any { call ->
+            call.descendants("allow-adhoc-group-call-support").any { it.text().let { v -> v == "true" || v == "1" } }
+        }
+    }.getOrDefault(false)
+
     private val levels = mapOf("emergency" to "emergency-resource-priority",
         "imminent" to "imminent-peril-resource-priority", "normal" to "normal-resource-priority")
 

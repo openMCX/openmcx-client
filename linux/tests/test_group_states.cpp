@@ -1335,6 +1335,95 @@ void test_adhoc_terminating_security() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 7.3.4: "The security context for a broadcast group communication is established similar to that
+// of a secure group communication where the GMK associated to the broadcast group shall be converted into the SRTP
+// Master Key/Salt per clause 7.4.2" (clause 7.3.5 the same for the group-broadcast group); TS 24.481 clause
+// 6.3.13.2.1: the GMK comes through a subscription to the group's <GKTPs>. A broadcast hierarchy call (TS 23.379 clause
+// 10.6.2.5.2) reaches alice through her selected group (<associated-group-id>) on a broadcast group whose GMK she does
+// not hold: the invitation has a 183 (Session Progress) while that group's GMK is subscribed to, and alice stays busy;
+// a refused subscription, or no key by the deadline, refuses the call with 488 (Not Acceptable Here). The key-installed
+// path needs a GMS and a KMS: the protected broadcast lab (tests/integration/protected_broadcast_scenario.py).
+void test_broadcast_hierarchy_key_wait() {
+  const std::string everyone = "sip:everyone@mcx.test";
+  // A key management client that is never provisioned (no KMS in the harness): the GMK never arrives.
+  const mcx::Json security{
+      {"kms_uri", "https://kms.mcx.test"},
+      {"key_parameter_profile",
+       {{"message_type", 10}, {"algorithm", 1}, {"key_parameters_iei", 121}, {"encrypted_payload_iei", 120}}}};
+  auto c = ready_client(true);
+  c->cfg_["gms"]["subscription_psi"] = "sip:gms@mcx.test";
+  c->keys_ = std::make_unique<mcx::KeyClient>(c->kms_http_, security, alice);
+  const auto invite = [&](const std::string &dialog) {
+    auto info = group_info();
+    info.broadcast = true;
+    info.calling_group = everyone;
+    info.associated_group = operations;
+    auto m = server_request(*c, "INVITE", info, dialog);
+    m.remote_media = server_media(*c);
+    m.remote_media->protected_media = true;
+    return c->incoming(m);
+  };
+  const auto key_subscription = [&]() -> const mcx::fake_sip::Sent * {
+    for (auto it = mcx::fake_sip::sent().rbegin(); it != mcx::fake_sip::sent().rend(); ++it)
+      if (it->method == "SUBSCRIBE" && it->event == "xcap-diff" && it->body.find(everyone) != std::string::npos)
+        return &*it;
+    return nullptr;
+  };
+  const auto answered = [](const std::string &dialog) {
+    const auto *sent = mcx::fake_sip::last("ANSWER");
+    return sent && sent->dialog == dialog ? sent->response.status_code : 0;
+  };
+
+  auto r = invite("fake-dialog-bc1");
+  check(r.status_code == 183 && r.deferred && !r.local_media,
+        "TS 33.180 7.3.4: the hierarchy call waits for the broadcast group's GMK (183, answered later)");
+  check(key_subscription() != nullptr && c->broadcast_key_groups_.contains(everyone),
+        "TS 24.481 6.3.13.2.1: the broadcast group's <GKTPs> subscribed to on the invitation");
+  check(c->dialog_ == "fake-dialog-bc1" && c->status_.value("call_state", "") == "awaiting_key",
+        "the client waits in the invitation's dialog");
+  check(invite("fake-dialog-other").status_code == 486, "another invitation meanwhile finds the client busy");
+  // The GMS does not give this user the group's GMK: the call is refused, the key asked for again only when called.
+  const auto *subscription = key_subscription();
+  auto handler = subscription->handler;
+  handler(harness::response(403));
+  drain(*c);
+  check(answered("fake-dialog-bc1") == 488, "TS 33.180 7.3.4: without the broadcast group's GMK the call gets 488");
+  check(c->dialog_.empty() && !c->call_key_wait_ && !c->broadcast_key_groups_.contains(everyone),
+        "the refused key leaves no call and no wanted key behind");
+
+  // Again: subscribed anew; past the deadline without a key, refused.
+  const auto before = mcx::fake_sip::count("SUBSCRIBE");
+  check(invite("fake-dialog-bc2").status_code == 183 && mcx::fake_sip::count("SUBSCRIBE") == before + 1,
+        "the next invitation asks for the GMK again");
+  c->call_key_wait_->deadline_ms = 0;
+  c->call_key_wait_done({}, false);
+  check(answered("fake-dialog-bc2") == 488 && c->dialog_.empty(), "no GMK by the deadline: 488");
+  check(c->broadcast_key_groups_.contains(everyone), "the granted subscription is kept for later calls");
+
+  // A third invitation, cancelled while it waits: nothing is answered for it.
+  check(invite("fake-dialog-bc3").status_code == 183 && mcx::fake_sip::count("SUBSCRIBE") == before + 1,
+        "a later invitation waits on the subscription in place");
+  c->call_state("fake-dialog-bc3", SipCallState::disconnected, 487);
+  const auto answers = mcx::fake_sip::count("ANSWER");
+  c->call_key_wait_done(everyone, true);
+  check(!c->call_key_wait_ && c->dialog_.empty() && mcx::fake_sip::count("ANSWER") == answers,
+        "an invitation ended while waiting is not answered");
+
+  // Not through the selected group (no <associated-group-id>): refused at once, as before.
+  {
+    auto other = ready_client(true);
+    other->keys_ = std::make_unique<mcx::KeyClient>(other->kms_http_, security, alice);
+    auto info = group_info();
+    info.broadcast = true;
+    info.calling_group = everyone;
+    auto m = server_request(*other, "INVITE", info, "fake-dialog-bc4");
+    m.remote_media = server_media(*other);
+    m.remote_media->protected_media = true;
+    check(other->incoming(m).status_code == 488, "a broadcast call not reaching the client's group is still refused");
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 17.2.2.2.2: "Upon receiving a SIP re-INVITE request within a pre-established Session without an
 // associated MCPTT session [...], the MCPTT client shall follow the procedures as specified in clause 17.2.2.1.2";
 // clause 17.2.2.1.2: "1) may reject the SIP INVITE request if [...] c) any other reason outside the scope of this
@@ -1771,30 +1860,111 @@ void test_adhoc_rejoin_end_to_end_security() {
 // with SIP 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict
 // the reason for failure". The client busy in a chat group call refuses an ad hoc invitation: 486 with warning 103.
 void test_adhoc_busy_rejection() {
-  auto c = ready_client();
-  in_group_call(*c, "chat");
-  McpttInfo info;
-  info.session_type = "adhoc";
-  info.request_uri = alice;
-  info.calling_user = bob;
-  info.calling_group = "sip:adhoc-1@mcx.test";
-  auto m = server_request(*c, "INVITE", info, "adhoc-invite");
-  m.remote_media = server_media(*c);
-  const auto r = c->incoming(m);
-  const auto warning = std::string(mcx::get_header(r.headers, "Warning"));
-  check(r.status_code >= 400 && (r.status_code == 480 ? warning.empty() : warning.find("\"103 ") != std::string::npos),
-        "TS 24.379 17.2.2.1.2 p3 1)a), 2): the ad hoc invitation refused while busy carries a clause 4.4.2 warning "
-        "text (or is a 480 without one)");
-  check(c->dialog_ == "fake-dialog-in" && c->call_type_ == "chat", "17.2.2.1.2 2): the chat call goes on");
+  for (const bool restricted : {false, true}) {
+    auto c = ready_client();
+    if (restricted) {
+      c->profile_loaded_ = true;
+      c->profile_actions_.insert("allow-failure-restriction");
+    }
+    in_group_call(*c, "chat");
+    McpttInfo info;
+    info.session_type = "adhoc";
+    info.request_uri = alice;
+    info.calling_user = bob;
+    info.calling_group = "sip:adhoc-1@mcx.test";
+    auto m = server_request(*c, "INVITE", info, "adhoc-invite");
+    m.remote_media = server_media(*c);
+    const auto r = c->incoming(m);
+    const auto warning = std::string(mcx::get_header(r.headers, "Warning"));
+    if (restricted)
+      check(r.status_code == 480 && warning.empty(),
+            "TS 24.379 17.2.2.1.2 p3 2): <allow-failure-restriction>: the ad hoc invitation refused while busy is a "
+            "480 without a warning text");
+    else
+      check(r.status_code == 486 && warning.find("\"103 ") != std::string::npos,
+            "TS 24.379 17.2.2.1.2 p3 1)a), 2): the ad hoc invitation refused while busy carries a clause 4.4.2 "
+            "warning text");
+    check(c->dialog_ == "fake-dialog-in" && c->call_type_ == "chat", "17.2.2.1.2 2): the chat call goes on");
+  }
 }
 
 } // namespace
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.3.3.3 (the acknowledged group call, the controlling function's side of what the client receives):
+// step 1 a) ii): the SIP 200 (OK) to the group call request carries "the warning text set to "111 group call proceeded
+// without all required group members""; then, "Upon receiving a SIP ACK", a SIP INFO request with "the Info-Package
+// header field set to g.3gpp.mcptt-info" and "a <non-acknowledged-user> element containing the MCPTT ID of each of the
+// invited members that have not sent a SIP 200 (OK) response". The client shows both (status "acknowledged_call") and
+// answers the INFO 200 (OK); the group's priority state is not touched. Step 2 a): the SIP 480 with warning 112 is the
+// call's failure. A call answered without warning 111 shows nothing.
+void test_acknowledged_group_call() {
+  const std::string carol = "sip:carol.mcptt@mcx.test";
+  auto c = ready_client();
+  c->group_call_command("call");
+  auto dialog = c->dialog_;
+  check(c->status_["acknowledged_call"].is_null(), "6.3.3.3: nothing shown before the answer");
+  harness::answer_last("INVITE", harness::response(200, {{"Warning", "399 mcx.test \"111 group call proceeded without "
+                                                                     "all required group members\""}}));
+  c->call_state(dialog, SipCallState::confirmed, 200);
+  drain(*c);
+  check(c->status_["acknowledged_call"].value("proceeded_without_required", false),
+        "TS 24.379 6.3.3.3 1)a)ii): the 2xx with warning 111 is shown: the call went ahead without required members");
+  check(c->status_["acknowledged_call"]["non_acknowledged_users"].empty(), "6.3.3.3: no list before the SIP INFO request");
+  check(!c->dialog_.empty() && c->status_["last_call_failure"].is_null(), "6.3.3.3 1): the call is established");
+  McpttInfo info;
+  info.request_uri = alice;
+  info.calling_group = operations;
+  info.non_acknowledged_users = {bob, carol};
+  auto notice = server_request(*c, "INFO", info, dialog);
+  notice.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  const auto corrections = c->status_.value("priority_corrections_received", 0u);
+  check(c->incoming_clear(notice).status_code == 200, "TS 24.379 6.3.3.3: the SIP INFO request is answered 200 (OK)");
+  check(c->status_["acknowledged_call"]["non_acknowledged_users"] == mcx::Json::array({bob, carol}),
+        "TS 24.379 6.3.3.3, annex F.1.3 n): the <non-acknowledged-user> MCPTT IDs are shown");
+  check(c->status_["acknowledged_call"].value("proceeded_without_required", false), "6.3.3.3: the warning stays shown");
+  check(!c->emergency_ && !c->imminent_ && c->status_.value("priority_corrections_received", 0u) == corrections,
+        "6.3.3.3: the list is no priority notice: the group's state is unchanged");
+  // Not in the call's dialog, or without the info package: refused as any other INFO (clause 6.2.8.1.13).
+  auto elsewhere = server_request(*c, "INFO", info, "another-dialog");
+  elsewhere.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  check(c->incoming_clear(elsewhere).status_code == 403, "6.3.3.3: a list outside the call's dialog is refused");
+  check(c->incoming_clear(server_request(*c, "INFO", info, dialog)).status_code == 403,
+        "6.3.3.3: a list without the Info-Package g.3gpp.mcptt-info is refused");
+  // For another user: refused.
+  info.request_uri = bob;
+  auto other = server_request(*c, "INFO", info, dialog);
+  other.headers.push_back({"Info-Package", "g.3gpp.mcptt-info"});
+  check(c->incoming_clear(other).status_code == 403, "6.3.3.3: a list addressed to another user is refused");
+
+  // A call every required member acknowledged: no warning, nothing shown; the former call's list is gone.
+  auto d = ready_client();
+  d->status_["acknowledged_call"] = {{"proceeded_without_required", true}};
+  d->group_call_command("call");
+  dialog = d->dialog_;
+  harness::answer_last("INVITE", harness::response(200));
+  d->call_state(dialog, SipCallState::confirmed, 200);
+  check(d->status_["acknowledged_call"].is_null(), "6.3.3.3: a 2xx without warning 111 shows nothing");
+
+  // Step 2 a): abandoned.
+  auto e = ready_client();
+  e->group_call_command("call");
+  harness::answer_last(
+      "INVITE", harness::response(480, {{"Warning", "399 mcx.test \"112 group call abandoned due to required group "
+                                                    "members not part of the group session\""}}));
+  drain(*e);
+  check(e->status_["last_call_failure"].value("status", 0) == 480 &&
+            e->status_["last_call_failure"].value("warning", "").find("\"112 group call abandoned") != std::string::npos,
+        "TS 24.379 6.3.3.3 2)a): the SIP 480 with warning 112 is the call's failure, shown with its warning");
+  check(e->status_["acknowledged_call"].is_null(), "6.3.3.3 2): an abandoned call went ahead with nobody");
+}
 
 int main() {
   test_prearranged_invite_priority();
   test_floor_taken_preemptive_pending();
   test_media_rendering_per_burst();
   test_temporary_group_media_key();
+  test_acknowledged_group_call();
   test_chat_invite_priority();
   test_group_media_plane_interaction();
   test_prearranged_reinvite_priority();
@@ -1816,6 +1986,7 @@ int main() {
   test_adhoc_pre_session_release();
   test_adhoc_terminating_priority();
   test_adhoc_terminating_security();
+  test_broadcast_hierarchy_key_wait();
   test_adhoc_pre_session_offer();
   test_pre_session_modification();
   test_pre_session_release();

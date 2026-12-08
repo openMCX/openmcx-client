@@ -20,9 +20,9 @@ class FunctionalAliasTest {
         // TS 24.379 §9A.2.1.2 step 6, syntax of §9A.3.1.2.
         val xml = FunctionalAliasPidf.request("sip:alice.mcptt@mcx.test", "urn:uuid:1", listOf(dispatcher), takeOver = true, publishId = "p1")
         assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" " +
-            "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:alice.mcptt@mcx.test\"><fa:p-id-fa>p1</fa:p-id-fa>" +
+            "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:alice.mcptt@mcx.test\">" +
             "<tuple id=\"urn:uuid:1\"><status><fa:functionalAlias functionalAliasID=\"$dispatcher\"/><fa:take-over>true</fa:take-over>" +
-            "</status></tuple></presence>", xml)
+            "</status></tuple><fa:p-id-fa>p1</fa:p-id-fa></presence>", xml)
         assertTrue("<fa:take-over>" !in FunctionalAliasPidf.request("sip:a@x", "c", listOf(dispatcher), takeOver = false))
     }
 
@@ -217,9 +217,13 @@ class FunctionalAliasTest {
             "<mcdataURI>$dispatcher</mcdataURI></functional-alias-URI></anyExt>"))
         assertEquals(true, McdataInfo.parse(sds).callToFunctionalAlias)
         assertEquals(dispatcher, McdataInfo.parse(sds).functionalAlias)
-        // TS 24.281 §20.2.1.3 step 2: <req-type> in <anyExt>; the aliases of a call.
+        // TS 24.281 §20.2.1.3 step 2: <req-type> in <anyExt>, of contentType (annex F.1.2); read in either form.
         val video = McvideoInfo(requestUri = "sip:a.mcvideo@x", reqType = "functional-alias-status-determination").encode()
-        assertTrue(video.contains("<anyExt><req-type>functional-alias-status-determination</req-type></anyExt>"))
+        assertTrue(video.contains("<anyExt><req-type type=\"Normal\"><mcvideoString>functional-alias-status-determination</mcvideoString></req-type></anyExt>"))
+        assertEquals("functional-alias-status-determination", McvideoInfo.parse(video).reqType)
+        assertEquals("functional-alias-status-determination",
+            McvideoInfo.parse(video.replace("<req-type type=\"Normal\"><mcvideoString>functional-alias-status-determination</mcvideoString></req-type>",
+                "<req-type>functional-alias-status-determination</req-type>")).reqType)
         val call = McvideoInfo.parse(McvideoInfo(sessionType = "private", functionalAlias = dispatcher, calledFunctionalAlias = "sip:b@x",
             callToFunctionalAlias = true).encode())
         assertEquals(dispatcher, call.functionalAlias)

@@ -124,4 +124,19 @@ class McpttSdpTest {
         assertEquals(id1, id2)
         assertEquals(v1 + 1, v2)
     }
+
+    /**
+     * RFC 3264 §6.1 (TS 24.379 §11.1.1.2.1.3 step 5): the answer mirrors a hold's "sendonly" as "recvonly", "recvonly" as
+     * "sendonly" and keeps "inactive"; a "sendrecv" offer gets the client's own direction (an ambient listening call's).
+     */
+    @Test fun answerMirrorsTheOfferedDirection() {
+        val server = LocalMedia("10.0.0.1", 4000, 4002, 777)
+        fun answered(offered: String, own: LocalMedia = local) =
+            McpttSdp.remote(McpttSdp.answer(McpttSdp.remote(McpttSdp.offer(server.copy(direction = offered))), own)).direction
+        assertEquals("recvonly", answered("sendonly"))
+        assertEquals("sendonly", answered("recvonly"))
+        assertEquals("inactive", answered("inactive"))
+        assertEquals("sendrecv", answered("sendrecv"))
+        assertEquals("recvonly", answered("sendrecv", local.copy(direction = "recvonly")))
+    }
 }

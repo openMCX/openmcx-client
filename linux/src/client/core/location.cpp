@@ -247,6 +247,7 @@ void Client::location_position_command(std::istringstream &in, std::uint64_t now
   location_.position(point, now);
   mcdata_location_.position(point, now);
   mcvideo_location_.position(point, now);
+  seal_reporter_.position(point, now);
   mcvideo_alias_location(point);
   mcvideo_location_rules(point);
   mcptt_location_rules(point);
@@ -274,6 +275,7 @@ void Client::location_radio_command(std::istringstream &in, std::uint64_t now) {
   location_.radio(names.at(dimension), value, now);
   mcdata_location_.radio(names.at(dimension), value, now);
   mcvideo_location_.radio(names.at(dimension), value, now);
+  seal_reporter_.radio(names.at(dimension), value, now);
 }
 
 //------------------------------------------------------------------------------
@@ -341,6 +343,7 @@ void Client::location_tick(std::uint64_t now) {
       location_.position(point, now);
       mcdata_location_.position(point, now);
       mcvideo_location_.position(point, now);
+      seal_reporter_.position(point, now);
       mcvideo_alias_location(point);
       mcvideo_location_rules(point);
       mcptt_location_rules(point);

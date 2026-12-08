@@ -183,6 +183,9 @@ class Notifications(private val context: Context) {
             org.openmcx.client.mcptt.PrivateServiceRules.REMOTE_GROUP -> "$who asked this phone to call the group $target"
             org.openmcx.client.mcptt.PrivateServiceRules.TRANSFER -> "$who transfers you to $target"
             org.openmcx.client.mcptt.PrivateServiceRules.FORWARD -> "Your call is forwarded to $target"
+            // TS 24.379 §10.1.4.2.2 step 4: the outcome of the change another user asked for.
+            org.openmcx.client.mcptt.PrivateServiceRules.GROUP_SELECTION ->
+                if (record.outcome == "success") "$who made $target your selected group" else "$who could not make $target your selected group"
             else -> "${record.type.substringBefore("-response").replace('-', ' ')}${target?.let { " ($it)" } ?: ""}: ${record.outcome ?: "done"}"
         }
         val notification = NotificationCompat.Builder(context, MESSAGES)

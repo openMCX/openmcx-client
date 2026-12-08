@@ -94,6 +94,16 @@ UNITS = [
     # The reg event package, implicit floor, service settings, monitoring, group dynamic data and ad hoc criteria.
     unit("registration", ["mcptt", "mcdata", "default"], ["--monitor-group"], keys("S", 1, (20, 22), 24, 28),
          also=["S1"]),
+    # The service authorisation by REGISTER (TS 24.379, TS 24.281 and TS 24.282 clause 7.2.1; the SIP core's third-party
+    # REGISTER, clause 7.3.2): the fixture's --register-auth sets mcptt.authorise_by_register for every client. The
+    # calls and the SDS run again on services authorised that way.
+    unit("register-auth", ["mcptt", "mcdata", "mcvideo"], ["--mcvideo", "--monitor-group", "--fixture-arg=--register-auth"],
+         ["S1", "S93", "S2", "S4", "S6", "V6"], also=["S1", "S2", "S4", "S6", "V6"]),
+    # The same under XML confidentiality and integrity protection: the info body of each REGISTER encrypted and signed
+    # under the service's CSK, uploaded in that REGISTER (TS 24.379 clause 7.2.1 with protection, TS 33.180 clause 9.2.1.3).
+    unit("register-auth-prot", ["mcptt", "mcdata", "mcvideo"],
+         ["--mcvideo", "--monitor-group", "--protected", "--xml-protection", "--integrity-protection",
+          "--fixture-arg=--register-auth"], ["S1", "S93", "S4", "S6"], also=["S1", "S93", "S4", "S6"]),
     # Negotiated-mode remote affiliation (TS 24.379 clause 9.2.1.4) needs the fixture's rights; with them S23 has
     # 17 checks (12 without). S19's third-party deregistration runs here too.
     unit("remote-affiliation", ["mcptt", "mcvideo", "affiliation"],
@@ -106,25 +116,46 @@ UNITS = [
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85).
     unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85),
          also=["S1"]),
-    # Emergency calls, first-to-answer, chat, broadcast and floor priority.
+    # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
+    # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
+    # scenarios are homed in pre-established.
+    unit("pre-established-split", ["mcptt", "pre-established", "split"], PM + ["--fixture-arg=--split"],
+         ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
+    # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],
-         keys("S", 1, 16, (25, 27), 29), also=["S1"]),
+         keys("S", 1, 16, (25, 27), 29, 88), also=["S1"]),
     # Regroups and temporary groups. The regroup fixture affiliates nobody to operations, so S1 and S18 fail here by
     # design: no S1, and S18 is in floor-queue.
     unit("regroup", ["mcptt", "regroup"], ["--regroup", "--floor-queue"], ["S30", "S31"]),
+    # A protected regroup call (TS 33.180 §7.3.11): keyed with the preconfigured group's GMK, the speech decrypted.
+    unit("regroup-protected", ["mcptt"], ["--regroup", "--floor-queue", "--protected"], ["S30"],
+         also=["S30"]),
     unit("floor-queue", ["mcptt"], ["--floor-queue"], ["S1", "S18"], also=["S1"]),
     # Location, location-based functional aliases, rules based affiliation, areas, SEAL location, and the MCVideo
     # signalling scenarios (V1-V4; V6, homed in remote-affiliation, as in every regression).
     unit("location", ["mcptt", "mcdata", "mcvideo", "location"], LOCATION,
          ["S1"] + keys("V", (1, 4), 6) + keys("S", 13, 14, 17, (40, 45)), also=["S1", "V6"]),
-    # Private call services: ambient listening, call-back, remote calls, transfer, forwarding.
-    unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority"],
-         keys("S", 1, (32, 39)), also=["S1"]),
+    # Private call services: ambient listening, call-back, remote calls, transfer, forwarding; the out-of-call imminent
+    # peril state cancel (S86: client-c must lack <allow-cancel-imminent-peril>, which --chat grants it), the
+    # emergency alert of an emergency private call (S87), and the announced transfer to a user already in a call (S90)
+    # and over MCPTT pre-established sessions (S91: --pre-established).
+    unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority", "--pre-established"],
+         keys("S", 1, (32, 39), 86, 87, 90, 91), also=["S1"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
     # the clear scenarios run again under protection.
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
          keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
+    # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
+    # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
+    # the client's own renewal before the Expiry time (integrity protection only) replaces the CSK, and a new CSK with
+    # each renewed service authorisation (TS 24.379 clause 7.2.2 step 3).
+    unit("csk-renewal", ["mcptt", "csk"],
+         ["--protected", "--xml-protection", "--mcvideo", "--fixture-arg=--kms-key-period=120"], ["S1", "S92"],
+         also=["S1"]),
+    unit("csk-renewal-integrity", ["mcptt", "csk"],
+         ["--protected", "--integrity-protection", "--mcvideo", "--fixture-arg=--kms-key-period=120"], ["S1", "S92"],
+         also=["S1", "S92"]),
 ]
 
 EXCLUDED = {

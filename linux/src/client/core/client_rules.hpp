@@ -7,16 +7,18 @@
 // Warning header field, when a refused refresh token is dropped, the scope of the authentication request, the percent-decoding of an XCAP selector, the
 // escaped text of a control command, the groups of an MCPTT user profile, and the retry delay of a refused initial service authorisation, the
 // implicit floor request word of a call command, the SDP answer parameters kept, the GMK of a call's group, the end of an MCData PCK context and
-// the floor control streams of a call that go on under a new CSK, the reg event timing and contact rules, and the
-// MCData-Info and SDP parts of a pre-established session (TS 24.282 clause 18.3).
+// the floor control streams of a call that go on under a new CSK, the reg event timing and contact rules, the
+// MCData-Info and SDP parts of a pre-established session (TS 24.282 clause 18.3), and the SelectionCriteria of a
+// message store search and the query of a folder's content (TS 24.282 clauses 21.2.2.1 and 21.2.18.1).
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19),
 // TS 33.180 V19.4.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19), TS 24.229 V19.7.0 (Rel-19), RFC 3261, RFC 3680, RFC 3903,
-// RFC 3986, RFC 6749, RFC 8445, RFC 8839, RFC 6544.
+// RFC 3986, RFC 6749, RFC 8445, RFC 8839, RFC 6544, OMA-TS-REST_NetAPI_NMS-V1_0-20190528-C.
 
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -103,6 +105,24 @@ inline constexpr std::uint64_t default_token_renewal_retry_ms = 30000;
 constexpr std::int64_t token_renewal_delay_s(std::int64_t left, std::int64_t lead_s = default_token_renewal_lead_s,
                                              std::int64_t halfway_below_s = default_token_renewal_halfway_below_s) {
   return std::max<std::int64_t>(left < halfway_below_s ? left / 2 : left - lead_s, 0);
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: how long before its
+// Expiry time a CSK the server has not renewed is replaced by the client (csk_renewal_margin_s, at most a quarter of
+// the key period; OpenMCX's choice, no specification gives a value): shorter than the server's lead
+// (security.csk_renewal_lead_s, at most half the key period), so that the server's key download comes first. And how
+// long the client waits before it tries again when the new CSK could not be made (the KMS unreachable, for example).
+inline constexpr std::int64_t csk_renewal_margin_s = 30;
+inline constexpr std::int64_t csk_renewal_retry_s = 30;
+
+//------------------------------------------------------------------------------
+// Whether a CSK with the Expiry time expiry_unix (0: "the key shall not expire", annex E.6.10) is due for the client's
+// renewal at now_unix: within csk_renewal_margin_s, at most a quarter of key_period_s, of it, or past it.
+constexpr bool csk_renewal_due(std::uint64_t expiry_unix, std::int64_t now_unix, std::uint64_t key_period_s) {
+  if (expiry_unix == 0) return false;
+  const auto margin = std::min<std::int64_t>(csk_renewal_margin_s, static_cast<std::int64_t>(key_period_s / 4));
+  return now_unix + margin >= static_cast<std::int64_t>(expiry_unix);
 }
 
 //------------------------------------------------------------------------------
@@ -399,6 +419,20 @@ struct RtpReceiveWindow {
     return behind < size && !((kept >> behind) & 1U);
   }
 
+  // A copy: within the window behind the highest kept (or the highest itself), and kept already.
+  [[nodiscard]] bool copy(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
+    if (ssrc != packet_ssrc || rtp_sequence_newer(sequence, highest)) return false;
+    const auto behind = static_cast<std::uint16_t>(highest - sequence);
+    return behind < size && ((kept >> behind) & 1U);
+  }
+
+  // A late one: within the window behind the highest kept, and not kept (a newer one was kept before it came).
+  [[nodiscard]] bool late(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
+    if (ssrc != packet_ssrc || rtp_sequence_newer(sequence, highest)) return false;
+    const auto behind = static_cast<std::uint16_t>(highest - sequence);
+    return behind < size && !((kept >> behind) & 1U);
+  }
+
   // How far a fresh sequence number is ahead of the highest kept (1: the next one), 0 when it is not ahead.
   [[nodiscard]] std::uint16_t ahead(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
     if (ssrc != packet_ssrc || !rtp_sequence_newer(sequence, highest)) return 0;
@@ -418,6 +452,41 @@ struct RtpReceiveWindow {
     }
   }
 };
+
+//------------------------------------------------------------------------------
+// Loss concealment of received speech (OpenMCX, media.reorder_ms; RFC 3550 section 6.4.1 counts a packet lost by the
+// gap in the sequence numbers): how many 20 ms frames were lost between the last packet decoded of an SSRC and the
+// next one, to be replaced by silence so that the speech keeps its timing. Nothing when the packets follow each
+// other, when the gap is longer than [limit] frames, or when the RTP timestamps (RFC 3550 section 5.1: the sampling
+// instant, 320 units of the 16 kHz clock for each 20 ms frame, RFC 4867 section 4.1) do not advance by one frame for
+// each sequence number: then the missing packets were not each one frame of this speech. The time of arrival does
+// not count: a network or a sender that stalls delivers the packets after a gap late and at once, and the frames
+// lost before them are lost all the same.
+inline unsigned rtp_frames_to_conceal(std::uint16_t previous, std::uint16_t sequence, std::uint32_t previous_timestamp,
+                                      std::uint32_t timestamp, unsigned limit = 50) {
+  constexpr std::uint32_t frame_units = 320;
+  if (!rtp_sequence_newer(sequence, previous)) return 0;
+  const auto step = static_cast<std::uint16_t>(sequence - previous);
+  if (step < 2 || step - 1U > limit) return 0;
+  if (static_cast<std::uint32_t>(timestamp - previous_timestamp) != step * frame_units) return 0;
+  return step - 1U;
+}
+
+//------------------------------------------------------------------------------
+// RFC 6263 section 4.6: an RTP keepalive, the fixed header (RFC 3550 section 5.1) with a payload type that the
+// session did not negotiate (127, or 126 when the session uses 127) and no payload.
+inline std::array<std::uint8_t, 12> rtp_keepalive(std::uint8_t negotiated_payload_type, std::uint32_t ssrc) {
+  const std::uint8_t payload_type = (negotiated_payload_type & 0x7f) == 127 ? 126 : 127;
+  return {0x80, payload_type, 0, 0, 0, 0, 0, 0, static_cast<std::uint8_t>(ssrc >> 24),
+          static_cast<std::uint8_t>(ssrc >> 16), static_cast<std::uint8_t>(ssrc >> 8), static_cast<std::uint8_t>(ssrc)};
+}
+
+//------------------------------------------------------------------------------
+// RFC 6263 section 4.3 with RFC 3550 section 6.4.2: an RTCP keepalive, a receiver report without report blocks.
+inline std::array<std::uint8_t, 8> rtcp_keepalive(std::uint32_t ssrc) {
+  return {0x80, 201, 0, 1, static_cast<std::uint8_t>(ssrc >> 24), static_cast<std::uint8_t>(ssrc >> 16),
+          static_cast<std::uint8_t>(ssrc >> 8), static_cast<std::uint8_t>(ssrc)};
+}
 
 //------------------------------------------------------------------------------
 // The delay before the client publishes its initial service authorisation again, or nothing when it does not.
@@ -608,6 +677,49 @@ inline std::string adhoc_key_group(std::string_view received, std::string_view k
   while (!group.empty() && std::isspace(static_cast<unsigned char>(group.back()))) group.remove_suffix(1);
   if (!group.starts_with("sip:") && !group.starts_with("sips:")) return {};
   return std::string(group);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1 and 24.2.2.1.1 with TS 33.180 clause 8.4: the preconfigured group whose GMK this client
+// protects the payload of an ad hoc group data communication it sends with. known: the preconfigured group of the ad
+// hoc group the communication names, as an ad hoc group determination (clause 24.2.7.2), a 2xx or a communication
+// received on that group gave it (empty: none, or a new ad hoc group); configured: mcdata.adhoc_security_groups. A
+// standalone SDS and a file over the media plane are protected before their INVITE (the SDP offer carries the size of
+// what is sent), so the client expects the first configured group for a new ad hoc group and checks the 2xx against
+// it (mcdata_adhoc_key_agreed). Empty: the communication is not end-to-end protected.
+inline std::string mcdata_adhoc_key_group(std::string_view known, const std::vector<std::string> &configured) {
+  if (auto group = adhoc_key_group(known, {}); !group.empty()) return group;
+  for (const auto &group : configured)
+    if (auto valid = adhoc_key_group(group, {}); !valid.empty()) return valid;
+  return {};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.1.1, on the 2xx, step 3 ("if the <preconfigured-group-id> element received [...], shall use
+// the security related information from the group configuration associated with the received preconfigured group
+// identity"): whether the payload this client prepared agrees with the 2xx: protected under the GMK of the
+// <preconfigured-group-id> it names, or in the clear when it names none. Otherwise the communication ends: what was
+// prepared is not sent (a payload in the clear to a protected ad hoc group, or one its recipients were given no key
+// for).
+inline bool mcdata_adhoc_key_agreed(std::string_view expected, std::string_view answered) {
+  return adhoc_key_group(expected, {}) == adhoc_key_group(answered, {});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 9.2.2.2.1 3A) a) iv) A) with clause 24.2.7.2: an ad hoc group standalone SDS of a client that
+// protects its payloads and is configured with preconfigured groups for ad hoc groups, to users or criteria (no ad hoc
+// group yet): the ad hoc group determination comes first, which gives the ad hoc group identity and the preconfigured
+// group to protect the payload with. An SDS to an ad hoc group identity is sent at once.
+inline bool mcdata_adhoc_determines_first(bool protects, bool configured, std::string_view target) {
+  return protects && configured && !target.starts_with("group=");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.4: the group whose GMK opens a protected payload received on a
+// group: the <preconfigured-group-id> the request names for an ad hoc group (clause 24.2.2.1.2 step 6), else the group.
+inline std::string mcdata_payload_key_group(std::string_view calling_group, std::string_view preconfigured) {
+  const auto named = adhoc_key_group(preconfigured, {});
+  return named.empty() ? std::string(calling_group) : named;
 }
 
 //------------------------------------------------------------------------------
@@ -1340,6 +1452,112 @@ inline std::optional<AmbientReleaseInfo> ambient_release_info(std::string_view i
   outcome.indicate = role == "listening";
   outcome.keep_reason = role == "listening" || role == "listened-to";
   return outcome;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 21.2.2.1 (OMA NMS clauses 5.3.2.12 to 5.3.2.15 and 6.8): the SelectionCriteria of an object search
+// as the words of "mcdata-msgstore search" give it:
+//   <name>=<value>           an Attribute criterion (an exact match, e.g. From=<MCData ID>, Conversation-Id=<id>)
+//   flag=<flag>              a Flag criterion: the flag is set;   noflag=<flag>: it is not
+//   since=<time> before=<time>  one Date criterion, minDate (inclusive) and/or maxDate (exclusive), xsd:dateTimeStamp
+//   text=<string>            AllTextAttributes;   word=<word>: WholeWord;   file=<name>: FileName
+//   or | not                 the operator of the criteria (And otherwise)
+//   scope=<folder> [flat]    the search scope, without its subfolders with "flat" (nonRecursiveScope)
+//   sort=date|<attribute>[:asc|:desc]   a sort criterion (descending by default)
+//   max=<n> cursor=<cursor>  the size of a batch and the cursor of the previous one
+struct StoreSearch {
+  struct Criterion {
+    std::string type, name, value;
+  };
+  struct Sort {
+    std::string type, name, order;
+  };
+  std::vector<Criterion> criteria;
+  std::string logical = "And";
+  std::vector<Sort> sort;
+  std::string scope, cursor;
+  bool non_recursive = false;
+  unsigned max_entries = 0;
+};
+
+inline StoreSearch store_search(const std::vector<std::string> &words) {
+  StoreSearch search;
+  std::string since, before;
+  for (const auto &word : words) {
+    if (word == "or" || word == "not") {
+      search.logical = word == "or" ? "Or" : "Not";
+      continue;
+    }
+    if (word == "flat") {
+      search.non_recursive = true;
+      continue;
+    }
+    const auto eq = word.find('=');
+    if (eq == std::string::npos || eq == 0)
+      throw std::invalid_argument("search criterion is name=value, flag=<flag>, or, not or flat");
+    const auto key = word.substr(0, eq), value = word.substr(eq + 1);
+    if (key == "flag" || key == "noflag")
+      search.criteria.push_back({"Flag", value, key == "flag" ? "true" : "false"});
+    else if (key == "since")
+      since = value;
+    else if (key == "before")
+      before = value;
+    else if (key == "text")
+      search.criteria.push_back({"AllTextAttributes", {}, value});
+    else if (key == "word")
+      search.criteria.push_back({"WholeWord", {}, value});
+    else if (key == "file")
+      search.criteria.push_back({"FileName", {}, value});
+    else if (key == "scope")
+      search.scope = value;
+    else if (key == "cursor")
+      search.cursor = value;
+    else if (key == "max") {
+      if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("max=<number of entries>");
+      search.max_entries = static_cast<unsigned>(std::stoul(value));
+    } else if (key == "sort") {
+      const auto colon = value.rfind(':');
+      const auto suffix = colon == std::string::npos ? std::string{} : value.substr(colon + 1);
+      const bool ordered = suffix == "asc" || suffix == "desc";
+      const auto name = ordered ? value.substr(0, colon) : value;
+      if (name.empty()) throw std::invalid_argument("sort=date|<attribute>[:asc|:desc]");
+      search.sort.push_back({name == "date" ? "Date" : "Attribute", name == "date" ? std::string{} : name,
+                             suffix == "asc" ? "Ascending" : "Descending"});
+    } else {
+      search.criteria.push_back({"Attribute", key, value});
+    }
+  }
+  if (!since.empty() || !before.empty()) {
+    // OMA NMS clause 6.8: "minDate={minDate}&maxDate={maxDate}", either alone too.
+    std::string range = since.empty() ? std::string{} : "minDate=" + since;
+    if (!before.empty()) range += (range.empty() ? "" : "&") + ("maxDate=" + before);
+    search.criteria.push_back({"Date", {}, range});
+  }
+  return search;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 21.2.18.1 step 1 c) (OMA NMS clause 6.14.3): the query string of "mcdata-msgstore folder <id>
+// [subfolders|objects|all] [max=<n>] [cursor=<cursor>] [counts]": listFilter (All by default: without it the store
+// lists neither the subfolders nor the objects), path=Yes, the batch and its cursor (already percent-encoded by the
+// caller), and with "counts" the computed attributes of OMA NMS Appendix J.
+inline std::string store_folder_query(const std::vector<std::string> &words, const std::string &encoded_cursor = {}) {
+  std::string filter = "All", query;
+  for (const auto &word : words) {
+    if (word == "subfolders" || word == "objects" || word == "all")
+      filter = word == "subfolders" ? "Subfolders" : word == "objects" ? "Objects" : "All";
+    else if (word.starts_with("max=") && word.size() > 4 && word.size() < 11 &&
+             word.find_first_not_of("0123456789", 4) == std::string::npos)
+      query += "&maxEntries=" + word.substr(4);
+    else if (word == "counts")
+      for (const auto *name : {"MsgCount", "UnreadMsgCount", "SubtreeMsgCount", "SubtreeUnreadMsgCount", "SubtreeSize"})
+        query += std::string("&attrFilter=") + name;
+    else if (!word.starts_with("cursor="))
+      throw std::invalid_argument("folder <id> [subfolders|objects|all] [max=<n>] [cursor=<cursor>] [counts]");
+  }
+  if (!encoded_cursor.empty()) query += "&fromCursor=" + encoded_cursor;
+  return "?listFilter=" + filter + "&path=Yes" + query;
 }
 
 } // namespace mcx::client_rules

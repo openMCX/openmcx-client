@@ -138,7 +138,10 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                   **({"floor_priority": int(mcptt["maximum_floor_priority"])} if "maximum_floor_priority" in mcptt else {}),
                   # TS 24.379 clause 17.1 (TS 33.180 clause 5.7): the preconfigured groups of end-to-end protected ad hoc
                   # calls, as the reference client has them (the fixture's --protected --adhoc).
-                  **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])} if mcptt.get("adhoc_security_groups") else {})},
+                  **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])} if mcptt.get("adhoc_security_groups") else {}),
+                  # TS 24.379 clause 7.2.1: the services authorised by REGISTER, as the reference client is set (the
+                  # fixture's --register-auth, --fixture-arg=--register-auth).
+                  **({"authorise_by_register": True} if mcptt.get("authorise_by_register") else {})},
         "media": {"port_range": [20000, 20400], "amr_wb_mode": 2},
     }
     if mcdata:
@@ -234,8 +237,14 @@ def private_services(site: dict, generated: Path) -> None:
                 the answer mode in Priv-Answer-Mode, §11.1.1.2.1.1 14A a)) and may be listened to by its own request
                 (local-init); client-c takes calls from anyone (a transfer target) and is forwarded to client-b when it
                 does not answer in 4 s (§6.3.2.5); "offline", never registered, is forwarded to client-b at once
-                (§11.1.1.3.2 step 6). client-c's immediate forwarding of the fixture is dropped, else no call reaches it."""
+                (§11.1.1.3.2 step 6). client-c's immediate forwarding of the fixture is replaced, else no call reaches it."""
     ids = {r: json.loads((generated / f"{r}.json").read_text())["mcptt"]["user_id"] for r in CLIENTS}
+
+    def no_answer_forwarding(target: str) -> dict:
+        """Forwarding on no answer to target, in the call forwarding settings of the MCPTT user profile (TS 24.484
+        §8.3.2.7) as the server's site file gives them; replaces the fixture's own condition and target."""
+        return dict(allow_forwarding=True, forwarding_on=True, forwarding_condition="no-answer", forwarding_target=target)
+
     offline = next((u["mcptt_id"] for u in site["users"] if u.get("username") == "offline"), None)
     for user in site["users"]:
         policy = user.setdefault("private_call", {})
@@ -247,11 +256,10 @@ def private_services(site: dict, generated: Path) -> None:
         elif user["mcptt_id"] == ids["client-b"]:
             policy.update(forward_manual=True, force_auto_answer=True, ambient_local=True)
         elif user["mcptt_id"] == ids["client-c"]:
-            policy.pop("forward_immediate", None)
             policy.pop("incoming_from", None)
-            policy.update(forward_no_answer=ids["client-b"], forward_no_answer_timeout_ms=4000)
+            policy.update(no_answer_forwarding(ids["client-b"]), forward_no_answer_timeout_ms=4000)
         elif offline and user["mcptt_id"] == offline:
-            policy.update(forward_no_answer=ids["client-b"])
+            policy.update(no_answer_forwarding(ids["client-b"]))
 
 
 def host_ip() -> str:
@@ -535,6 +543,13 @@ def create(args) -> None:
         for group in site["groups"]:
             if isinstance(group.get("mcvideo"), dict):
                 group["mcvideo"].setdefault("floor_priority_caps", {})[video_id] = int(cap or level)
+    if args.regroup and args.protected:
+        # The fixture's --regroup leaves its preconfigured and constituent groups unprotected, after --protected has
+        # protected every group: protect them too, so that a regroup call is end-to-end protected under the GMK of its
+        # preconfigured group (TS 33.180 §7.3.11, §7.3.12).
+        for group in site["groups"]:
+            if group["id"].split("@")[0].endswith(("-preconf", "-north", "-south")):
+                group["protect_media"] = group["protect_floor"] = True
     if args.private_services:
         private_services(site, generated)
     if args.location_rules:

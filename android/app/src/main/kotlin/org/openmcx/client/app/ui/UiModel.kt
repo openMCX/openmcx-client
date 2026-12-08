@@ -80,6 +80,8 @@ data class CallItem(
     val mayRelease: Boolean = true,
     /** The private call service the call is for (transfer, forwarding, remote, call-back), if any. */
     val service: String? = null,
+    /** TS 24.379 §11.1.6.2.2.4: the ambient listening call is being terminated, with this release reason. */
+    val terminating: String? = null,
 )
 
 /** A call-back request another user sent this user (TS 24.379 §11.1.5.2.2). */
@@ -321,6 +323,7 @@ interface UiActions {
     /** §11.1.7.2.1: ask [remote] to call [target]; §10.1.5.2.1: ask [remote] to call [group]. */
     fun remoteCall(remote: String, target: String) {}
     fun remoteGroupCall(remote: String, group: String) {}
+    fun remoteSelectGroup(remote: String, group: String) {}
     /** §11.1.8.2.1: transfer the private call to [target]; §11.1.9.2.1: forward the ringing private call to [target]. */
     fun transfer(target: String) {}
     fun forward(target: String) {}
@@ -497,14 +500,16 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         val self = client.config.mcptt?.userId
         val members = when (call.type) {
             CallType.PRIVATE -> listOfNotNull(self, call.peer)
-            else -> call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList()
+            // TS 24.379 §10.1.3.2 2): who takes part in the group session, once the conference event package told it;
+            // the group's members until then.
+            else -> call.participants.keys.toList().ifEmpty { call.groupId?.let { client.groupDocuments[it]?.members } ?: emptyList() }
         }
         // The role first when a functional alias is involved (TS 24.379 §9A): "Call to <role>", "<role> (<caller>)", "as <role>".
         val shown = if (call.type == CallType.PRIVATE) CallDisplay.privateCall(call.outgoing, call.peer, call.callingAlias, call.calledAlias)
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
         return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
-            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service)
+            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating)
     }
     // A hidden ambient listening call (the listened-to user's, TS 24.379 §11.1.6.2.0, §11.1.6.2.1.1, §11.1.6.2.1.2) is not shown.
     val calls = mcptt?.calls?.value?.filter { !it.hidden } ?: emptyList()
@@ -714,7 +719,7 @@ object EngineActions : UiActions {
         Engine.scope.launch { runCatching { block() }.onFailure { Engine.log.add("ui action failed: ${it.message}") } }
     }
 
-    override fun selectGroup(group: String) { Engine.selectedGroup.value = group }
+    override fun selectGroup(group: String) { Engine.selectedGroup.value = group; Engine.mcptt?.services?.select(group) }
     /** Place a call; a failure is logged and shown on the Call tab. */
     private fun place(target: String, block: suspend () -> Unit) {
         Engine.callFailure.value = null
@@ -740,7 +745,7 @@ object EngineActions : UiActions {
     override fun callPrivateEmergency(target: String) = place(target) { Engine.mcptt?.privateCall(target, Commencement.AUTOMATIC, emergency = true) }
     override fun aliasChange(action: String, alias: String, service: String) {
         Engine.scope.launch {
-            runCatching { Engine.client?.aliasRequest(action, listOf(alias), McService.valueOf(service.uppercase())) }
+            runCatching { Engine.client?.userAliasRequest(action, listOf(alias), McService.valueOf(service.uppercase())) }
                 .onFailure { Engine.callFailure.value = "Functional alias ${alias.short()}: ${it.message}" }
         }
     }
@@ -799,6 +804,8 @@ object EngineActions : UiActions {
         request("${remote.short()} calling ${target.short()}") { Engine.mcptt?.services?.remotePrivateCall(remote, target) }
     override fun remoteGroupCall(remote: String, group: String) =
         request("${remote.short()} calling ${group.short()}") { Engine.mcptt?.services?.remoteGroupCall(remote, group) }
+    override fun remoteSelectGroup(remote: String, group: String) =
+        request("${remote.short()} selecting ${group.short()}") { Engine.mcptt?.services?.changeSelectedGroup(remote, group) }
     override fun transfer(target: String) = request("Transfer to ${target.short()}") { Engine.mcptt?.services?.transfer(target) }
     override fun forward(target: String) = request("Forward to ${target.short()}") { Engine.mcptt?.services?.forward(target) }
     override fun setForwardTarget(target: String?) = Engine.setForwardTarget(target)

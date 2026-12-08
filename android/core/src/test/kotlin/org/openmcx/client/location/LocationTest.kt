@@ -105,6 +105,24 @@ class LocationTest {
     }
 
     /** The server test's trigger scenario, step by step (TS 24.379 §13.3). */
+    /**
+     * TS 24.379 §6.2.9.1 2) c) i): an emergency alert's <CurrentLocation> has what <EmergencyLocationInformation> asks
+     * for (here the serving ECGI, not the coordinate); without one, none (2) d): the alert sends its coordinate).
+     */
+    @Test fun emergencyAlertLocationFollowsTheConfiguration() {
+        val rep = Reporter()
+        rep.position(Point.at(48.0, 2.0))
+        rep.radio(Dimension.CELL, ecgi)
+        assertNull(rep.emergencyAlertLocation())
+        rep.configure(Configuration(nonEmergency = Requested(coordinate = true)), 0)
+        assertNull(rep.emergencyAlertLocation())
+        rep.configure(Configuration(nonEmergency = Requested(coordinate = true), emergency = Requested(servingEcgi = true)), 0)
+        val located = rep.emergencyAlertLocation()!!
+        assertEquals(ecgi, located.servingEcgi)
+        assertNull(located.coordinate)
+        assertTrue("Emergency" in LocationInfo.reportXml(Report(emergency = true, location = located), LocationService.MCPTT))
+    }
+
     @Test fun reporterScenario() {
         val rep = Reporter()
         assertNull(rep.poll(0))

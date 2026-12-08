@@ -147,13 +147,13 @@ build the image:
 tools/build-image -t openmcx-client:0.1                    # --server <path> if it is elsewhere
 ```
 
-The image is based on `openmcx-dev:0.5` from openmcx-server (`tools/mcx build`) and holds `/usr/local/bin/mcx-client`
+The image is based on `openmcx-dev:0.6` from openmcx-server (`tools/mcx build`) and holds `/usr/local/bin/mcx-client`
 and the lab health check. It builds against the server repository's protocol libraries (`mcx_sip`, `mcx_core`,
 `mcx_keying` and `include/mcx`), so build it from the same openmcx-server commit as the server image under test. The
 build runs the binary test. A local build and the unit tests inside the dev image, from this directory (the mount holds both repositories):
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/../..:/work" -w /work/openmcx-client/linux openmcx-dev:0.5 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/../..:/work" -w /work/openmcx-client/linux openmcx-dev:0.6 \
   bash -lc 'cmake -S . -B build && cmake --build build -j4 && (cd build && ctest) && tests/test_binary.py build/mcx-client'
 ```
 

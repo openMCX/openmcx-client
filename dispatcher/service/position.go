@@ -157,6 +157,7 @@ func (p *position) end(reason string) {
 	operator := p.operator
 	p.mu.Unlock()
 	p.rememberGroup(operator)
+	p.logOff(5 * time.Second)
 	p.engine.stop()
 	if dir, ok := p.accounts()[operator]; ok {
 		_ = os.Remove(filepath.Join(dir, "idms-session.json"))
@@ -223,6 +224,34 @@ func (p *position) waitReady(timeout time.Duration) error {
 		case <-tick.C:
 			if s, err := p.engine.state(); err == nil && s["authorized"] == true {
 				return nil
+			}
+		}
+	}
+}
+
+// logOff has a running engine log off before it is stopped: the engine's "log-off" removes each MC service
+// authorisation (TS 24.379 clause 7.2.1A, the PUBLISH with Expires 0) and de-registers (TS 24.229 clause 5.1.1.6.1),
+// which its SIGTERM does not do. It waits for the de-registration's answer, or timeout (an engine whose account was
+// refused may get none).
+func (p *position) logOff(timeout time.Duration) {
+	running, done := p.engine.running()
+	if !running || p.engine.command("log-off") != nil {
+		return
+	}
+	deadline := time.After(timeout)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-deadline:
+			log.Printf("log-off: no de-registration within %s", timeout)
+			return
+		case <-tick.C:
+			if s, err := p.engine.state(); err == nil && s["logged_off"] == true &&
+				(s["deregistered"] != nil || s["registered"] != true) {
+				return
 			}
 		}
 	}

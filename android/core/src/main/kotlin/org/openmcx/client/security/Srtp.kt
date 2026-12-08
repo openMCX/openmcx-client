@@ -81,7 +81,7 @@ object SrtpKeys {
  * the session keys derived from the master key and salt (RFC 3711 §4.3, key derivation rate 0).
  * Separate send and receive state; received packets are checked against a 128-packet replay window.
  */
-class SecureStream internal constructor(private val material: SecurityMaterial, val ssrc: Long, keys: SessionKeys) {
+class SecureStream internal constructor(private var material: SecurityMaterial, val ssrc: Long, keys: SessionKeys) {
     constructor(material: SecurityMaterial, ssrc: Long) : this(material, ssrc, SessionKeys.derive(material))
 
     /** The SRTP and SRTCP session keys and salts. */
@@ -108,10 +108,10 @@ class SecureStream internal constructor(private val material: SecurityMaterial, 
         }
     }
 
-    private val rtpKey = SecretKeySpec(keys.rtpKey, "AES")
-    private val rtpSalt = keys.rtpSalt
-    private val rtcpKey = SecretKeySpec(keys.rtcpKey, "AES")
-    private val rtcpSalt = keys.rtcpSalt
+    private var rtpKey = SecretKeySpec(keys.rtpKey, "AES")
+    private var rtpSalt = keys.rtpSalt
+    private var rtcpKey = SecretKeySpec(keys.rtcpKey, "AES")
+    private var rtcpSalt = keys.rtcpSalt
 
     private var sendRoc = 0L
     private var lastSentSeq = -1
@@ -153,6 +153,23 @@ class SecureStream internal constructor(private val material: SecurityMaterial, 
     }
 
     private fun checkSsrc(packet: ByteArray, at: Int) { if (u32(packet, at) != ssrc) throw SrtpError("SSRC mismatch") }
+
+    /**
+     * RFC 3711 section 3.4 (TS 33.180 clauses 9.4.7 and 9.4.8): a re-key of the floor or transmission control stream
+     * under a new CSK ([next], SRTCP only) that goes on: "after a re-key, the SRTCP index MUST NOT be reset to zero
+     * again", so the send index and the replay list are kept and only the master key, salt and MKI change (the Linux
+     * client's SecureStream::rekey). The session keys are derived before anything changes: a failure leaves the stream
+     * as it was. The caller serialises use, as for the packets.
+     */
+    fun rekey(next: SecurityMaterial) {
+        require(!next.media && !material.media) { "only an SRTCP stream is re-keyed" }
+        val keys = SessionKeys.derive(next)
+        synchronized(cipher) {
+            rtpKey = SecretKeySpec(keys.rtpKey, "AES"); rtpSalt = keys.rtpSalt
+            rtcpKey = SecretKeySpec(keys.rtcpKey, "AES"); rtcpSalt = keys.rtcpSalt
+            material = next
+        }
+    }
 
     /** RTP → SRTP: header ‖ AES-GCM(payload) ‖ tag ‖ MKI (‖ ROC in a group call). */
     fun protectRtp(packet: ByteArray): ByteArray {

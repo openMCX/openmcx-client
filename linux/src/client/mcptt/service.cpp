@@ -170,15 +170,7 @@ std::pair<std::string, std::string> Client::affiliation_subscribe_body() {
 // status subscription (clause 9.2.1.3), then the group key subscription.
 void Client::authorize() {
   if (logged_off_) return;
-  // TS 24.379 clause 7.2.2 step 3: a CSK for media and floor protection and for XML confidentiality or integrity
-  // protection.
-  if (keys_ && (protected_media() || protected_floor() || xml_protection() || integrity_protection())) {
-    auto [key, upload] = keys_->make_csk(service());
-    protection_.set_floor(key);
-    csk_upload_ = std::move(upload);
-    status_["csk_id"] = key.csb_id;
-    csk_ = key;
-  }
+  new_csk_upload();
   if (authorise_by_register()) {
     register_authorization([this](const SipResponse &response) {
       if (response.status_code < 200) return;
@@ -216,15 +208,42 @@ void Client::authorize() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.2.2 step 3 and clause 7.2.1 step 1 (protection enabled): each service authorisation, the
+// renewals with a renewed access token as well, carries "an application/mikey MIME body with the CSK", for media and
+// floor protection and for XML confidentiality or integrity protection. TS 33.180 clause 9.2.1.2: the client
+// generates the CSK; a new one each time (an I_MESSAGE is accepted once, RFC 3830 section 5.4, and the server refuses
+// a CSK-ID it holds), valid to the end of the identity key period (KeyClient::make_csk), so that a renewal after the
+// end of the period gives the server a CSK it may use again (annex E.6.10). The new CSK protects what is sent from
+// now on, the renewal request included; the floor control streams of the calls kept go on under it (RFC 3711
+// section 3.4, ProtectedCall::set_floor); the CSK it replaces is still accepted for received XML until the server
+// answers (csk_replaced_).
+void Client::new_csk_upload(std::uint64_t outlive_unix) {
+  if (!keys_ || !mcptt_csk_required()) return;
+  auto [key, upload] = keys_->make_csk(service(), outlive_unix);
+  if (authorized_ && csk_) csk_replaced_ = csk_;
+  protection_.set_floor(key, mcptt_floor_streams());
+  csk_upload_ = std::move(upload);
+  status_["csk_id"] = key.csb_id;
+  csk_ = key;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 7.2.2 step 3 (client.hpp).
+bool Client::mcptt_csk_required() const {
+  return protected_media() || protected_floor() || xml_protection() || integrity_protection();
+}
+
+//------------------------------------------------------------------------------
 // The steps after a successful service authorisation, by PUBLISH (clause 7.2.2) or by REGISTER (clause 7.2.1):
 // MCData and MCVideo authorisation, the configuration, group document (TS 24.481 clause 6.3.13.2.1) and affiliation
 // status subscriptions (clause 9.2.1.3), then the group key subscription.
 void Client::service_authorized() {
   authorization_retry_.attempts = 0;
   authorized_ = true;
-  // TS 33.180 clause 5.4: the server holds the CSK now; the renewals of the authorisation carry none (the server
-  // refuses a CSK it already has), and a new authorisation makes a new one (authorize).
+  // TS 33.180 clause 5.4: the server holds the CSK now; each renewal of the authorisation makes a new one
+  // (new_csk_upload).
   csk_upload_.clear();
+  csk_replaced_.reset();
   event("service_authorized");
   // The InitialLogOn trigger fires once the configuration it belongs to arrives (TS 24.379 clause 13.2.2).
   location_logon_pending_ = !location_.configured();

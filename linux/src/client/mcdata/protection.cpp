@@ -512,6 +512,43 @@ keying::KeyMessage Client::mcdata_gmk_for(const std::string &group) const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 24.1 with TS 24.481 clause 6.3.13.2.1: the preconfigured groups configured for the end-to-end
+// security of ad hoc group data communications (mcdata.adhoc_security_groups), whose GMK is subscribed to from the
+// start.
+std::vector<std::string> Client::mcdata_adhoc_security_groups() const {
+  if (!mcdata_enabled()) return {};
+  return cfg_.at("mcdata").value("adhoc_security_groups", std::vector<std::string>{});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.2.2.1.1 and 9.2.2.2.1 3A): the preconfigured group whose GMK protects what this client sends to
+// the ad hoc group spec names ("group=<ad hoc group>": the one that group was given; users or criteria: the first
+// configured one), or empty: not protected (client_rules::mcdata_adhoc_key_group).
+std::string Client::mcdata_adhoc_key_group(const std::string &spec) const {
+  if (!mcdata_protected()) return {};
+  std::string known;
+  if (spec.starts_with("group="))
+    if (const auto found = mcdata_adhoc_security_.find(spec.substr(6)); found != mcdata_adhoc_security_.end())
+      known = found->second;
+  return client_rules::mcdata_adhoc_key_group(known, mcdata_adhoc_security_groups());
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.2.7.2 (on the 200 (OK): "shall store [...] the preconfigured MCData group ID"), 24.2.2.1.1 (on
+// the 2xx, step 3) and 24.2.2.1.2 step 6: the preconfigured group of an ad hoc group as this client was told it
+// (empty: none, the group is in the clear), kept for what it sends to the group later; its GMK is subscribed to.
+void Client::mcdata_adhoc_security_learned(const std::string &group, const std::string &preconfigured) {
+  if (group.empty()) return;
+  const auto key_group = client_rules::adhoc_key_group(preconfigured, {});
+  if (mcdata_adhoc_security_.size() >= 64 && !mcdata_adhoc_security_.contains(group))
+    mcdata_adhoc_security_.erase(mcdata_adhoc_security_.begin());
+  mcdata_adhoc_security_[group] = key_group;
+  if (key_group.empty()) return;
+  if (mcdata_adhoc_key_groups_.insert(key_group).second) update_key_subscriptions();
+  event("mcdata_adhoc_security", {{"group", group}, {"key_group", key_group}});
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 clause 8.5.1: the Protected Payload message of an MCData message under a key (a DPPK or the CSK); it
 // inherits the message type with bit 7 set. DP_AES_128_GCM: for a PCK or GMK the only algorithm with a key (annex
 // E.1.1, F.1.5); for the CSK the default of table 8.5.4.1-1 NOTE 6, as no key download indicates another (TS 24.282
@@ -565,7 +602,10 @@ const keying::KeyMessage &Client::mcdata_dppk(std::uint32_t id, const mcdata::In
   } else if (id >> 28 == 0) {
     const auto found = group_keys_.find(id);
     if (found == group_keys_.end() || info.calling_group.empty()) throw std::runtime_error("unknown group key");
-    keying::require_active(found->second, info.calling_group, static_cast<std::uint64_t>(std::time(nullptr)));
+    // TS 24.282 clause 24.2.2.1.2 step 6: an ad hoc group's payloads are under the GMK of its preconfigured group.
+    keying::require_active(found->second,
+                           client_rules::mcdata_payload_key_group(info.calling_group, info.preconfigured_group),
+                           static_cast<std::uint64_t>(std::time(nullptr)));
     key = &found->second;
   } else
     throw std::runtime_error("DPPK-ID is neither a PCK-ID nor a GMK-ID");

@@ -93,7 +93,9 @@ data class McvideoInfo(
                 wrapped("functional-alias-URI", functionalAlias, "mcvideoURI")
                 wrapped("called-functional-alias-URI", calledFunctionalAlias, "mcvideoURI")
                 leaf("call-to-functional-alias-ind", callToFunctionalAlias?.toString())
-                leaf("req-type", reqType)
+                // TS 24.281 annex F.1.2 (as TS 24.379 F.1.2, F.1.3 2) a), c)): <req-type> is of contentType, its value in
+                // <mcvideoString>. The reader takes either form (the element's text).
+                wrapped("req-type", reqType, "mcvideoString")
                 leaf("end-to-end-security", endToEndSecurity?.toString())
                 wrapped("preconfigured-group-id", preconfiguredGroupId, "mcvideoURI")
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())

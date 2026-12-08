@@ -115,15 +115,7 @@ class Reporter {
 
     private fun build(now: Long): Report {
         val want = requested()
-        fun has(d: Dimension) = !radio[d].isNullOrEmpty()
-        // Without a configuration (a request only), everything known is reported.
-        val location = Current(
-            coordinate = position?.takeIf { want == null || want.coordinate },
-            servingEcgi = radio[Dimension.CELL]?.takeIf { has(Dimension.CELL) && (want == null || want.servingEcgi) },
-            servingNcgi = radio[Dimension.NR_CELL]?.takeIf { has(Dimension.NR_CELL) && (want == null || want.servingNcgi) },
-            mbmsSa = radio[Dimension.MBMS_SA]?.takeIf { has(Dimension.MBMS_SA) && (want == null || want.mbmsSa) },
-            mbsfn = radio[Dimension.MBSFN]?.takeIf { has(Dimension.MBSFN) && (want == null || want.mbsfn) },
-            mbsfsa = radio[Dimension.MBSFSA_5G]?.takeIf { has(Dimension.MBSFSA_5G) && (want == null || want.mbsfsa) })
+        val location = current(want)
         val report = Report(emergency = emergency, triggers = fired.toList(), location = location)
         fired.clear()
         timerUntil = now + (want?.minimumInterval ?: 0) * 1000
@@ -131,6 +123,28 @@ class Reporter {
         reportedPosition = position
         detected.clear()
         return report
+    }
+
+    /**
+     * TS 24.379 §6.2.9.1 2) c) i): the <CurrentLocation> of an emergency alert, "as indicated by the
+     * <EmergencyLocationInformation> element" of the stored configuration; null without one (2) d)). Not a report of
+     * the reporting procedure: its triggers and timer are left as they are.
+     */
+    @Synchronized fun emergencyAlertLocation(): Current? {
+        val want = configuration.emergency?.takeIf { configured } ?: return null
+        return current(want)
+    }
+
+    private fun current(want: Requested?): Current {
+        fun has(d: Dimension) = !radio[d].isNullOrEmpty()
+        // Without a configuration (a request only), everything known is reported.
+        return Current(
+            coordinate = position?.takeIf { want == null || want.coordinate },
+            servingEcgi = radio[Dimension.CELL]?.takeIf { has(Dimension.CELL) && (want == null || want.servingEcgi) },
+            servingNcgi = radio[Dimension.NR_CELL]?.takeIf { has(Dimension.NR_CELL) && (want == null || want.servingNcgi) },
+            mbmsSa = radio[Dimension.MBMS_SA]?.takeIf { has(Dimension.MBMS_SA) && (want == null || want.mbmsSa) },
+            mbsfn = radio[Dimension.MBSFN]?.takeIf { has(Dimension.MBSFN) && (want == null || want.mbsfn) },
+            mbsfsa = radio[Dimension.MBSFSA_5G]?.takeIf { has(Dimension.MBSFSA_5G) && (want == null || want.mbsfsa) })
     }
 
     /** §13.3.3.1: a request is answered at once, and resets the timer. */

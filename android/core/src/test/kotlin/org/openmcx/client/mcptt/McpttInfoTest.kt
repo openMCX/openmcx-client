@@ -41,6 +41,17 @@ class McpttInfoTest {
         assertEquals(false, McpttInfo.parse(emergency).alert)
     }
 
+    /** TS 24.379 annex F.1.3 ao), §17.2.2.1.1 10) d) iv): <adhoc-grp-emg-alert-grp-ind> in <anyExt>, read back. */
+    @Test
+    fun adhocEmergencyAlertGroupIndication() {
+        val xml = McpttInfo(sessionType = "adhoc", requestUri = "sip:adhoc-alert-1@mcx.test", adhocEmergencyAlertGroup = true).encode()
+        assertTrue(xml, "<anyExt><adhoc-grp-emg-alert-grp-ind>true</adhoc-grp-emg-alert-grp-ind>" in xml)
+        val parsed = McpttInfo.parse(xml)
+        assertEquals(true, parsed.adhocEmergencyAlertGroup)
+        assertEquals("sip:adhoc-alert-1@mcx.test", parsed.requestUri)
+        assertEquals(null, McpttInfo.parse(McpttInfo(sessionType = "adhoc").encode()).adhocEmergencyAlertGroup)
+    }
+
     /** TS 24.379 §11.1.1.2.1.1 14B) a), annex F.1.3 af): <forwarding-sequence-number> in <anyExt>, read back. */
     @Test
     fun forwardingSequenceNumber() {
@@ -48,5 +59,26 @@ class McpttInfoTest {
         org.junit.Assert.assertTrue(xml, xml.contains("<anyExt><forwarding-sequence-number>0</forwarding-sequence-number></anyExt>"))
         org.junit.Assert.assertEquals(0, McpttInfo.parse(xml).forwardingSequenceNumber)
         org.junit.Assert.assertFalse(McpttInfo(sessionType = "prearranged").encode().contains("forwarding"))
+    }
+
+    /**
+     * Annex F.1.2 mcpttIdListType: the forwarding lists round-trip, and the elements of their entries are not taken
+     * for the request's own service elements (<forwarded-by-mcptt-id> of the request stays absent).
+     */
+    @Test
+    fun forwardingListsRoundTrip() {
+        val entry = ForwardingEntry("sip:carol@mcx.test", linkedMapOf("forwarding-sequence-number" to "2",
+            "forwarded-by-mcptt-id" to "sip:carol@mcx.test", "forwarding-reason" to "manual-input"))
+        val info = McpttInfo(sessionType = "private", service = mapOf("call-forwarding-ind" to "true"),
+            forwardingLists = ForwardingLists(other = listOf(entry)))
+        val back = McpttInfo.parse(info.encode())
+        assertEquals(ForwardingLists(other = listOf(entry)), back.forwardingLists)
+        assertEquals(mapOf("call-forwarding-ind" to "true"), back.service)
+        assertEquals(null, McpttInfo.parse(McpttInfo(sessionType = "private").encode()).forwardingLists)
+        // 14C) b): appending an immediate forwarding to a cached list.
+        val more = ForwardingLists.appended(back.forwardingLists!!, mapOf("forwarding-reason" to "immediate",
+            "forwarded-by-mcptt-id" to "sip:dave@mcx.test", "forwarding-target-id" to "sip:erin@mcx.test"), 3)
+        assertEquals(1, more.other.size)
+        assertEquals("3", more.immediate.single().fields["forwarding-sequence-number"])
     }
 }

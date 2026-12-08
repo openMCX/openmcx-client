@@ -966,3 +966,146 @@ sfx-final):
 | MCData D.5.5, D.5.6, D.5.9-D.5.11 | | Inconclusive | |
 | MCData D.5.8, D.5.12 | Fail | Fail | bench (above) |
 | MCData D.5.2, D.5.7, D.5.14 | | Fail | bench, as in q2: `priority_reinvite` (D.5.2 step 7), `priority_refuse` (D.5.7 step 1) and `fd_media` (D.5.14 step 1) were not produced, and the "next session" checks are judged without them |
+
+## Floor control in a call that replaced the pre-established session (branch `test/replaces-floor`, 2026-12-06)
+
+A call whose INVITE has Replaces naming the pre-established session (TS 24.379 §6.3.2.2.5.3 step 1, RFC 3891) is
+answered with the session's media (§6.2.3.1.1 6)), so it takes over the session's floor socket. That socket keeps
+the session's 500 ms read timeout, and the call's floor reader stopped at its first timeout. After the first quiet
+half second on the floor channel (another user talking), the client no longer read the Floor Granted, Idle or Taken
+messages. It went on sending Floor Requests (T101, C101) that the server granted (its `floor_request` events, owner the
+client) and that went unacknowledged. The reader now carries on after a read timeout, as the audio reader does. The
+server was right; the Linux client answers such a call with new media ports, so it is not affected.
+
+| Suite | Result |
+|---|---|
+| JVM unit tests (`:core:test`) | 721 passed, 0 failed (new: `McpttPreSessionTest.theReplacingCallKeepsReadingTheSessionsFloorPort`, which fails without the fix: "timed out: granted") |
+| App unit tests (`:app:testDebugUnitTest`) | 15 passed |
+
+| Lab (`tools/regress.py`, server `openmcx-all` from server main d0c7cf3) | Scenarios | Result |
+|---|---|---|
+| `pre-established` | S1, S70-S79, S85 | 12 of 12, 121 of 121 checks, 1.8 min (S85 13: bob, who took the call on demand, now speaks back) |
+| `private-services` | S1, S32-S39, S86, S87 | 11 of 11, 129 of 129 checks, 1.6 min |
+
+## Announced transfer to a user in a call and over pre-established sessions (branch `test/android-transfer`, 2026-12-06)
+
+TS 24.379 §11.1.8.2.3 3) (the target already in a call with the requester, by re-INVITE) and the announced transfer
+with calls over MCPTT pre-established sessions (the hold in the session's dialog, the announcing call and the
+transferred user's call with Replaces by REFER, the target naming the session's dialog), as the Linux client
+(CONFORMANCE.md "Private call transfer (announced)").
+
+| Suite | Result |
+|---|---|
+| JVM unit tests (`:core:test`) | 727 passed, 0 failed (new: `PrivateServicesTest.announcedTransferToATargetAlreadyInACall`, `announcedTransferToATargetAlreadyInACallWithoutTheDialog`, `holdRetriedAfter491`; `McpttPreSessionTest.anAnnouncedTransferOfACallOverTheSession`, `anAnnouncingCallGoesOverTheSession`, `aTransferredUsersCallWithReplacesGoesOverTheSession`, `theTargetOverTheSessionNamesItsDialog`) |
+| App unit tests (`:app:testDebugUnitTest`) | 15 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | passed |
+
+New lab scenarios, in the `private-services` unit, now made with `--pre-established` too:
+
+| Scenario | What | Checks |
+|---|---|---|
+| S90 | Announced transfer to a user already in a call (§11.1.8.2.3 3)) | alice announces bob's transfer to client-c (client-c's 200 (OK) names its dialog, passed on to alice), then re-INVITEs bob's call with `<transfer-announced-ind>`: the OpenMCX server refuses it 488 (it answers in-call re-INVITEs itself), 3) d) applies; alice completes the first transfer, bob's INVITE has Replaces and takes her call's place at client-c |
+| S91 | Announced transfer over pre-established sessions | 1) alice's held call over her session (hold re-INVITE in the session's dialog, REFER "BYE" after the success, session kept); 2) bob, the transferred user, over his session; 3) client-c, the target, over its session (Connect: no dialog named, 2) d)) |
+
+| Lab (`tools/regress.py`, server `openmcx-all` from server main d0c7cf3) | Scenarios | Result |
+|---|---|---|
+| `private-services` (`--private-services --priority --pre-established`) | S1, S32-S39, S86, S87, S90, S91 | 13 of 13, 188 of 188 checks, 2.0 min (S90 20, S91 39) |
+| `private-services`, this branch with `test/replaces-floor` (S91 part 3 with the target's speech) | S1, S32-S39, S86, S87, S90, S91 | 13 of 13, 191 of 191 checks, 2.0 min (S90 20, S91 42) |
+| `pre-established` (peer `openmcx/openmcx-client:develop`) | S1, S70-S79, S85 | 12 of 12, 118 of 118 checks, 1.6 min |
+
+Found in the lab and fixed: right after a call over the session is answered the server re-INVITEs the session (its
+Resource-Priority, `--priority`), so an immediate hold crossed it and got 491; the hold is now retried after 2.1 to 4 s
+(RFC 3261 §14.1). Found and fixed on branch `test/replaces-floor`: in a call that replaced the target's
+pre-established session (S91 part 3, as S85), the target's Floor Requests went unanswered; with that branch S91
+checks the target's speech too.
+
+## CSK renewal: calls in progress re-keyed, a new CSK in each authorisation, the client's own renewal (branch `test/b4-android-csk`, 2026-12-07)
+
+The floor (transmission) control of the MCPTT and MCVideo calls in progress goes on under a new CSK, from a key
+download or from the client's own upload (RFC 3711 §3.4: SRTCP index and replay list kept); each MCPTT and MCVideo
+service authorisation, its renewals included, carries a new CSK (TS 24.379 §7.2.2 step 3); a CSK the server has not
+renewed 30 s before its Expiry time is renewed by the client (CONFORMANCE.md, the three CSK rows).
+
+| Suite | Result |
+|---|---|
+| JVM unit tests (`:core:test`) | 747 passed, 0 failed (new: `CallProtectionTest.controlReKeyedToANewCskKeepsItsIndexes`, `SignallingProtectionTest.replacedCskOpensReceivedXmlUntilForgotten`, `ClientRulesTest.cskRenewalBeforeItsExpiryTime`, `KeyingInteropTest.renewedCskOutlivesTheOneItReplaces`); `PrivateServicesTest.adhocAlertAuthorisationLocationAndCancellation` failed once in one of three runs (timing, untouched code), passed alone |
+| App unit tests (`:app:testDebugUnitTest`) | 15 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | passed |
+
+New lab scenario S92, in two new units with a two-minute KMS key period (`--fixture-arg=--kms-key-period=120`): a
+protected private call set up shortly before the CSKs are renewed, alice talks, the CSKs are renewed during the call
+(`csk-renewal`, `--xml-protection`: the server's key download; `csk-renewal-integrity`, `--integrity-protection`: the
+clients' own renewal), both talk again (floor granted, speech received unchanged); then a token renewal: the PUBLISH
+carries a new CSK that does not expire before the old, the server accepts it, a new protected call works; no received
+XML refused.
+
+| Lab (`tools/regress.py`, server `openmcx-all:b3r`, server tree batch 3) | Scenarios | Result |
+|---|---|---|
+| `csk-renewal` | S1, S92 | 2 of 2, 2.4 min |
+| `csk-renewal-integrity` | S1, S92 | 2 of 2, 3.0 min (both units: 86 of 86 checks, 3.0 min at 2 jobs) |
+| `protected` | S1-S6, S12, S16, V1-V6, S60-S66, S80, S81, S83, S84 | 25 of 25, 257 of 257 checks, 2.5 min |
+
+Server logs: in `csk-renewal` the MCPTT and MCVideo servers' `csk_download_sent` and `csk_downloaded` (200) for
+each client during the call; in `csk-renewal-integrity` alice's `service_authorized` again at her own renewal and at
+the token renewal. Found in the lab and fixed: a token renewal near the end of the key period made a CSK expiring with
+the one it replaced, which the server then renewed at once (the new CSK now never expires before the old); with MCData
+XML protection the MCData renewal past its CSK's Expiry time failed and stopped the MCVideo renewal after it (one
+service's failure no longer stops the others).
+
+## Announced transfer completed against the server (branch `test/b4-transfer`, 2026-12-07)
+
+The OpenMCX server (`test/b4-transfer`) now passes the §11.1.8.2.3 3) re-INVITE on to the target and its
+`<replaces-header-value>` back, names a target's pre-established session for a call offered to it by Connect, answers
+the REFER of an announcing call over the requester's own session once the target has answered (with the value), and
+takes a Replaces naming a target's session. S90 and S91 now expect the full announced transfer; no app code changed.
+
+| Scenario | What | Checks |
+|---|---|---|
+| S90 | Announced transfer to a user already in a call (§11.1.8.2.3 3)) | alice, in a call with client-c, announces client-c's transfer to bob (bob's 200 (OK) names his dialog); then transfers bob to client-c instead: client-c's call is re-INVITEd with `<transfer-announced-ind>`, the server passes it on, client-c's 200 (OK) names its dialog and the value reaches alice; bob, the transferred user (the lab's user allowed to force automatic commencement), calls client-c with Replaces naming that dialog and takes alice's place |
+| S91 | Announced transfer over pre-established sessions | 1), 2) as before; 3) client-c over its session (Connect): the server names the session's dialog, bob's Replaces naming it reaches client-c on demand (no 481), client-c leaves the replaced call by REFER "BYE" and keeps its session; 4) alice, in an on-demand call with bob, announces over her own session: the REFER's 200 (OK) carries client-c's `<replaces-header-value>` |
+
+| Lab (`tools/regress.py`, server `openmcx-all:b4-transfer`, peer `openmcx-client:b4-transfer`) | Scenarios | Result |
+|---|---|---|
+| `private-services` | S1, S32-S39, S86, S87, S90, S91 | 13 of 13, 210 of 210 checks, 2.1 min |
+| `pre-established` | S1, S70-S79, S85 | 12 of 12, 121 of 121 checks, 2.5 min |
+
+## Service authorisation by REGISTER, MCPTT conference subscription, the call after an ad hoc alert (branch `test/b7-android-sip`, 2026-12-07)
+
+Three additions (docs/CONFORMANCE.md): the service authorisation by REGISTER (`mcptt.authorise_by_register`, TS 24.379,
+TS 24.281 and TS 24.282 §7.2.1), the conference event package of MCPTT group calls (TS 24.379 §10.1.3.2,
+`mcptt.conference_auto_subscribe`, on by default) and the ad hoc group call that follows an ad hoc group emergency
+alert (§17.2.2.1.1 step 10, `<adhoc-grp-emg-alert-grp-ind>`).
+
+| Suite | Result |
+|---|---|
+| JVM unit tests (`:core:test`) | 757 passed, 0 failed, 2.0 min (new: `RegisterAuthorisationTest` (4), `McpttCallTypesTest.conferenceSubscriptionOfAGroupCall`, `conferenceSubscriptionNotInBroadcastOrPrivateCalls`, `conferenceAutoSubscribeDefault`, `adhocCallFollowingAnAdhocEmergencyAlert`, `McpttInfoTest.adhocEmergencyAlertGroupIndication`) |
+| App unit tests (`:app:testDebugUnitTest`) | 15 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 23 of 24: `test_peer_units_name_the_reference_client` fails for `pre-established-split` (no `peer` tag), as on main (f74dbd7) |
+
+Lab: new scenario S93 in two new units, `register-auth` (`--mcvideo --fixture-arg=--register-auth`) and
+`register-auth-prot` (the same with `--protected --xml-protection --integrity-protection`); S4 and S5 extended with the
+conference event package (every client subscribed and notified of the three participants, alice's SUBSCRIBE and NOTIFY
+on the wire, bob's fetch, unsubscribe and new subscription); S88 extended with the call to the alert's ad hoc group
+(alice's, an emergency ad hoc group call that reaches bob and client-c; then bob's, from the alert he received).
+
+| Lab (`tools/regress.py`, server `openmcx-all:b6`, server tree main 2bae135, peer `openmcx-client:b6`, 2 jobs) | Scenarios | Result |
+|---|---|---|
+| `register-auth` | S1, S93, S2, S4, S6, V6 | 6 of 6, 118 of 118 checks |
+| `base` | S1-S6, S11, S12 | 8 of 8 |
+| `call-types` | S1, S16, S25-S27, S29, S88 | 7 of 7 (S88: 36 of 36 checks); the three units: 21 of 21, 347 of 347 checks, 3.6 min |
+| `register-auth-prot` | S1, S93, S4, S6 | 4 of 4; S93 once 39 of 40 (alice's 2 s talk burst had 89 frames, the check asks for 90), 40 of 40 on the re-run |
+| `protected` | S1-S6, S12, S16, V1-V6, S60-S66, S80, S81, S83, S84 | 25 of 25; S4 once 24 of 25 (the new check looked for the group in the clear in the SUBSCRIBE's encrypted mcptt-info: the check was corrected), 25 of 25 on the re-run |
+| `pre-established` | S1, S70-S79, S85 | 12 of 12 |
+| `registration` | S1, S20-S22, S24, S28 | 6 of 6; the four units: 47 scenario runs, 570 of 570 checks, 7.2 min |
+
+Seen in the logs: each client's REGISTERs with the mcptt-info, mcdata-info and mcvideo-info on the Call-ID of its
+registration (CSeq 3 for alice's MCPTT one), no poc-settings PUBLISH with a token, the settings PUBLISHes answered 200;
+the MCPTT and MCVideo servers' `service_authorized_by_register` and the MCData server's `mcdata_authorised_by_register`
+for the three users, and again for bob after his log-off and log-on. alice's conference SUBSCRIBE to
+`sip:mcptt@mcx.test;mcptt-session=…` with Expires 4294967295 and the server's NOTIFY with the conference-info. alice's
+INVITE after her ad hoc alert: `<mcptt-request-uri>` the alert's ad hoc group, `<adhoc-emergency-ind>` and
+`<adhoc-grp-emg-alert-grp-ind>` "true", no resource list; the server's `adhoc_call_created` for that group inviting bob
+and client-c, then (bob's call) client-c and alice.
+
+Not run: the units not listed (network, remote-affiliation, mcdata, pre-established-split, regroup, floor-queue,
+location, private-services, csk-renewal), real phones, a token renewal by REGISTER.

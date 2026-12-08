@@ -345,10 +345,19 @@ void Client::mcdata_pre_adhoc_refer(const mcdata::Info &info, const std::vector<
       failure("ad hoc group communication over the pre-established session: " + std::to_string(response.status_code));
       return;
     }
-    mcdata_adhoc_answered(response); // 2xx 3): the ad hoc group identity
     const auto contact = std::string(get_header(raw.headers, "Contact"));
-    session.communication = "established";
     session.communication_uri = contact.find("isfocus") != std::string::npos ? contact_uri_of(contact) : session.uri;
+    try {
+      mcdata_adhoc_answered(response); // 2xx 3): the ad hoc group identity
+    } catch (const std::exception &error) {
+      // The 2xx disagrees on the end-to-end security of the ad hoc group (clause 24.2.2.1.1 step 3): nothing is sent,
+      // and the communication the server established over the session is left (a REFER "BYE", mcdata_media_close).
+      mcdata_media_result_["state"] = "sdp-failed";
+      failure(error.what());
+      mcdata_media_close();
+      return;
+    }
+    session.communication = "established";
     mcdata_session_uri_ = session.communication_uri;
     if (mcdata_adhoc_last_.is_object()) {
       mcdata_adhoc_last_["uri"] = session.communication_uri;
