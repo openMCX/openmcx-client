@@ -511,15 +511,17 @@ class DebugControl(private val context: Context) {
             .put("current", Engine.serverAddress.current).put("profile", Engine.serverAddress.profile).put("edited", Engine.serverAddress.edited)
         // The emergency alert of the Call tab: alert on|off [mcptt|mcdata|video]
         "alert" -> JSONObject().put("result", Engine.emergencyAlert(args.firstOrNull() != "off", args.getOrNull(1))).put("state", alertState())
-        // adhoc-alert <criteria> [mcptt|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
-        // (TS 24.379 §12.1A.1.2 4) e), TS 24.281 §12.1A.1.2: another user's ad hoc alert, MCVideo's for an MCVideo ID)   or   TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
+        // adhoc-alert <criteria> [mcptt|mcdata|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
+        // (TS 24.379 §12.1A.1.2 4) e), TS 24.281 §12.1A.1.2: another user's ad hoc alert, of the service of the ID)
+        // or   TS 24.281 §12.1A.1.4, TS 24.282 §16.2A.1.4: adhoc-alert modify <criteria> [video|mcdata]
         "adhoc-alert" -> if (args.firstOrNull() == "modify") {
-            val video = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }
-                ?: throw IllegalStateException("MCVideo not provisioned")
-            video.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
+            val of = if (args.getOrNull(2) == "mcdata") org.openmcx.client.location.LocationService.MCDATA else org.openmcx.client.location.LocationService.MCVIDEO
+            val handler = Engine.alertHandlers.firstOrNull { it.service == of } ?: throw IllegalStateException("$of not provisioned")
+            handler.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
             JSONObject().put("criteria", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel" && args.size > 1) {
-            val of = if (".mcvideo@" in args[1]) org.openmcx.client.location.LocationService.MCVIDEO else org.openmcx.client.location.LocationService.MCPTT
+            val of = if (".mcvideo@" in args[1]) org.openmcx.client.location.LocationService.MCVIDEO
+                else if (".mcdata@" in args[1]) org.openmcx.client.location.LocationService.MCDATA else org.openmcx.client.location.LocationService.MCPTT
             val handler = Engine.alertHandlers.firstOrNull { it.service == of } ?: throw IllegalStateException("$of not provisioned")
             handler.cancelAdhoc(args[1], args.getOrNull(2))
             Engine.alertsChanged()
@@ -1066,6 +1068,9 @@ class DebugControl(private val context: Context) {
                 .associate { h -> h.service.lower to h.inEmergencyState() }))
             // TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state ("AH-MEA 3: adhoc-emergency-alert-initiated").
             .put("adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
+                ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
+            // TS 24.282 annex G.4.13: the MCData one.
+            .put("mcdata_adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCDATA }
                 ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
             // TS 24.281 annex G: MCVideo's emergency state, ad hoc alert state (AH-MEA) and group states (MVEG ... MVEA).
             .put("video", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }?.let { h ->

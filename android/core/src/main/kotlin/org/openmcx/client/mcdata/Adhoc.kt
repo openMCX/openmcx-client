@@ -84,7 +84,9 @@ internal object AdhocRequest {
  * TS 24.282 §9.2.2.2.1 step 3A: an ad hoc group standalone SDS over the signalling plane: mcdata-info with request type
  * "ad-hoc-group-sds", the client ID and the criteria or the ad hoc group, and the participants in a resource list;
  * the ad hoc group the 2xx names is kept with the sent message. An ad hoc group has no group key: the payload goes in
- * the clear (the Linux client's choice), signed when payloads are authenticated.
+ * the clear (the Linux client's choice), signed when payloads are authenticated. Step 3A does not have the service
+ * configuration's <allow-adhoc-group-data-comn-support> checked, as §24.2.2.1.1 has for an ad hoc group session: over the
+ * signalling plane the server decides.
  */
 suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, disposition: DispositionRequest? = null,
                                     conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null,
