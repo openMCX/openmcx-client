@@ -5,8 +5,10 @@
 package org.openmcx.client.mcdata
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.body.McService
@@ -184,6 +186,9 @@ class MediaCommunication(
 ) {
     /** inviting, connecting, open, sent, delivered, offered, receiving, received, released, failed, refused. */
     @Volatile var state: String = "inviting"
+        @Synchronized set
+    /** [state] from [from] to [to]; false when it has moved on meanwhile (the connection's coroutine, a SEND and a BYE each move it). */
+    @Synchronized internal fun advance(from: String, to: String): Boolean = (state == from).also { if (it) state = to }
     @Volatile var status: Int? = null
     @Volatile var warning: String? = null
     @Volatile var error: String? = null
@@ -280,10 +285,10 @@ class McdataMediaService(
     val session: MediaCommunication? get() = _communications.value.lastOrNull { it.kind == "session" && it.open }
 
     private fun event(text: String) = peer.event(text)
-    private fun changed(c: MediaCommunication) { _communications.value = _communications.value.toList(); listener?.changed(c) }
-    private fun add(c: MediaCommunication) { _communications.value = (_communications.value + c).takeLast(50); listener?.changed(c) }
+    private fun changed(c: MediaCommunication) { listener?.changed(c) }
+    private fun add(c: MediaCommunication) { _communications.update { (it + c).takeLast(50) }; listener?.changed(c) }
     fun communication(id: Int) = _communications.value.firstOrNull { it.id == id }
-    fun clear() { _communications.value = _communications.value.filter { !it.ended } }
+    fun clear() { _communications.update { all -> all.filter { !it.ended } } }
 
     private fun headers(feature: String, level: String? = null): List<Pair<String, String>> {
         val icsi = if (feature == "fd") Icsi.MCDATA_FD else Icsi.MCDATA_SDS
@@ -364,7 +369,8 @@ class McdataMediaService(
         if (remote.setup == "active") throw SdsError("the answer is a=setup:active: this client does not listen (RFC 6135)")
         val session = MsrpSession(scope, connector, local.uri, listener(c), trace = { event("communication ${c.id} $it") })
         c.msrp = session
-        c.state = "connecting"; changed(c)
+        // "inviting" (originating); an answered one is "connecting" already, or released meanwhile.
+        c.advance("inviting", "connecting"); changed(c)
         session.connect(remote.uri)
         c.security = session.security
         scope.launch {
@@ -375,10 +381,19 @@ class McdataMediaService(
         }
     }
 
-    private fun listener(c: MediaCommunication) = object : MsrpListener {
-        override fun message(contentType: String, body: ByteArray, messageId: String) {
-            scope.launch { runCatching { received(c, contentType, body) }.onFailure { event("communication ${c.id}: ${it.message}") } }
+    /** The messages of the session are handled one after the other, in the order they came (RFC 4975 §5.1, §5.4: one connection). */
+    private fun listener(c: MediaCommunication): MsrpListener {
+        val messages = Channel<Pair<String, ByteArray>>(Channel.UNLIMITED)
+        scope.launch {
+            for ((contentType, body) in messages)
+                runCatching { received(c, contentType, body) }.onFailure { event("communication ${c.id}: ${it.message}") }
         }
+        return SessionListener(c, messages)
+    }
+
+    private inner class SessionListener(private val c: MediaCommunication, private val messages: Channel<Pair<String, ByteArray>>) : MsrpListener {
+        override fun message(contentType: String, body: ByteArray, messageId: String) { messages.trySend(contentType to body) }
+        override fun closed(cause: Throwable?) { messages.close() }
         override fun report(messageId: String, status: Int, range: org.openmcx.client.msrp.ByteRange?) {
             event("communication ${c.id}: REPORT $status for $messageId")
         }
@@ -627,7 +642,7 @@ class McdataMediaService(
         }
         // A plain session on a group in an in-progress state takes part at that state's level (§6.2.8.1.2, §6.2.8.1.12).
         if (group && !emergency && !imminent && level != null) settle(c, true, this.priority.states)
-        c.state = "open"; changed(c)
+        c.advance("connecting", "open"); changed(c)
         return c
     }
 
@@ -922,8 +937,9 @@ class McdataMediaService(
         scope.launch {
             try {
                 connect(c, local, offer)
-                c.state = when (c.kind) { "session" -> "open"; "fd" -> "receiving"; else -> "receiving" }
-                changed(c)
+                // The message or file may have come, or the communication ended, before this coroutine goes on.
+                if (c.advance("connecting", if (c.kind == "session") "open" else "receiving")) changed(c)
+                else if (c.state == "released" || c.state == "failed") c.msrp?.close()
             } catch (e: Exception) {
                 fail(c, "MSRP connection: ${e.message}")
                 hangUp(c)

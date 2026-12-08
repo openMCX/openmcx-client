@@ -442,6 +442,49 @@ class McdataMediaServiceTest {
         waitFor("corrupt") { media.communications.value.single().state == "corrupt" }
     }
 
+    @Test fun aFileReceivedBeforeTheBindingIsAnsweredStaysReceived() = runBlocking {
+        val (_, media) = services(FakeServer())
+        val contents = ByteArray(100) { 1 }
+        lateinit var e: PassiveEndpoint
+        // The server's file comes before its 200 to the binding SEND: the client's connect() goes on after the file is in.
+        e = PassiveEndpoint { _ ->
+            if (media.communications.value.single().state == "connecting") {
+                e.send(MsrpMessage("f1", method = "SEND", toPath = listOf(e.clientUri!!), fromPath = listOf(e.uri), messageId = "file",
+                    byteRange = ByteRange(1, 100, 100), contentType = McdataMediaService.FILE, body = contents))
+                runCatching { waitFor("received") { media.communications.value.single().state == "received" } }
+            }
+            null
+        }.also { endpoints += it }
+        media.handle(Answer(fdInvite(e, contents, mandatory = true)))
+        waitFor("received") { media.communications.value.single().state == "received" }
+        Thread.sleep(300) // the 200 to the binding, and what the client does on it
+        assertEquals("received", media.communications.value.single().state)
+    }
+
+    @Test fun messagesOfASessionAreHandledInTheOrderTheyCame() = runBlocking {
+        val (sds, media) = services(FakeServer())
+        val e = PassiveEndpoint().also { endpoints += it }
+        media.handle(Answer(invite(e, "group-sds-session", groupId = group)))
+        waitFor("open") { media.session != null }
+        sds.accept = { m -> if (m.text == "first") kotlinx.coroutines.delay(300); true }
+        for (text in listOf("first", "second", "third")) sdsSend(e, SdsSignalling(1, UUID.randomUUID(), UUID.randomUUID(), sender = bob), text)
+        waitFor("three messages") { sds.inbox.value.size == 3 }
+        assertEquals(listOf("first", "second", "third"), sds.inbox.value.map { it.text })
+    }
+
+    @Test fun communicationsOfferedTogetherAreAllKept() = runBlocking {
+        val (_, media) = services(FakeServer())
+        val e = PassiveEndpoint().also { endpoints += it }
+        repeat(20) {
+            media.clear()
+            val before = media.communications.value.size
+            val jobs = (1..16).map { scope.launch { media.handle(Answer(invite(e, "one-to-one-sds-session"))) } }
+            jobs.forEach { it.join() }
+            assertEquals(16, media.communications.value.size - before)
+            media.flowLost()
+        }
+    }
+
     // Communication release (TS 24.282 §13.2).
 
     @Test fun communicationReleaseCodec() {
