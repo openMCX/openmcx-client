@@ -51,6 +51,22 @@ class PriorityRightsTest {
         assertEquals("<allow-cancel-imminent-peril>", PriorityRights.refusal(p, Request.IMMINENT_CANCEL, ops))
     }
 
+    /**
+     * The real CMS's profile carries the MCData rights of the same names (TS 24.282, urn:3gpp:ns:mcdata:user-profile:1.0)
+     * next to the MCPTT ones: an MCData <allow-emergency-group-call> true does not authorise an MCPTT upgrade (P.12.1 on
+     * the real server).
+     */
+    @Test
+    fun theMcdataRightOfTheSameNameDoesNotAuthorise() {
+        fun mcdata(name: String) = "<$name xmlns=\"urn:3gpp:ns:mcdata:user-profile:1.0\">true</$name>"
+        val p = profile(right("allow-emergency-group-call", false) + right("allow-imminent-peril-call", false) +
+            right("allow-cancel-imminent-peril", false) + mcdata("allow-emergency-group-call") +
+            mcdata("allow-imminent-peril-call") + mcdata("allow-cancel-imminent-peril"))
+        assertEquals("<allow-emergency-group-call>", PriorityRights.refusal(p, Request.EMERGENCY_GROUP, ops))
+        assertEquals("<allow-imminent-peril-call>", PriorityRights.refusal(p, Request.IMMINENT_GROUP, ops))
+        assertEquals("<allow-cancel-imminent-peril>", PriorityRights.refusal(p, Request.IMMINENT_CANCEL, ops))
+    }
+
     @Test
     fun theRightAndTheEntryAuthorise() {
         val rights = right("allow-emergency-group-call", true) + right("allow-imminent-peril-call", true) +

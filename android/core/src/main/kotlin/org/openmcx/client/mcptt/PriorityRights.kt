@@ -35,7 +35,7 @@ object PriorityRights {
      */
     fun refusal(profile: UserProfile?, request: Request, target: String?): String? {
         profile ?: return null
-        fun right(name: String) = if (profile.allows(name)) null else "<$name>"
+        fun right(name: String) = if (profile.allowsMcptt(name)) null else "<$name>"
         fun entry(entry: ProfileEntry?, dedicated: String, local: String, what: String) =
             if (entry != null && (entry.entryInfo == local || (entry.entryInfo == dedicated && target != null && target in entry.uris))) null
             else what

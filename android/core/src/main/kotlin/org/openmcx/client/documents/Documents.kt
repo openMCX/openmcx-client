@@ -62,8 +62,16 @@ data class UserProfile(
     val emergencyGroupEntry: ProfileEntry? = null,
     val imminentGroupEntry: ProfileEntry? = null,
     val emergencyPrivateEntry: ProfileEntry? = null,
+    /**
+     * The MCPTT rights alone: the elements of the MCPTT user profile namespace (and the OpenMCX extension), without the
+     * MCData user profile's elements of the same name (TS 24.282 <allow-emergency-group-call>, <allow-imminent-peril-call>,
+     * <allow-cancel-imminent-peril>, …) that a profile carrying both services also has. Null: [actions].
+     */
+    val mcpttActions: Set<String>? = null,
 ) {
     fun allows(action: String) = action in actions
+    /** An MCPTT right (TS 24.484 §8.3.2.1), not granted by the MCData element of the same name. */
+    fun allowsMcptt(action: String) = action in (mcpttActions ?: actions)
 
     companion object {
         const val NS = "urn:3gpp:mcptt:user-profile:1.0"
@@ -87,6 +95,7 @@ data class UserProfile(
                 // <OnNetwork>/<MCPTTGroupInfo>/<entry>/<uri-entry>
                 groups = root.kids("OnNetwork").flatMap { it.kids("MCPTTGroupInfo") }.flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() },
                 actions = rights(root),
+                mcpttActions = rights(root, setOf(NS, EXTENSION_NS)),
                 // <Common>/<PrivateCall>/<PrivateCallList>/<PrivateCallURI>/<uri-entry>
                 privateCallTargets = common.flatMap { it.kids("PrivateCall") }.flatMap { it.kids("PrivateCallList") }
                     .flatMap { it.kids("PrivateCallURI") }.mapNotNull { it.uriEntry() },
@@ -120,12 +129,12 @@ data class UserProfile(
          * their `<anyExt>`; the MCData rights are elements of the MCData user profile (10.3.2.3). A right
          * is granted when its element is true.
          */
-        private fun rights(root: Element): Set<String> {
+        private fun rights(root: Element, namespaces: Set<String> = setOf(NS, MCDATA_NS, EXTENSION_NS)): Set<String> {
             val out = mutableSetOf<String>()
             fun collect(list: Element) {
                 for (e in list.children()) {
                     if (e.localName == "anyExt" && e.namespaceURI == NS) { collect(e); continue }
-                    if (e.namespaceURI !in setOf(NS, MCDATA_NS, EXTENSION_NS)) continue
+                    if (e.namespaceURI !in namespaces) continue
                     if (e.text().trim() in setOf("true", "1")) out += e.localName
                 }
             }
