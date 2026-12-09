@@ -40,6 +40,7 @@ import org.openmcx.client.mcptt.McpcMessage
 import org.openmcx.client.mcptt.McpcReasonCode
 import org.openmcx.client.mcptt.McpcSessionType
 import org.openmcx.client.mcptt.McpcType
+import org.openmcx.client.mcptt.PrivateServiceRules
 import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcptt.McpttPreSession
 import org.openmcx.client.mcptt.McpttSdp
@@ -733,6 +734,34 @@ class McpttPreSessionTest {
         receiveControl()
         waitFor("reported") { lab.core.requests.any { it.method == "MESSAGE" &&
             infoOf(Multipart.parse(it.contentType, it.body))?.service?.get("transfer-call-outcome") == "success" } }
+    }
+
+    /**
+     * Transferred side: §11.1.8.2.2 p2: the REFER's 2xx, the final success response of §11.1.1.2.2.1, is the success of
+     * the transfer, even when no Connect follows: the server forwarded the call to the target (its forwarding request
+     * and the Disconnect in place of the Connect; suite P.15.2 on the Android bench, client-c's forwarding on).
+     */
+    @Test fun aTransferredCallForwardedOverTheSessionIsASuccess() = runBlocking {
+        val lab = established()
+        onDemandCallFromBob(lab)
+        lab.core.message(McpttInfo.CONTENT_TYPE, McpttInfo(requestUri = alice, callingUserId = bob, calledPartyId = carol,
+            requestType = "transfer-private-call-request").encode(), from = psi)
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 777, ackRequired = true, sessionIdentity = sessionUri, reasonCause = 0))
+        receiveControl()
+        waitFor("reported") { lab.core.requests.any { it.method == "MESSAGE" &&
+            infoOf(Multipart.parse(it.contentType, it.body))?.service?.get("transfer-call-outcome") != null } }
+        val outcome = lab.core.requests.last { it.method == "MESSAGE" &&
+            infoOf(Multipart.parse(it.contentType, it.body))?.service?.get("transfer-call-outcome") != null }
+        assertEquals("success", infoOf(Multipart.parse(outcome.contentType, outcome.body))?.service?.get("transfer-call-outcome"))
+    }
+
+    @Test fun aForwardingRequestNamingTheCalledUserIsTheSuccessOfThePendingRequest() {
+        // §11.1.8.2.2 with §11.1.1.3.2 4) and §6.3.2.6 1) c) i) D): <forwarded-by-mcptt-id> the user called for it.
+        assertEquals(carol, PrivateServiceRules.forwardedFollowUp(carol, carol))
+        assertNull(PrivateServiceRules.forwardedFollowUp(carol, bob))
+        assertNull(PrivateServiceRules.forwardedFollowUp(null, carol))
+        assertNull(PrivateServiceRules.forwardedFollowUp(carol, null))
     }
 
     /**

@@ -44,6 +44,25 @@ class FloorParticipantTest {
         listOf(FloorField.SEQUENCE to FloorMessage.u16(seq), FloorField.GRANTED_PARTY to party.toByteArray()))
 
     /**
+     * TS 24.380 §6.2.4.3.4: a Floor Request goes only from 'U: has no permission'; with the permission (the server's
+     * grant of a queued request, TS 37.579-2 6.2.2 step 9 on the real server) the user's request sends nothing, and says
+     * so (the debug control's "floor request" answers false: an action not performed).
+     */
+    @Test
+    fun aRequestWithThePermissionSendsNothing() = runTest {
+        val p = participant()
+        p.start()
+        assertTrue(p.request()); runCurrent()
+        assertEquals(FloorType.REQUEST, sent.last().type)
+        p.receive(granted(0x11223344L)); runCurrent()
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+        val before = sent.size
+        assertFalse(p.request()); runCurrent()
+        assertEquals(before, sent.size)
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+    }
+
+    /**
      * TS 24.379 §6.4 (§11.1.6.2.1.2): a client asked to take the floor (the listened-to user of a remotely initiated
      * ambient listening call) takes a Floor Granted that comes without a request; any other ignores it.
      */

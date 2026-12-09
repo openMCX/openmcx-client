@@ -267,10 +267,12 @@ class DebugControl(private val context: Context) {
         // the device) is what the burst sends, as for ptt.
         "floor" -> {
             args.firstOrNull { it.endsWith(".wav") }?.let { Engine.fileAudio?.nextSource = java.io.File(it) }
-            when (args.firstOrNull()) { "release" -> mcptt().pttRelease(); "queue" -> mcptt().pttPress(hold = false)
+            // A request that sends no Floor Request (the floor already granted, a request pending or queued) is
+            // an action not performed: false.
+            val sent = when (args.firstOrNull()) { "release" -> { mcptt().pttRelease(); true }; "queue" -> mcptt().pttPress(hold = false)
                 "preempt" -> mcptt().pttPress(preempt = true)
                 else -> mcptt().pttPress() }
-            "ok"
+            if (sent) "ok" else false
         }
         "floor-confirm" -> if (mcptt().confirmFloor()) "ok" else throw IllegalStateException("no queued floor grant awaiting confirmation")
         "queue-status" -> if (mcptt().requestQueuePosition()) "ok" else throw IllegalStateException("no queued floor request")

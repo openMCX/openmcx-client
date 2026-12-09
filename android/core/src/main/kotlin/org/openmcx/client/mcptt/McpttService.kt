@@ -778,6 +778,20 @@ class McpttService(
         // §10.1.1.2.1.1 step 14 d), §10.1.2.2.1.1 step 13 d): the constituent group of a regroup or temporary group.
         val associated = if (groupCall && group != null) regroups.callingConstituent(group) else null
         if (firstToAnswer && protectedMedia) throw CallError("protected first-to-answer calls are not supported")
+        // §10.1.1.2.1.1, §10.1.2.2.1.1 (§6.2.8.1.8) and §11.1.1.2.1.1 (§6.2.8.3.1.1): a priority call the user profile
+        // does not authorise is not requested; the user is told.
+        val priorityRequest = when {
+            priority == "normal" -> null
+            groupCall -> if (priority == "emergency") PriorityRights.Request.EMERGENCY_GROUP else PriorityRights.Request.IMMINENT_GROUP
+            type == CallType.PRIVATE && priority == "emergency" && !firstToAnswer -> PriorityRights.Request.EMERGENCY_PRIVATE
+            else -> null
+        }
+        priorityRequest?.let { request ->
+            PriorityRights.refusal(client.profile, request, if (groupCall) group else peer)?.let {
+                event("$priority call: not authorised by the user profile: $it")
+                throw CallError("not authorised by the user profile: $it")
+            }
+        }
         val resource = resourcePriority(priority)
         // TS 33.180 7.4 (TS 24.379 §11.1.1.2.1.1): a protected private call's media under a new PCK for the called
         // MCPTT ID, offered in a=key-mgmt; 7.3: a protected group call's media under the group's GMK. A call to a
@@ -932,8 +946,10 @@ class McpttService(
             if (overPre) {
                 val referTargets = if (groupCall) listOfNotNull(group) else targets.ifEmpty { listOfNotNull(peer) }
                 val connect = try {
+                    // §11.1.8.2.2 (§11.1.7.2.2, §11.1.9.2.2 the same): the REFER's 2xx, the final success response of
+                    // §11.1.1.2.2.1, is the success of a transfer, remote or forwarding request's call.
                     preSession.originate(call, referTargets, info, offered, PreSessionEntries.headers(type, privAnswerMode, commencement, extra?.replaces),
-                        resource ?: extra?.resourcePriority)
+                        resource ?: extra?.resourcePriority, accepted = { extra?.outcome?.complete(true) })
                 } catch (e: CallError) {
                     // §11.1.9.2.2 (§11.1.8.2.2, §11.1.7.2.2): a 480 "175"/"191" to the REFER is the follow-up's success.
                     if (call.forwardedRefusal) extra?.outcome?.complete(true)
@@ -1663,6 +1679,14 @@ class McpttService(
         // TS 24.379 §17.2 has no upgrade or cancel re-INVITE for an ad hoc group call: its priority is the one it is
         // originated with (§6.2.8.1.21, §6.2.8.1.25), its emergency ends with its release (G.15 "MEAG 3", [hangup]).
         if (call.type == CallType.ADHOC) throw CallError("an ad hoc group call's priority is set when it is originated; release it to end it")
+        // §10.1.1.2.1.3 1), 2), §10.1.2.2.1.4 1), 2) (§6.2.8.1.8), §10.1.2.2.1.5 1), §10.1.1.2.1.5 1) (§6.2.8.1.10),
+        // §11.1.1.2.1.5, §11.1.1.2.1.4 (§6.2.8.3.1.1, §6.2.8.3.1.2): an unauthorised request is not sent; the user is told.
+        PriorityRights.ofChange(call.type == CallType.PRIVATE, emergency, enabled)?.let { request ->
+            PriorityRights.refusal(client.profile, request, if (call.type == CallType.PRIVATE) call.peer else call.groupId)?.let {
+                event("call ${call.id}: not authorised by the user profile: $it")
+                throw CallError("not authorised by the user profile: $it")
+            }
+        }
         val wanted = if (!enabled) "normal" else if (emergency) "emergency" else "imminent"
         val resource = resourcePriority(wanted)
         var info = if (call.type == CallType.PRIVATE) McpttInfo(sessionType = "private", callingUserId = config.userId, clientId = client.config.clientId)
@@ -1886,15 +1910,19 @@ class McpttService(
     /**
      * Push to talk: request the floor. [hold]: the user keeps PTT pressed, so a queued grant is accepted at once
      * (TS 24.380 §6.2.4.9.12); without it a queued grant waits for [confirmFloor] within T132.
-     * [preempt]: with pre-emptive floor priority (§6.2.4.4.11 7.).
+     * [preempt]: with pre-emptive floor priority (§6.2.4.4.11 7.). False when no Floor Request was sent: the user
+     * already has the permission, or a request is pending or queued (TS 24.380 §6.2.4.3.4: only 'U: has no permission').
      */
-    suspend fun pttPress(call: Call? = active, hold: Boolean = true, preempt: Boolean = false) {
+    suspend fun pttPress(call: Call? = active, hold: Boolean = true, preempt: Boolean = false): Boolean {
         val media = call?.media ?: throw CallError("no call")
-        if (media.isStarted && media.duplex) return // no floor: the microphone is already sent
+        if (media.isStarted && media.duplex) return true // no floor: the microphone is already sent
         media.requestedAt = System.currentTimeMillis()
         media.prepareTalk()
         media.floor.autoConfirm = hold
-        media.floor.request(preempt)
+        // The state is read under the floor participant's lock: a Connect or grant being handled settles it first.
+        return media.floor.request(preempt).also { sent ->
+            if (!sent) event("call ${call.id}: no Floor Request: the floor is ${media.floor.state.value}")
+        }
     }
 
     /** Accept a queued grant (TS 24.380 §6.2.4.9.12); false when none awaits acceptance. */
