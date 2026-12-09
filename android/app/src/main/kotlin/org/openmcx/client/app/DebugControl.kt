@@ -1317,6 +1317,11 @@ class DebugControl(private val context: Context) {
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
             .put("mcvideo_pre_session", Engine.mcvideo?.preSession?.status?.value?.let(::videoPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
+            .put("mcdata_regroups", JSONObject().also { o ->
+                McdataExtras.regroups?.state?.value?.regroups?.forEach { (uri, r) ->
+                    o.put(uri, JSONObject().put("type", if (r.userRegroup) "user" else "group").put("preconfigured", r.preconfigured)
+                        .put("groups", JSONArray(r.groups)).put("users", JSONArray(r.users)))
+                } })
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
                     .put("text", m.text).put("status", m.status).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("plane", m.plane)

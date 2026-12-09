@@ -28,6 +28,9 @@ object McdataExtras {
     /** The message store and notification client (TS 24.282 §21.2); null without a configured message store. */
     @Volatile var store: MessageStoreClient? = null
         private set
+    /** The regroups using a preconfigured group this client was told of (TS 24.282 §23.2.1.3, §23.2.1.4). */
+    @Volatile var regroups: org.openmcx.client.mcdata.McdataRegroups? = null
+        private set
     /** The last control of communications storage (§21.3.2.2) and its answer. */
     val storageControl = kotlinx.coroutines.flow.MutableStateFlow<StorageControlResult?>(null)
     @Volatile private var client: McxClient? = null
@@ -40,6 +43,10 @@ object McdataExtras {
         val ipconn = IpconService(scope, ClientMediaPeer(client), { client.ua.contactUri() }, mcdata.ipconnAddress)
         client.handlers.add(0, ipconn)
         ipcon = ipconn
+        // TS 24.282 §23.2.1.3, §23.2.1.4: the participating function's regroup notices (a MESSAGE no other handler takes).
+        val notices = org.openmcx.client.mcdata.McdataRegroups(mcdata.psi) { client.event(it) }
+        client.handlers.add(notices)
+        regroups = notices
         // TS 24.282 §14.2.1: the operational values come from the group document at the GMS (TS 24.481 §6.3.3).
         enhancedStatus = EnhancedStatusService(sds) { group ->
             val token = client.tokens?.accessToken ?: throw IllegalStateException("not signed in")
@@ -85,6 +92,6 @@ object McdataExtras {
 
     fun stop() {
         store?.stop()
-        ipcon = null; enhancedStatus = null; store = null; client = null; storageControl.value = null
+        ipcon = null; enhancedStatus = null; store = null; client = null; storageControl.value = null; regroups = null
     }
 }
