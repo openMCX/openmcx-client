@@ -19,6 +19,9 @@ enum class FdState {
     val active get() = this == UPLOADING || this == SENDING || this == DOWNLOADING
 }
 
+/** TS 24.282 §12.2.1.2 2): one FD notification received for an outgoing file, in the order received. */
+data class FdNotice(val from: String, val type: FdNotificationType, val at: Long)
+
 /** One file sent or offered, keyed by its FD Message ID. */
 data class FdRecord(
     val id: String,
@@ -36,6 +39,11 @@ data class FdRecord(
     val error: String? = null,
     /** Recipient MCData ID to the latest FD notification from them (outgoing). */
     val notifications: Map<String, FdNotificationType> = emptyMap(),
+    /**
+     * TS 24.282 §12.2.1.2 2): every FD notification received (outgoing), each of which the user is told: a recipient's
+     * ACCEPTED followed at once by its COMPLETED leaves only COMPLETED in [notifications].
+     */
+    val notificationLog: List<FdNotice> = emptyList(),
     val completionRequested: Boolean = false,
     val mandatory: Boolean = false,
     val applicationId: Int? = null,
@@ -67,6 +75,8 @@ data class FdRecord(
         url?.let { put("url", it) }; localPath?.let { put("local_path", it) }
         put("state", state.name); put("transferred", transferred); error?.let { put("error", it) }
         put("notifications", buildJsonObject { notifications.forEach { (k, v) -> put(k, v.name) } })
+        if (notificationLog.isNotEmpty()) put("notification_log", buildJsonArray {
+            notificationLog.forEach { n -> add(buildJsonObject { put("from", n.from); put("type", n.type.name); put("at", n.at) }) } })
         put("completion_requested", completionRequested); put("mandatory", mandatory)
         applicationId?.let { put("application_id", it) }
         extendedApplicationId?.let { put("extended_application_id", it.data); put("extended_application_type", it.type) }
@@ -87,6 +97,11 @@ data class FdRecord(
                 url = s("url"), localPath = s("local_path"), state = FdState.valueOf(s("state")!!),
                 transferred = l("transferred") ?: 0, error = s("error"),
                 notifications = (o["notifications"] as? JsonObject)?.mapValues { FdNotificationType.valueOf(it.value.jsonPrimitive.content) } ?: emptyMap(),
+                notificationLog = (o["notification_log"] as? JsonArray)?.map { e ->
+                    val n = e.jsonObject
+                    FdNotice(n["from"]!!.jsonPrimitive.content, FdNotificationType.valueOf(n["type"]!!.jsonPrimitive.content),
+                        n["at"]?.jsonPrimitive?.longOrNull ?: 0)
+                } ?: emptyList(),
                 completionRequested = b("completion_requested"), mandatory = b("mandatory"),
                 applicationId = l("application_id")?.toInt(), accepted = b("accepted"), at = l("at") ?: 0,
                 release = s("release"), controllerPsi = s("controller_psi"),

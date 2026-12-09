@@ -1190,6 +1190,7 @@ class DebugControl(private val context: Context) {
         .put("size", r.metadata.size).put("sha256", r.metadata.sha256).put("url", r.url).put("state", r.state.name.lowercase())
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
+        .put("notification_log", JSONArray(r.notificationLog.map { JSONObject().put("from", it.from).put("type", it.type.name.lowercase()) }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
         .put("available_until", r.metadata.availableUntil).put("modified", r.metadata.modified).put("description", r.metadata.description)
         .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
