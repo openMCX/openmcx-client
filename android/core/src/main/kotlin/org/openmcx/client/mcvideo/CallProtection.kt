@@ -271,6 +271,15 @@ open class CallProtection(
     }
 
     companion object {
+        /**
+         * A STUN message (RFC 7983 §7: first byte 0-3; RFC 8489 §5: the magic cookie): an ICE connectivity check the
+         * server sends to the session's ports (TS 24.379 §4.9, RFC 8445), which this client does not answer. Not SRTP or
+         * SRTCP, so not a packet failing authentication (TS 24.380 §13.3.3): dropped before the protection sees it.
+         */
+        fun isStun(packet: ByteArray, length: Int = packet.size): Boolean =
+            length >= 20 && (packet[0].toInt() and 0xff) < 4 && packet[4] == 0x21.toByte() && packet[5] == 0x12.toByte() &&
+                packet[6] == 0xa4.toByte() && packet[7] == 0x42.toByte()
+
         private const val RECEIVED_STREAMS = 64
         /** The GMKs one group call holds at most (several overlap during a key change, TS 33.180 §5.7.1). */
         private const val EPOCHS = 8

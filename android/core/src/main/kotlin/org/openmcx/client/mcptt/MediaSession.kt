@@ -194,6 +194,7 @@ class MediaSession(
             try { ports.floor.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue }
             catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
+            if (org.openmcx.client.mcvideo.CallProtection.isStun(raw)) continue
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("floor: packet failed authentication, dropped"); null } } ?: raw
             if (clear == null) continue
             val message = try { FloorMessage.decode(clear) } catch (e: FloorCodecError) {
@@ -211,6 +212,7 @@ class MediaSession(
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.audio.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue } catch (e: Exception) { return }
             if (stopped) return
+            if (org.openmcx.client.mcvideo.CallProtection.isStun(buffer, packet.length)) continue
             val received = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue }
             val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, packet.length)) ?: continue
             if (!duplex && !floor.renders(rtp.ssrc)) continue

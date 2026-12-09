@@ -135,6 +135,8 @@ class Call internal constructor(
     @Volatile var adhocParticipants: List<String> = emptyList()
     /** A protected incoming call's keys, opened before it is answered: its PCK (private) or GMK (group). */
     internal var keys: Pair<org.openmcx.client.security.KeyMessage?, org.openmcx.client.security.KeyMessage?> = null to null
+    /** The CSB-ID of the PCK an offered private call is keyed with (TS 33.180 §7.2.1), if any. */
+    val offeredPckId: Long? get() = keys.first?.csbId
     /** A first-to-answer invitee's PCK I_MESSAGE for its answer's a=key-mgmt (§11.1.1.2.1.2 step 5). */
     internal var answerKeyMgmt: String? = null
     /** An ambient listening call (§11.1.6): its type, `remote-init` or `local-init`, and our role, `listening` or `listened-to`. */
@@ -517,6 +519,46 @@ class McpttService(
 
     /** The packet keys of a call whose speech is in the clear: floor control under the CSK when it is protected. */
     internal fun clearSpeech(call: Call): CallProtection? = protection(null, localInitiator = false, gmk = null, call = call)
+
+    /** The packet keys of a call offered to this client (its [Call.keys]: the caller's PCK, or the group's GMK). */
+    internal fun offeredProtection(call: Call): CallProtection? =
+        protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call)
+
+    /** Opens a caller's PCK I_MESSAGE (base64), authenticated as from the caller (TS 33.180 §7.2.1); replaced in tests. */
+    internal var pckAcceptor: suspend (caller: String, encoded: String) -> KeyMessage = { caller, encoded ->
+        (client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")).acceptPck(caller, encoded)
+    }
+
+    /** What a Connect offering a protected call over the pre-established session is answered ([connectKeys]). */
+    internal sealed class ConnectKeying {
+        class Keyed(val pck: KeyMessage?, val gmk: KeyMessage?, val keyGroup: String?) : ConnectKeying()
+        class Refused(val reasonCode: Int, val why: String) : ConnectKeying()
+    }
+
+    /**
+     * The end-to-end keys of a call offered over the pre-established session by [connect] while media is protected
+     * (TS 24.380 §9.2.2.3.2 1. or 2. a), as the Linux client's pre_session_message):
+     *  - a private call: the caller's PCK in the PCK I_MESSAGE field (TS 24.380 §8.3.3.10, §9.3.2.3.3 1 c iv; TS 24.379
+     *    §11.1.1.2.1.2 step 4: authenticated as from the inviting MCPTT user, TS 33.180 §7.2.1), else 'MIKEY-SAKKE
+     *    authentication failed' (TS 24.380 table 8.3.3.6-1);
+     *  - a group call: the GMK of the group whose key the call takes (TS 33.180 §7.3, TS 24.380 §13.3.3 1. A), 2. A):
+     *    the group's own, a regroup's preconfigured group's, a temporary group's), held now; without it 'Not Accepted'.
+     */
+    internal suspend fun connectKeys(connect: McpcMessage): ConnectKeying {
+        if (connect.sessionType == McpcSessionType.PRIVATE) {
+            val message = connect.pckIMessage ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no PCK I_MESSAGE")
+            val caller = connect.invitingUser ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no inviting user")
+            return try {
+                ConnectKeying.Keyed(pckAcceptor(caller, java.util.Base64.getEncoder().encodeToString(message)), null, null)
+            } catch (e: Exception) {
+                ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "PCK of $caller refused: ${e.message}")
+            }
+        }
+        val group = connect.groupIdentity ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no group identity")
+        val keyGroup = callKeyGroupOf(group)
+        val gmk = groupKeys.active(keyGroup) ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no GMK of $keyGroup")
+        return ConnectKeying.Keyed(null, gmk, keyGroup)
+    }
 
     /**
      * The call's packet keys (MCPTT CS-IDs, TS 33.180 annex E): floor control under the CSK (9.4), a private call's

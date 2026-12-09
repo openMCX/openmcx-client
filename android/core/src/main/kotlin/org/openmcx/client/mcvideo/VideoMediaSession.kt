@@ -181,6 +181,7 @@ class VideoMediaSession(
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.control.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
+            if (CallProtection.isStun(raw)) continue
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("control: SRTCP failed to authenticate"); null } } ?: raw.takeIf { protection == null }
             if (clear == null) continue
             val message = try { TransmissionMessage.decode(clear) } catch (e: TransmissionCodecError) {
@@ -216,6 +217,7 @@ class VideoMediaSession(
         while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.video.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
+            if (CallProtection.isStun(buffer, packet.length)) continue
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (rtp.payloadType != videoPt || control.state.value == TxState.HAS_PERMISSION) continue
@@ -262,6 +264,7 @@ class VideoMediaSession(
         while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.audio.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
+            if (CallProtection.isStun(buffer, packet.length)) continue
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (control.state.value == TxState.HAS_PERMISSION || !mayReceive()) continue

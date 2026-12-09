@@ -444,8 +444,28 @@ class McvideoService(
             val key = keys.openGroupMessage(gms, group, KmsDocuments.parseGktpXcapDiff(String(request.body), group, root))
             groupKeys.add(group, key)
             event("group key for $group: GMK %08x".format(key.csbId) + (if (groupKeys.active(group)?.csbId != key.csbId) ", not active yet" else ""))
+            rekeyCalls(group, key)
         } catch (e: Exception) {
             event("group key for $group refused: ${e.message}")
+        }
+    }
+
+    /**
+     * A new GMK of [group] received during calls keyed with it (TS 33.180 §5.7.1, §5.7.2; TS 24.581 §13.3.3): each such
+     * call (a group call on [group], or an ad hoc call whose preconfigured group it is) holds it too, sends under it
+     * from its Activation time and opens media under it at once ([CallProtection.Group.addGroupKey]), as the Linux
+     * client's MCVideo group key notification (mcvideo/service.cpp).
+     */
+    internal fun rekeyCalls(group: String, key: KeyMessage) {
+        for (call in _calls.value) {
+            if (call.state == "released") continue
+            val keys = call.media?.protection as? CallProtection.Group ?: continue
+            if ((call.securityGroup ?: call.groupId) != group) continue
+            try {
+                if (keys.addGroupKey(key)) event("call ${call.id}: re-keyed with the GMK %08x of $group".format(key.csbId))
+            } catch (e: Exception) {
+                event("call ${call.id}: GMK %08x of $group not taken: ${e.message}".format(key.csbId))
+            }
         }
     }
 

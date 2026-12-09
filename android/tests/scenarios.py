@@ -3906,6 +3906,78 @@ class Lab:
         self.hangup(A)
         self.idle_everywhere([A, B, C])
 
+    def s107_pre_protected_connect(self) -> None:
+        """TS 24.380 §9.2.2.3.2 with TS 33.180 §7.3 and §7.2.1 (as the Linux client) on a lab made with --pre-established
+        --protected: bob holds a pre-established session (offered RTP/SAVP); alice's protected group call reaches him by
+        Connect over it, keyed with the group's GMK; her protected private call reaches him by Connect carrying her PCK in
+        the PCK I_MESSAGE field, which he authenticates as from alice and keys the call with. The speech is opened at
+        each end; the calls end by Disconnect, leaving the session free."""
+        if not self.needs("protected", "S107") or not self.needs("pre_established", "S107"):
+            return
+        self.mcptt_pre_establish(B)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call (on demand) is established",
+                   call["state"] == "established" and call.get("protected") is True and not call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's leg arrived by Connect over his session, keyed with the group's GMK",
+                   got["pre_established"] and got["group"] == GROUP and got.get("protected") is True and got.get("gmk_id") == call.get("gmk_id"),
+                   call={k: got.get(k) for k in ("pre_established", "group", "protected", "gmk_id")}, alice_gmk=call.get("gmk_id"))
+        self.check("bob's session is in use", self.mcptt_pre(B)["control"] == "in-use")
+        self.established(C)
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0), call=self.call(B))
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(B, "bob's session free after the group call")
+        call = self.cmd(A, "private", MCPTT[B])
+        self.check("alice's protected private call (on demand) is established",
+                   call["state"] == "established" and call.get("protected") is True and not call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's private call arrived by Connect over his session, keyed with alice's PCK",
+                   got["pre_established"] and got.get("protected") is True and got.get("pck_id") is not None,
+                   call={k: got.get(k) for k in ("pre_established", "protected", "type", "pck_id")})
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0), call=self.call(B))
+        self.hangup(A)
+        self.idle_everywhere([A, B])
+        self.mcptt_pre_free(B, "bob's session free after the private call")
+        self.cmd(B, "pre-session-release")
+
+    def v11_gmk_rekey_in_call(self) -> None:
+        """TS 33.180 §5.7.1, §5.7.2, §7.4.2 with TS 24.581 §13.3.3 on a lab made with --protected --mcvideo: a new GMK of the
+        group (the GMS's new epoch, notified by GKTP NOTIFY) during a protected MCVideo group call re-keys it at both
+        members (as the Linux client's mcvideo/service.cpp): the call holds both GMKs and sends under the new one; the
+        transmission control goes on across the change; the next call is keyed with the new GMK."""
+        if not self.needs("protected", "V11"):
+            return
+        self.cmd(A, "video-group", GROUP, timeout=30)
+        got = {}
+        for c in (A, B):
+            got[c] = self.wait(f"{c}'s protected video group call is up", lambda c=c: (v := self.video(c)) and v["state"] == "established" and v)
+        old = {c: got[c].get("gmk_id") for c in (A, B)}
+        self.check("both members key the video call with the group's GMK", all(got[c].get("protected") for c in (A, B)) and
+                   None not in old.values() and len(set(old.values())) == 1, gmk=old)
+        self.check("the lab's GMS starts a new GMK epoch for the group", self.gms_rekey(GROUP))
+        for c in (A, B):
+            v = self.wait(f"{c}'s video call is re-keyed with the new GMK", lambda c=c: (x := self.video(c)) and len(x.get("gmk_ids") or []) >= 2
+                          and x.get("gmk_id") not in (None, old[c]) and x, timeout=30)
+            self.check(f"{c} holds both GMKs and sends under the new one", v["gmk_ids"][0] == old[c] and v["gmk_id"] == v["gmk_ids"][-1],
+                       gmk_ids=v.get("gmk_ids"), gmk_id=v.get("gmk_id"))
+        new = {c: self.video(c).get("gmk_id") for c in (A, B)}
+        self.check("the members agree on the new GMK", len(set(new.values())) == 1, gmk=new)
+        r = self.cmd(A, "video-transmit", "2", timeout=30)
+        self.check("alice is granted a transmission after the change", r.get("granted") is True, result=r)
+        self.wait("bob receives it", lambda: "taken by sip:alice.mcvideo@mcx.test" in " ".join(self.video_events(B)))
+        self.check("the call is still established at both members", all(self.video(c)["state"] == "established" for c in (A, B)))
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        call = self.cmd(A, "video-group", GROUP, timeout=30)
+        self.check("the next video call uses the new GMK", call.get("gmk_id") == new[A], call={k: call.get(k) for k in ("gmk_id", "gmk_ids")})
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+
     SCENARIOS = {"S1": s1_startup, "S2": s2_private_automatic, "S3": s3_private_manual, "S4": s4_group, "S5": s5_adhoc, "S6": s6_sds,
                  "S7": s7_refresh_and_recovery, "S8": s8_lifecycle, "S9": s9_impaired, "S10": s10_latency,
                  "S11": s11_product, "S12": s12_private_no_floor, "S13": s13_location,
@@ -3919,7 +3991,7 @@ class Lab:
                  "S23": s23_remote_affiliation, "S24": s24_group_dynamic_data,
                  "V1": v1_transmission_control, "V2": v2_adhoc, "V3": v3_priority_extras, "V4": v4_settings_and_gdd, "V5": v5_kms,
                  "V6": v6_affiliation, "V7": v7_alias_binding, "V8": v8_remote_group_selection,
-                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc,
+                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc, "V11": v11_gmk_rekey_in_call, "S107": s107_pre_protected_connect,
                  "S40": s40_location_aliases, "S41": s41_rules_affiliation, "S42": s42_group_mandatory_area,
                  "S43": s43_group_geographic_area, "S44": s44_emergency_alert_area, "S45": s45_seal_location,
                  "S25": s25_first_to_answer, "S26": s26_chat, "S27": s27_broadcast, "S28": s28_adhoc_criteria,

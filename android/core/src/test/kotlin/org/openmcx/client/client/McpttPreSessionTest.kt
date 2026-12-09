@@ -1055,7 +1055,9 @@ class McpttPreSessionTest {
 
         /** The floor asked for, granted and released in [c]: both directions of its floor control. */
         suspend fun talk(c: Call, during: suspend (Call) -> Unit = {}) {
-            waitFor("established") { c.state == "established" && c.media?.isStarted == true }
+            // The floor participant leaves 'start-stop' just after the media start (MediaSession.start).
+            waitFor("established") { c.state == "established" && c.media?.isStarted == true &&
+                c.media!!.floor.state.value != org.openmcx.client.mcptt.FloorState.START_STOP }
             lab.service.pttPress(c)
             request()
             val before = c.floorEvents.size
@@ -1273,20 +1275,86 @@ class McpttPreSessionTest {
         assertTrue(lab.service.preSession.usable)
     }
 
+    private fun ackOf(function: Function) =
+        McpcMessage.decode(generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) })!!.reasonCode
+
+    @Suppress("UNCHECKED_CAST")
+    private fun groupKeysOf(lab: Lab) =
+        McpttService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.service) as GroupKeys
+
     /**
-     * The same with protected media (TS 24.380 §9.2.2.3.2 2.): a call offered by Connect that this client would have to
-     * key end to end is acknowledged 'Not Accepted', under the CSK.
+     * TS 24.380 §9.2.2.3.2 with TS 33.180 §7.3 (as the Linux client): with protected media, the session is offered RTP/SAVP
+     * (TS 24.379 §8.2.1, §6.2.1), and a group call offered by Connect is accepted and keyed with the group's GMK: its
+     * speech under the GMK, its floor control under the CSK; a group whose GMK is not held is 'Not Accepted'.
      */
-    @Test fun aProtectedConnectNeedingEndToEndKeysIsNotAccepted() = runBlocking {
+    @Test fun aProtectedGroupCallOfferedByConnectIsKeyedWithTheGmk() = runBlocking {
         val lab = start()
         protect(lab, media = true)
+        val gmk = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000021, Mikey.nowNtp() - 100)
+        groupKeysOf(lab).add(group, gmk)
+        lab.service.preSession.establish()
+        assertTrue(String(preInvite(lab).body).contains("RTP/SAVP"))
+        val function = Function(lab)
+        function.send(connect(McpcSessionType.PREARRANGED, group = "sip:unkeyed@mcx.test", from = bob).copy(ssrc = function.ssrc).encode())
+        assertEquals(McpcReasonCode.NOT_ACCEPTED, ackOf(function))
+        assertTrue(lab.service.calls.value.isEmpty())
+        function.send(connect(McpcSessionType.PREARRANGED, group = group, from = bob).copy(ssrc = function.ssrc).encode())
+        assertEquals(McpcReasonCode.ACCEPTED, ackOf(function))
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertTrue(c.preEstablished)
+        val protection = c.media!!.protection as CallProtection.Group
+        assertEquals(gmk.csbId, protection.gmkId)
+        assertTrue(protection.protectsControl)
+        assertTrue(c.media!!.local.protected)
+        function.talk(c)
+        // The server's ICE connectivity checks (STUN, RFC 8489) on the session's ports are no packets failing authentication.
+        val stun = byteArrayOf(0, 1, 0, 0, 0x21, 0x12, 0xa4.toByte(), 0x42) + ByteArray(12) { it.toByte() }
+        function.sendRaw(stun)
+        val audio = McpttSdp.remote(String(preInvite(lab).body)).audioPort
+        serverAudio.send(DatagramPacket(stun, stun.size, InetSocketAddress("127.0.0.1", audio)))
+        Thread.sleep(300)
+        assertEquals(0, protection.failures)
+        function.send(McpcMessage(McpcType.DISCONNECT, function.ssrc, ackRequired = true, sessionIdentity = callIdentity).encode())
+        waitFor("released") { lab.service.preSession.usable && lab.service.calls.value.isEmpty() }
+    }
+
+    /**
+     * TS 24.380 §9.2.2.3.2 with §8.3.3.10 and TS 24.379 §11.1.1.2.1.2 step 4 (as the Linux client): a protected private
+     * call offered by Connect is keyed with the caller's PCK of its PCK I_MESSAGE field, authenticated as from the
+     * inviting user; one without it, or that fails authentication, is acknowledged 'MIKEY-SAKKE authentication failed'.
+     */
+    @Test fun aProtectedPrivateCallOfferedByConnectIsKeyedWithItsPck() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        val pck = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x10000021, Mikey.nowNtp())
+        val iMessage = byteArrayOf(1, 2, 3, 4, 5)
+        val opened = CopyOnWriteArrayList<Pair<String, String>>()
+        lab.service.pckAcceptor = { caller, encoded ->
+            opened += caller to encoded
+            if (encoded != java.util.Base64.getEncoder().encodeToString(iMessage)) throw IllegalStateException("not authentic")
+            pck
+        }
         lab.service.preSession.establish()
         val function = Function(lab)
         function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
-        val ack = generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) }
-        assertEquals(McpcReasonCode.NOT_ACCEPTED, McpcMessage.decode(ack)!!.reasonCode)
+        assertEquals(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, ackOf(function))
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc, pckIMessage = byteArrayOf(9)).encode())
+        assertEquals(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, ackOf(function))
         assertTrue(lab.service.calls.value.isEmpty())
-        assertTrue(lab.service.preSession.usable)
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc, pckIMessage = iMessage).encode())
+        assertEquals(McpcReasonCode.ACCEPTED, ackOf(function))
+        assertEquals(bob, opened.last().first)
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertEquals(pck to null, c.keys)
+        val protection = c.media!!.protection!!
+        assertTrue(protection !is CallProtection.Group && protection.protectsMedia && protection.protectsControl)
+        // The caller (the PCK's initiator) sends on CS-ID 0, which this client opens.
+        val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
+        val caller = CallProtection.privateCall(null, pck, localInitiator = true, mcvideo = false)
+        assertTrue(rtp.contentEquals(protection.unprotectRtp(caller.protectRtp(rtp)!!)))
+        function.talk(c)
     }
 
     /**

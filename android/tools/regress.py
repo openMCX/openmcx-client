@@ -124,6 +124,10 @@ UNITS = [
     # scenarios are homed in pre-established.
     unit("pre-established-split", ["mcptt", "pre-established", "split", "peer"], PM + ["--fixture-arg=--split"],
          ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
+    # Protected calls offered over an MCPTT pre-established session (S107): a group call's Connect keyed with the GMK, a
+    # private call's with the caller's PCK of its PCK I_MESSAGE.
+    unit("pre-established-protected", ["mcptt", "pre-established", "protected"], PM + ["--protected"], ["S1", "S107"],
+         also=["S1"]),
     # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],
          keys("S", 1, 16, (25, 27), 29, 88), also=["S1"]),
@@ -148,9 +152,9 @@ UNITS = [
     unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority", "--pre-established"],
          keys("S", 1, (32, 39), 86, 87, 90, 91), also=["S1"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
-    # the clear scenarios run again under protection; a new GMK during a group call re-keys it (S106).
+    # the clear scenarios run again under protection; a new GMK during a group call re-keys it (S106, MCVideo V11).
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
-         keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84, 106),
+         keys("S", (1, 6), 12, 16) + keys("V", (1, 6), 11) + keys("S", (60, 66), 80, 81, 83, 84, 106),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
