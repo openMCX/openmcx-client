@@ -213,12 +213,14 @@ object McvideoSdp {
     /**
      * RFC 3264 §6.1: a `sendonly` offer is answered `recvonly` and a `recvonly` one `sendonly`. With [receiveOnly] (the
      * called user of a one-to-one video push, TS 24.281 §13.2.2.2, who only watches) a `sendrecv` offer is answered
-     * `recvonly`, which §6.1 allows, and a `recvonly` one `inactive`.
+     * `recvonly`, which §6.1 allows, and a `recvonly` one `inactive`. With [sendOnly] (the viewed-to user of an ambient
+     * viewing call, TS 24.281 §15.2.1.2 step 7, whose camera is viewed) a `sendrecv` offer is answered `sendonly` and a
+     * `sendonly` one `inactive`.
      */
-    fun answerDirection(offered: String, receiveOnly: Boolean = false): String = when (offered) {
-        "sendonly" -> "recvonly"
+    fun answerDirection(offered: String, receiveOnly: Boolean = false, sendOnly: Boolean = false): String = when (offered) {
+        "sendonly" -> if (sendOnly) "inactive" else "recvonly"
         "recvonly" -> if (receiveOnly) "inactive" else "sendonly"
-        "sendrecv" -> if (receiveOnly) "recvonly" else "sendrecv"
+        "sendrecv" -> if (receiveOnly) "recvonly" else if (sendOnly) "sendonly" else "sendrecv"
         else -> offered
     }
 

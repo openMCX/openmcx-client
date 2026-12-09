@@ -79,6 +79,18 @@ data class McvideoInfo(
     val unbindingAlias: String? = null,
     val affiliationRequired: Boolean? = null,
     val groupChangeOutcome: String? = null,
+    /**
+     * In `<anyExt>`: the <resp-type> of the server's response MESSAGE to this user's participant criteria modification
+     * of an ad hoc group emergency alert (TS 24.281 §12.1A.1.5), "ad-hoc-emergency-alert-participant-criteria-modification".
+     */
+    val respType: String? = null,
+    /**
+     * In `<anyExt>` (§6.2.0.1, §6.3.3.1.25): the notification of an ad hoc group call redirection (§22.2.7.1):
+     * <forwarding-reason> "migrated", the migrating user's <partner-mcvideo-id> and <primary-mcvideo-id>.
+     */
+    val forwardingReason: String? = null,
+    val partnerId: String? = null,
+    val primaryId: String? = null,
 ) {
     fun encode(): String = Xml.document("mcvideoinfo", NAMESPACE) {
         element("mcvideo-Params") {
@@ -100,7 +112,8 @@ data class McvideoInfo(
             if (emergencyAlertArea != null || groupGeoArea != null || ambientViewingType != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null || adhocEmergency != null ||
                 functionalAlias != null || calledFunctionalAlias != null || callToFunctionalAlias != null || reqType != null ||
                 endToEndSecurity != null || preconfiguredGroupId != null || requestType != null || responseType != null || releaseReason != null ||
-                binding != null || bindingAlias != null || unbindingAlias != null || affiliationRequired != null || groupChangeOutcome != null) element("anyExt") {
+                binding != null || bindingAlias != null || unbindingAlias != null || affiliationRequired != null || groupChangeOutcome != null ||
+                respType != null || forwardingReason != null || partnerId != null || primaryId != null) element("anyExt") {
                 leaf("ambient-viewing-type", ambientViewingType)
                 leaf("call-participants-criteria", participantCriteria)
                 leaf("adhoc-emergency-ind", adhocEmergency?.toString())
@@ -125,6 +138,10 @@ data class McvideoInfo(
                 leaf("binding-ind", binding?.toString())
                 leaf("binding-fa-uri", bindingAlias)
                 leaf("unbinding-fa-uri", unbindingAlias)
+                wrapped("resp-type", respType, "mcvideoString")
+                wrapped("partner-mcvideo-id", partnerId, "mcvideoURI")
+                wrapped("primary-mcvideo-id", primaryId, "mcvideoURI")
+                leaf("forwarding-reason", forwardingReason)
             }
         }
     }
@@ -179,6 +196,8 @@ data class McvideoInfo(
                 requestType = ext("request-type"), responseType = ext("response-type"),
                 binding = flag("binding-ind"), bindingAlias = ext("binding-fa-uri"), unbindingAlias = ext("unbinding-fa-uri"),
                 affiliationRequired = flag("affiliation-required"), groupChangeOutcome = ext("selected-group-change-outcome"),
+                respType = ext("resp-type"), forwardingReason = ext("forwarding-reason"),
+                partnerId = ext("partner-mcvideo-id"), primaryId = ext("primary-mcvideo-id"),
             )
         }
     }

@@ -126,6 +126,39 @@ class VideoMediaSessionTest {
         server.forEach { it.close() }
     }
 
+    /**
+     * A camera that cannot start (none on the device) does not end the granted transmission: its audio goes out all the
+     * same, and the release still sends the Transmission end request (TS 24.581 §6.2.4.5.3).
+     */
+    @Test fun grantedTransmissionWithoutACameraSendsAudio() = runBlocking {
+        val server = listOf(DatagramSocket(0, loopback), DatagramSocket(0, loopback), DatagramSocket(0, loopback))
+        val ports = VideoPorts.bind(loopback, 30000..30400)
+        val local = LocalVideoMedia("127.0.0.1", ports.audio.localPort, ports.video.localPort, ports.control.localPort, 111, 222, 333)
+        val noCamera = object : VideoDevices {
+            override fun capture(format: VideoFormat, output: (EncodedPicture) -> Unit): VideoCapture = throw NoSuchElementException("no camera")
+            override fun renderer() = devices.renderer()
+        }
+        val events = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val session = VideoMediaSession(scope, ports, local, VideoFormat(320, 240, 15, 300_000), noCamera, codecs, silence, 2) { events += it }
+        session.start(RemoteVideoMedia("127.0.0.1", server[0].localPort, 96, false, server[1].localPort, 97, server[2].localPort, 4242, null), 97)
+        delay(100)
+        session.control.request()
+        val (_, from) = receive(server[2])!!
+        val granted = TransmissionMessage(TxType.GRANTED, 111, fields = listOf(
+            TxField.AUDIO_SSRC to TransmissionMessage.ssrcValue(0xaaaa), TxField.VIDEO_SSRC to TransmissionMessage.ssrcValue(0xbbbb))).encode()
+        server[2].send(DatagramPacket(granted, granted.size, from))
+        val audio = RtpPacket.parse(receive(server[0])!!.first)!!
+        assertEquals(0xaaaaL, audio.ssrc)
+        assertEquals(TxState.HAS_PERMISSION, session.control.state.value)
+        assertTrue(events.toString(), events.any { it.startsWith("camera failed") })
+        assertEquals(null, receive(server[1], 300))
+        session.control.release()
+        var released = false
+        while (!released) released = TransmissionMessage.decode(receive(server[2])!!.first).type == TxType.END_REQUEST
+        session.stop()
+        server.forEach { it.close() }
+    }
+
     @Test fun receptionIsAcceptedAndVideoDecodedFromTheKeyPicture() = runBlocking {
         val server = listOf(DatagramSocket(0, loopback), DatagramSocket(0, loopback), DatagramSocket(0, loopback))
         val ports = VideoPorts.bind(loopback, 30000..30400)

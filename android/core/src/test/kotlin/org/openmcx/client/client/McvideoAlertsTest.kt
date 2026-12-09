@@ -44,4 +44,22 @@ class McvideoAlertsTest {
         assertEquals(3, lab.sent("MESSAGE").size)
         lab.sent("MESSAGE").drop(1).forEach { assertEquals(report, lab.part(it, EmergencyLocation.CONTENT_TYPE)) }
     }
+
+    /**
+     * §12.1A.1.5: the server's response MESSAGE to this user's criteria modification (<adhoc-alert-ind-rcvd> "true" and
+     * <resp-type> "ad-hoc-emergency-alert-participant-criteria-modification", no <adhoc-alert-ind>): the ad hoc group and
+     * the criteria stored (1)) and the MESSAGE answered 200 (OK) (3)).
+     */
+    @Test fun criteriaModificationResponseAnswered() = runBlocking {
+        val lab = lab("allow-activate-adhoc-group-emergency-alert")
+        val alerts = EmergencyAlerts(lab.client, LocationService.MCVIDEO, "sip:mcvideo@mcx.test", ALICE)
+        lab.client.handlers.add(0, alerts)
+        lab.core.answers.clear()
+        assertEquals(200, lab.message(McvideoInfo(requestUri = ALICE, callingGroupId = "sip:adhoc-7@mcx.test",
+            clientId = lab.client.config.clientId, participantCriteria = "member:$A", adhocAlertReceived = true,
+            respType = "ad-hoc-emergency-alert-participant-criteria-modification")))
+        lab.waitFor("criteria stored") { alerts.adhoc.value != null }
+        assertEquals("sip:adhoc-7@mcx.test", alerts.adhoc.value?.group)
+        assertEquals("member:$A", alerts.adhoc.value?.criteria)
+    }
 }

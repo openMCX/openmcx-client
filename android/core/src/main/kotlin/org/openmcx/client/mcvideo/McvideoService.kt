@@ -39,6 +39,7 @@ import org.openmcx.client.media.SpeechCodecFactory
 import org.openmcx.client.media.VideoDevices
 import org.openmcx.client.mcptt.AdhocPriorityStates
 import org.openmcx.client.mcptt.AdhocPriorityTransitions
+import org.openmcx.client.mcptt.GroupCallRules
 import org.openmcx.client.mcptt.GroupPriorityStates
 import org.openmcx.client.mcptt.GroupPriorityStore
 import org.openmcx.client.mcptt.Mea
@@ -174,6 +175,14 @@ interface VideoCallListener {
     fun priorityStates() {}
 }
 
+/**
+ * TS 24.281 §22.2.7.1: a notification of an ad hoc group call redirection: [partner], the migrating user's partner
+ * MCVideo ID, and [primary], their primary MCVideo ID, in the ad hoc group [group] (§6.3.3.1.25); [inCall] while this
+ * client is in that group's call.
+ */
+data class AdhocRedirection(val group: String?, val partner: String?, val primary: String?, val inCall: Boolean,
+                            val at: Long = System.currentTimeMillis())
+
 /** An emergency alert (§11.2) raised by [user] on [group], with where they were. */
 data class VideoAlert(val user: String, val group: String?, val active: Boolean, val location: EmergencyLocation?,
                       val at: Long = System.currentTimeMillis())
@@ -206,6 +215,9 @@ class McvideoService(
     private val _alerts = MutableStateFlow<Map<String, VideoAlert>>(emptyMap())
     /** Active emergency alerts of other members, by their MCVideo ID. */
     val alerts: StateFlow<Map<String, VideoAlert>> = _alerts
+    private val _redirections = MutableStateFlow<List<AdhocRedirection>>(emptyList())
+    /** The ad hoc group call redirections notified (§22.2.7.1 1)), the latest last. */
+    val redirections: StateFlow<List<AdhocRedirection>> = _redirections
     private val _recordings = MutableStateFlow<List<String>>(emptyList())
     /** URLs of this user's pushes to the server, newest last: videos to pull again. */
     val recordings: StateFlow<List<String>> = _recordings
@@ -248,6 +260,9 @@ class McvideoService(
 
     /** The pre-established session (TS 24.281 §8); none unless provisioned and asked for. */
     val preSession = McvideoPreSession(this)
+
+    /** The regroups using a preconfigured group the server notified (TS 24.281 §21.2.1.3, §21.2.1.4). */
+    val regroups = McvideoRegroups({ config.psi }, ::event)
 
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
@@ -507,6 +522,9 @@ class McvideoService(
     internal fun newMedia(call: VideoCall, ports: VideoPorts, local: LocalVideoMedia) = VideoMediaSession(scope, ports, local, format,
         video, codecs, audio, client.config.media.amrWbMode) { event("call ${call.id}: $it") }.also { media ->
         media.ownUser = config.userId
+        // TS 24.581 §6.2.4.3.2 step 2b, §6.2.5.3.3 step 1b: an emergency or imminent peril call's requests say so, as
+        // the call is when each is made (upgraded or cancelled since).
+        media.indicator = { TxIndicator.of(call.priority) }
         media.events = object : TransmissionListener {
             override fun granted(audioSsrc: Long?, videoSsrc: Long?, durationSeconds: Int?) = note(call, "granted${durationSeconds?.let { " ${it}s" } ?: ""}")
             override suspend fun stopTransmitting() = note(call, "stop transmitting")
@@ -566,9 +584,23 @@ class McvideoService(
     suspend fun groupCall(group: String = groupSelection.selected ?: throw CallError("no MCVideo group"), priority: String = "normal",
                           implicit: Boolean = false, alert: Boolean = false): VideoCall {
         if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
+        requireCallsAllowed(group)
         val used = priorityOf(group, priority, adhoc = false)
         return originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "prearranged").also {
             it.priority = used; it.priorityAsked = used == priority; it.alertAsked = alert; it.implicitAsked = implicit }, null)
+    }
+
+    /**
+     * TS 24.281 §9.2.1.2.1.1 and §9.2.2.2.1.1 (the first paragraph): a group whose document has
+     * <preconfigured-group-use-only> "true" is not called: the user is told (1)) and nothing is sent (2)). A group this
+     * client has no document of yet (one affiliated to after the start-up) has it read now (TS 24.481 §6.3.14); a document
+     * that cannot be read leaves the decision to the server, as for MCPTT.
+     */
+    private suspend fun requireCallsAllowed(group: String) {
+        if (group !in client.groupDocuments)
+            withTimeoutOrNull(GROUP_DOCUMENT_WAIT_MS) { runCatching { client.refreshGroupDocument(group) } }
+        if (!GroupCallRules.callsAllowed(client.groupDocuments[group]?.preconfiguredUseOnly))
+            throw CallError("calls are not allowed on the preconfigured group $group")
     }
 
     /**
@@ -590,6 +622,7 @@ class McvideoService(
     suspend fun joinChat(group: String = config.chatGroups.firstOrNull() ?: throw CallError("no MCVideo chat group"),
                          priority: String = "normal", alert: Boolean = false): VideoCall {
         if (alert && priority != "emergency") throw CallError("an emergency alert goes with an emergency call")
+        requireCallsAllowed(group)
         val used = priorityOf(group, priority, adhoc = false)
         return originate(VideoCall(ids.incrementAndGet(), true, null, true, group, "chat").also {
             it.priority = used; it.priorityAsked = used == priority; it.alertAsked = alert }, null)
@@ -1046,7 +1079,7 @@ class McvideoService(
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
         if (preSession.handle(tx)) return true
-        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || receiveAlert(tx))) return true
+        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || regroups.handle(tx) || receiveRedirection(tx) || receiveAlert(tx))) return true
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "xcap-diff") {
             val group = keySubscriptions.group(request.callId) ?: return false
             keyNotify(group, tx)
@@ -1175,7 +1208,11 @@ class McvideoService(
             // §10.2.2.2.2 8) c): "Manual" as for Answer-Mode "Manual".
             answerModeToken(request.headers["Priv-Answer-Mode"]) == "manual" && sessionType in ONE_TO_ONE -> true
             answerModeToken(request.headers["Answer-Mode"]) == "manual" -> true
-            answerModeToken(request.headers["Answer-Mode"]) == "auto" -> answerMode == "manual"
+            // §9.2.1.2.1.2 7), 8) and §22.2.2.1.2 10), 11): a group or ad hoc group call's Answer-Mode decides its
+            // commencement mode; "Auto" with the service setting manual is answered automatically, this client allowing
+            // it (7) b), 10) b)), as "Manual" with the setting automatic is answered manually (8) b), 11) b)). The
+            // server's Answer-Mode is the setting this client published (TS 24.281 §7.2.3).
+            answerModeToken(request.headers["Answer-Mode"]) == "auto" -> sessionType in ONE_TO_ONE && answerMode == "manual"
             else -> answerMode == "manual"
         }
         if (!call.hidden) listener?.incoming(call)
@@ -1197,14 +1234,18 @@ class McvideoService(
         }
         // A pulled user transmits at once: its answer requests the transmission implicitly (§12.2.2.2 step 1); so does
         // the viewed-to user of a remotely initiated ambient viewing call (§15.2.1.1 step 13).
+        // TS 24.281 §15.2.1.2 step 7: an ambient viewing call's media go one way, from the viewed-to user to the viewing
+        // user (§15.2.1.1: the originator's offer is "recvonly" or "sendonly" by its role, RFC 3264 §6.1).
+        val direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH || call.ambientRole == "viewing",
+            sendOnly = call.ambientRole == "viewed-to")
         // RFC 3891 with §6.2.3.1.1 6): an INVITE replacing the pre-established session is answered with the session's media.
         val replaces = request.headers["Replaces"]
         val replaced = replaces?.let { preSession.handOver(it) }
         val (ports, local) = try {
             replaced?.let { (p, l) -> p to l.copy(implicitRequest = (sessionType == PULL || call.concealed) && remote.transmissionControl,
-                direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH), protected = remote.protected) }
+                direction = direction, protected = remote.protected) }
                 ?: bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
-                direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH)).let { (p, l) -> p to l.copy(protected = remote.protected) }
+                direction = direction).let { (p, l) -> p to l.copy(protected = remote.protected) }
         } catch (e: Exception) {
             tx.respond(480); release(call, "no media ports"); return
         }
@@ -1384,6 +1425,24 @@ class McvideoService(
      * Another member's alert or its cancellation, or a group's emergency or imminent peril state notification, from the
      * server (§11.2.1.3, §9.2.5.2.2); false when [tx] is neither.
      */
+    /**
+     * TS 24.281 §22.2.7.1: a "SIP MESSAGE request with notification of ad hoc group call redirection" (§6.2.0.1: <anyExt>
+     * with <forwarding-reason> "migrated", §6.3.3.1.25): the user notified (step 1) and the MESSAGE answered 200 (OK)
+     * (step 2). False for any other MESSAGE.
+     */
+    private suspend fun receiveRedirection(tx: ServerTransaction): Boolean {
+        val info = Multipart.parse(tx.request.contentType, tx.request.body).firstOrNull { it.mediaType == McvideoInfo.CONTENT_TYPE }
+            ?.let { runCatching { McvideoInfo.parse(it.text) }.getOrNull() } ?: return false
+        if (info.forwardingReason != "migrated") return false
+        tx.respond(200)
+        val group = info.callingGroupId
+        val inCall = active?.let { it.isAdhoc && group != null && it.groupId == group } == true
+        _redirections.value = (_redirections.value + AdhocRedirection(group, info.partnerId, info.primaryId, inCall)).takeLast(20)
+        event("ad hoc group call ${group ?: ""} redirected: ${info.primaryId} migrated, now ${info.partnerId}")
+        active?.takeIf { inCall }?.let { note(it, "redirected: ${info.primaryId} now ${info.partnerId}") }
+        return true
+    }
+
     private suspend fun receiveAlert(tx: ServerTransaction): Boolean {
         val request = tx.request
         val parts = Multipart.parse(request.contentType, request.body)
@@ -1792,6 +1851,13 @@ class McvideoService(
     suspend fun queuePosition(call: VideoCall? = active): Boolean =
         call?.media?.takeIf { it.isStarted }?.control?.queuePositionRequest() ?: throw CallError("no established video call")
 
+    /**
+     * TS 24.581 §6.2.5.3.3: the user asks to receive the current transmission (again after the server ended its reception);
+     * false when there is no transmission to receive ([TransmissionParticipant.requestToReceive]).
+     */
+    suspend fun receive(call: VideoCall? = active): Boolean =
+        call?.media?.takeIf { it.isStarted }?.control?.requestToReceive() ?: throw CallError("no established video call")
+
     /** TS 24.581 §6.2.5.5.3: stop receiving the current transmission; false when not receiving. */
     suspend fun endReception(call: VideoCall? = active): Boolean =
         call?.media?.takeIf { it.isStarted }?.control?.endReception() ?: throw CallError("no established video call")
@@ -1919,6 +1985,8 @@ class McvideoService(
     companion object {
         /** How long a protected group call waits for the group's GMK before giving up. */
         const val GROUP_KEY_WAIT_MS = 10_000L
+        /** How long a group call waits for the document of a group it has none of (<preconfigured-group-use-only>). */
+        const val GROUP_DOCUMENT_WAIT_MS = 3_000L
         const val ALLOW = "INVITE, ACK, CANCEL, BYE, UPDATE, INFO, MESSAGE, NOTIFY, OPTIONS"
         const val MANUAL_ANSWER_MS = 20_000L
         const val PUSH = "one-to-one video push"
