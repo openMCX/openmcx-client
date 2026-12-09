@@ -866,6 +866,43 @@ class McpttPreSessionTest {
         assertEquals("released", c.state)
     }
 
+    private fun oneSpeechPacket(audioPort: Int) {
+        val rtp = org.openmcx.client.media.RtpPacket(McpttSdp.PAYLOAD_TYPE, 0, 0L, 6,
+            AmrWb.pack(listOf(AmrWb.Frame(2, true, ByteArray((AmrWb.frameBits(2) + 7) / 8))), false)).encode()
+        serverAudio.send(DatagramPacket(rtp, rtp.size, InetSocketAddress("127.0.0.1", audioPort)))
+    }
+
+    /**
+     * The session's ICE reader of the speech socket (RFC 8445 checks and keep-alives arrive there) runs until the call's
+     * media start; a speech packet it reads as they start is the call's: the first packet of a talk burst is rendered.
+     */
+    @Test fun theFirstSpeechOfACallOverTheSessionIsTheCalls() = runBlocking {
+        val lab = established()
+        val c = groupCallOverTheSession(lab)
+        val audioPort = McpttSdp.remote(String(preInvite(lab).body)).audioPort
+        waitFor("floor control") { c.media!!.floor.state.value == org.openmcx.client.mcptt.FloorState.NO_PERMISSION }
+        oneSpeechPacket(audioPort)
+        waitFor("the packet rendered") { c.media!!.bursts.any { it.payloadHashes.isNotEmpty() } }
+    }
+
+    /**
+     * §6.2.3.1.1 6) with RFC 8445: the call replacing the session gets its speech socket only once the session's ICE
+     * readers have ended; one still waiting in a receive would take the call's first packet.
+     */
+    @Test fun theCallReplacingTheSessionGetsItsFirstSpeech() = runBlocking {
+        val lab = established()
+        waitFor("the ICE readers") { lab.service.preSession.iceReading }
+        val d = lab.service.preSession.dialog!!
+        val audioPort = McpttSdp.remote(String(preInvite(lab).body)).audioPort
+        onDemand(lab, "${d.callId};to-tag=${d.localTag};from-tag=${d.remoteTag}",
+            McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice))
+        assertEquals(200, lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!.status)
+        assertFalse(lab.service.preSession.iceReading)
+        val c = lab.service.calls.value.single()
+        oneSpeechPacket(audioPort)
+        waitFor("the packet rendered") { c.media!!.bursts.any { it.payloadHashes.isNotEmpty() } }
+    }
+
     /**
      * TS 24.380 §6.2.4.6.6 1., §6.2.4.3.4: the rendering of received speech is reported once per talk burst and again in
      * each floor participant state it goes on in: here after the Floor Release, another's speech going on.

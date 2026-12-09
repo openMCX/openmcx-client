@@ -212,7 +212,6 @@ class MediaSession(
 
     private suspend fun receiveAudio() {
         val buffer = ByteArray(1500)
-        var burst: TalkBurst? = null
         while (scope.isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.audio.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue } catch (e: Exception) { return }
@@ -221,21 +220,38 @@ class MediaSession(
                 stunSink?.let { sink -> runCatching { sink(buffer.copyOf(packet.length), packet.socketAddress as InetSocketAddress) } }
                 continue
             }
-            val received = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue }
-            val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, packet.length)) ?: continue
-            if (!duplex && !floor.renders(rtp.ssrc)) continue
-            if (burst == null || burst.ssrc != rtp.ssrc) {
-                burst = TalkBurst("received", rtp.ssrc, System.currentTimeMillis()).also { bursts += it }
-                receivingSsrc = rtp.ssrc
-                jitter.reset()
-            }
-            // Playout stops after a second without speech; it starts again with the next packet.
-            startPlayout(burst)
-            burst.payloadHashes += hash(rtp.payload)
-            val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { continue }
-            jitter.push(rtp.timestamp, frames, System.currentTimeMillis())
-            reportRendering()
+            audioPacket(buffer, packet.length)
         }
+    }
+
+    private var burst: TalkBurst? = null
+    private val audioLock = Any()
+
+    /**
+     * A speech packet of this call read by another reader of its speech socket: the pre-established session's, which
+     * reads it until the call's media start ([McpttPreSession]) and may hold the first packet when they do.
+     */
+    fun audioPacket(data: ByteArray) {
+        if (stopped || !isStarted) return
+        audioPacket(data, data.size)
+    }
+
+    private fun audioPacket(buffer: ByteArray, length: Int): Unit = synchronized(audioLock) {
+        val received = protection?.let { it.unprotectRtp(buffer.copyOf(length)) ?: return }
+        val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, length)) ?: return
+        if (!duplex && !floor.renders(rtp.ssrc)) return
+        val current = burst?.takeIf { it.ssrc == rtp.ssrc } ?: TalkBurst("received", rtp.ssrc, System.currentTimeMillis()).also {
+            bursts += it
+            burst = it
+            receivingSsrc = rtp.ssrc
+            jitter.reset()
+        }
+        // Playout stops after a second without speech; it starts again with the next packet.
+        startPlayout(current)
+        current.payloadHashes += hash(rtp.payload)
+        val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { return }
+        jitter.push(rtp.timestamp, frames, System.currentTimeMillis())
+        reportRendering()
     }
 
     /** The floor participant state the rendering of the current talk burst was last reported in. */

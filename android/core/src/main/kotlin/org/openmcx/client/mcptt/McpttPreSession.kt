@@ -314,7 +314,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         iceJob = svc.scope.launch(Dispatchers.IO) {
             launch { stunReader(p.rtcp, IceStream.AUDIO, 2) { false } }
             // The speech socket is the call's while its media runs (its MediaSession reads it and hands STUN on).
-            launch { stunReader(p.audio, IceStream.AUDIO, 1) { call?.media?.isStarted == true } }
+            launch { stunReader(p.audio, IceStream.AUDIO, 1, speech = true) { call?.media?.isStarted == true } }
             var last: IceState? = null
             while (isActive && !p.audio.isClosed) {
                 val agent = ice
@@ -334,16 +334,24 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     private fun stopIce() { iceJob?.cancel(); iceJob = null; ice = null; iceRemote = null }
 
-    private suspend fun stunReader(socket: java.net.DatagramSocket, stream: IceStream, component: Int, paused: () -> Boolean) {
+    private suspend fun stunReader(socket: java.net.DatagramSocket, stream: IceStream, component: Int, speech: Boolean = false,
+                                   paused: () -> Boolean) {
         val buffer = ByteArray(1500)
-        while (kotlinx.coroutines.currentCoroutineContext().isActive && !socket.isClosed) {
+        iceReaders.incrementAndGet()
+        try { while (kotlinx.coroutines.currentCoroutineContext().isActive && !socket.isClosed) {
             if (paused()) { delay(50); continue }
             val packet = DatagramPacket(buffer, buffer.size)
             try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { if (socket.isClosed) return else continue }
-            // Speech outside a call (none is sent to an idle session) is dropped, as before.
             if (Stun.isStun(buffer, packet.length)) stun(stream, component, buffer.copyOf(packet.length), packet.socketAddress as InetSocketAddress)
-        }
+            // The first speech of a call whose media started while this reader waited goes to the call; outside a call
+            // (none is sent to an idle session) it is dropped.
+            else if (speech) call?.media?.audioPacket(buffer.copyOf(packet.length))
+        } } finally { iceReaders.decrementAndGet() }
     }
+
+    /** The ICE readers of the session's sockets still reading (none once the sockets are handed over). */
+    private val iceReaders = java.util.concurrent.atomic.AtomicInteger()
+    internal val iceReading: Boolean get() = iceReaders.get() > 0
 
     /** RFC 8445 §7: a STUN packet of the session's sockets to its agent. */
     internal fun stun(stream: IceStream, component: Int, packet: ByteArray, from: InetSocketAddress) {
@@ -1035,6 +1043,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val p = ports ?: return null
         val l = local ?: return null
         reader?.cancelAndJoin(); reader = null
+        // The ICE readers of the speech and RTCP sockets end before the call reads them: one still waiting in a receive
+        // would take the call's first packet.
+        iceJob?.cancelAndJoin()
         stopIce()
         ports = null
         publish()
