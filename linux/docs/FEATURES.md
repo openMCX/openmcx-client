@@ -168,7 +168,8 @@ has it: the lab scenarios run each server feature through this client.
   if none comes within 15 s; the pre-established session's listener serves every communication when the
   participating function answers `active`. `TCP/TLS/MSRP` (answered as offered; offered with `mcdata.msrp_tls`): the
   client is the TLS server or client with its own credentials (`tls.cert_file`, `tls.key_file`, `tls.ca_file`;
-  `mcdata.msrp_tls_name` the name it expects of a server it connects to, default the peer's host)
+  its SDP carries its certificate's `a=fingerprint` and the peer's pins the peer's certificate, RFC 4975 section 14.4;
+  without one, `mcdata.msrp_tls_name` is the name it expects of a server it connects to, default the peer's host)
 - Emergency alerts, emergency and imminent-peril communications
 - IP connectivity, enhanced status, communication release
 - Pre-established session for SDS (TS 24.282 clauses 18.3 and 9.2.5, TS 24.582 clause 12): `mcdata-pre-establish`,
