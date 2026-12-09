@@ -265,9 +265,11 @@ object Engine {
             }
             mcdata = service
             c.handlers += service
-            // The media plane: the phone connects to the server's MSRP stream (it never listens), TLS with the flow's keys.
+            // The media plane: the phone connects to the server's MSRP stream, or listens for it when the server connects
+            // (RFC 6135; TS 24.582 §6.1.1.2.1 2.b), TLS with the flow's keys (the TLS server of an msrps connection it accepts).
             val media = org.openmcx.client.mcdata.McdataMediaService(scope, org.openmcx.client.mcdata.ClientMediaPeer(c), service,
-                org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints))
+                org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints),
+                acceptor = org.openmcx.client.msrp.SocketMsrpAcceptor(ssl))
             media.fileDirectory = File(AttachmentFiles.fdDirectory(context), "media")
             // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
             media.fileDecision = { "ask" }

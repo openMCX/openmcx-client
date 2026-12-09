@@ -113,8 +113,9 @@ UNITS = [
     # originator told of warning 111, the <non-acknowledged-user> list of the SIP INFO request, and warning 112.
     unit("acknowledged", ["mcptt", "failure"], ["--fixture-arg=--acknowledged-groups"], ["S1", "S120"], also=["S1"]),
     # MCData media plane, IP connectivity, enhanced status, message store and functional aliases; S67 talks to the
-    # Linux reference client as client-d (--peer-image).
-    unit("mcdata", ["mcdata", "media-plane", "peer"], PM, ["S1", "S6"] + keys("S", (60, 67), (80, 82), 84),
+    # Linux reference client as client-d (--peer-image); S68 has the MCData server connect to the phone (its lab hook
+    # msrp-active, --mcdata-lab-hooks).
+    unit("mcdata", ["mcdata", "media-plane", "peer"], PM + ["--mcdata-lab-hooks"], ["S1", "S6"] + keys("S", (60, 68), (80, 82), 84),
          also=["S1", "S6"]),
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
     # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103

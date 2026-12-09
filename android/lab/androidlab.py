@@ -553,6 +553,13 @@ def create(args) -> None:
         for user in site["users"]:
             if user.get("mcdata_id") == linux_id and isinstance(user.get("mcdata"), dict):
                 user["mcdata"].update(transmit_data=True, adhoc=True, adhoc_participation=True)
+    if args.mcdata_lab_hooks:
+        # The MCData server's lab-only reactions (openmcx-server src/mcdata/lab_hooks.hpp; mcdata.lab_hooks): off unless a
+        # scenario commands one ("lab <verb>" on its control FIFO, Scenarios.mcdata_lab), e.g. msrp-active (S68).
+        server_file = generated / "mcdata-server.json"
+        server = json.loads(server_file.read_text())
+        server["mcdata"]["lab_hooks"] = True
+        server_file.write_text(json.dumps(server, indent=2) + "\n")
     for spec in getattr(args, "mcvideo_priority", None) or []:
         role, _, value = spec.partition("=")
         level, _, cap = value.partition(":")
@@ -733,7 +740,7 @@ def create(args) -> None:
                 "priority": args.priority, "floor_queue": args.floor_queue, "mcvideo_priority": args.mcvideo_priority or [],
                 "chat": args.chat, "broadcast": args.broadcast, "regroup": args.regroup, "private_services": args.private_services,
                 "pre_established": args.pre_established, "mcdata_pre_established": args.mcdata_pre_established,
-                "mcvideo_pre_established": args.mcvideo_pre_established,
+                "mcvideo_pre_established": args.mcvideo_pre_established, "mcdata_lab_hooks": args.mcdata_lab_hooks,
                 "reference_clients": args.reference_client or [], "client_image": args.client_image,
                 "admin": args.admin, "admin_image": args.admin_image, "keycloak": args.keycloak,
                 "mcptt_server": mcptt_server_name(compose["services"]), "fixture_args": args.fixture_arg or [],
@@ -1132,6 +1139,8 @@ def main() -> None:
                    help="the MCPTT server allows pre-established sessions (TS 24.379 clause 8; mcptt.resource_sharing rx)")
     c.add_argument("--mcdata-pre-established", action="store_true",
                    help="the MCData server allows pre-established sessions (TS 24.282 clause 18.3; mcdata.resource_sharing rx)")
+    c.add_argument("--mcdata-lab-hooks", action="store_true",
+                   help="the MCData server's lab-only reactions, commanded by scenarios (mcdata.lab_hooks; S68: msrp-active)")
     c.add_argument("--mcvideo-pre-established", action="store_true",
                    help="with --mcvideo: MCVideo pre-established sessions (TS 24.281 clause 8; mcvideo.resource_sharing rx, ad hoc "
                         "group calls offered by re-INVITE in them), and the clients provisioned for them")

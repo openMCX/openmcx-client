@@ -2627,6 +2627,81 @@ class Lab:
         a = self.last_media(A, "sds", False, "alice's terminating leg released", lambda c: c["state"] == "released")
         self.check("alice's terminating leg is released by the server", a["state"] == "released")
 
+    def mcdata_lab(self, words: str) -> None:
+        """One lab-only command to the MCData server's control FIFO ("lab <words>", openmcx-server
+        src/mcdata/lab_hooks.hpp), refused unless the lab was made with --mcdata-lab-hooks."""
+        container = f"{self.meta['project']}-mcdata-server-1"
+        r = subprocess.run(["docker", "exec", container, "openmcx-mcdata-server", "--config", "/config/mcdata-server.json",
+                            "--command", f"lab {words}"], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise Failed(f"lab {words}: {(r.stdout + r.stderr).strip()[:200]}")
+
+    def s68_media_server_active(self) -> None:
+        """TS 24.582 §6.1.1.2.1 2.b, §6.1.2.2.1 2.b, §7.1.2.1 2)b) (RFC 6135 §4, RFC 4145 §4): the MCData server answers
+        alice's media plane INVITE "a=setup:active" (its lab hook msrp-active) and connects to the MSRP URI of her
+        "actpass" offer; alice is the passive endpoint: she takes the server's binding SEND, then sends her standalone
+        SDS, her file and the messages of her SDS session on the server's connection. Bob receives each."""
+        if not self.needs("mcdata_lab_hooks", "S68"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+
+        def armed(what: str) -> int:
+            before = len([e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"])
+            self.mcdata_lab(f"msrp-active {alice}")
+            return before
+
+        def taken(what: str, before: int) -> None:
+            reactions = [e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"]
+            self.check(f"the server answered alice's {what} a=setup:active", len(reactions) > before and reactions[-1].get("user_id") == alice,
+                       reactions=reactions[-1:] if reactions else None)
+            failed = self.server_events("mcdata_lab_msrp_active_failed", "mcdata-server")
+            self.check(f"the server connected to alice for the {what}", not failed, failed=failed[-1:] if failed else None)
+
+        # A standalone SDS (TS 24.582 §6.1.1.2.1 2.b).
+        before = armed("standalone SDS")
+        text = f"Server connects {stamp}"
+        sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+        c = sent["communication"]
+        self.check("alice's SDS answered active is delivered", c["state"] == "delivered", communication=c)
+        self.check("alice was the passive MSRP endpoint", c.get("msrp_role") == "passive", communication=c)
+        taken("standalone SDS", before)
+        got = self.inbox_message(B, text)
+        self.check("bob receives it whole over the media plane", got["plane"] == "media" and got["sender"] == alice, got=got)
+        # A group file (TS 24.582 §7.1.2.1 2)b)); alice's one-to-one data limit is below a file, the group takes 2000 bytes.
+        local = Path("/tmp") / f"s68-{stamp}.bin"
+        local.write_bytes(bytes((i * 17) % 256 for i in range(1500)))
+        remote = f"/data/local/tmp/{local.name}"
+        self.devices[A].adb("push", str(local), remote)
+        self.devices[A].adb("shell", "chmod", "644", remote)
+        import hashlib
+        sha = hashlib.sha256(local.read_bytes()).hexdigest()
+        before = armed("file")
+        fd = self.cmd(A, "fd-media", f"group={GROUP}", remote, "name=active.bin", "mandatory", timeout=60)
+        self.check("alice's file answered active is sent", fd["state"] == "delivered", sent=fd)
+        f = self.last_media(A, "fd", True, "alice's file", lambda m: m["file"] == "active.bin")
+        self.check("alice was the passive MSRP endpoint of the file", f.get("msrp_role") == "passive", communication=f)
+        taken("file", before)
+        rx = self.last_media(B, "fd", False, "bob receives the file", lambda m: m["file"] == "active.bin" and m["state"] in ("received", "corrupt", "failed"), timeout=30)
+        self.check(f"bob receives the file whole on {GROUP}", rx["state"] == "received" and rx["sha256"] == sha and rx["group"] == GROUP, got=rx)
+        # An SDS session (TS 24.582 §6.1.2.2.1 2.b): both directions on the server's connection.
+        before = armed("SDS session")
+        opened = self.cmd(A, "sds-session", MCDATA[B])
+        self.check("alice's SDS session answered active is open", opened["state"] == "open", session=opened)
+        self.check("alice is the passive MSRP endpoint of the session", opened.get("msrp_role") == "passive", session=opened)
+        taken("SDS session", before)
+        self.last_media(B, "session", False, "bob's session open", lambda m: m["state"] == "open")
+        said = f"In the server's connection {stamp}"
+        self.cmd(A, "sds-session", "send", said)
+        got = self.inbox_message(B, said)
+        self.check("bob receives alice's message in the session", got["plane"] == "session" and got["sender"] == alice, got=got)
+        reply = f"Reply on the server's connection {stamp}"
+        self.cmd(B, "sds-session", "send", reply)
+        got = self.inbox_message(A, reply)
+        self.check("alice receives bob's reply on the connection the server opened", got["plane"] == "session" and got["sender"] == MCDATA[B], got=got)
+        self.cmd(A, "sds-session", "close")
+        self.last_media(B, "session", False, "bob's session released", lambda m: m["state"] == "released")
+
     def s61_media_group_sds(self) -> None:
         stamp = time.strftime("%H%M%S")
         # TS 24.282 §9.2.3: a group standalone SDS over the media plane (sds-media forces it; the group allows 400 bytes).
@@ -4140,6 +4215,7 @@ class Lab:
                  "S29": s29_floor_priority, "S30": s30_regroup, "S31": s31_temporary_group,
                  "S60": s60_long_sds, "S61": s61_media_group_sds, "S62": s62_one_to_one_session, "S63": s63_group_session,
                  "S64": s64_media_fd, "S65": s65_media_priority, "S66": s66_media_release, "S67": s67_media_reference_client,
+                 "S68": s68_media_server_active,
                  "S32": s32_ambient_remote, "S33": s33_ambient_local, "S34": s34_call_back, "S35": s35_remote_private,
                  "S36": s36_remote_group, "S37": s37_transfer, "S38": s38_forward_manual, "S39": s39_forward_by_server,
                  "S70": s70_pre_session_sds, "S71": s71_pre_session_offered, "S72": s72_pre_session_priority,

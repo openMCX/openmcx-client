@@ -7,6 +7,7 @@ package org.openmcx.client.msrp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -169,5 +170,126 @@ class MsrpTest {
             assertTrue(cause is MsrpError)
             assertTrue(!session.isConnected)
         }
+    }
+
+    // The passive endpoint (RFC 6135 §4; TS 24.582 §6.1.1.2.1 2.b): the peer connects and binds.
+
+    private fun passiveSession(listener: MsrpListener? = null, secure: Boolean = false) =
+        MsrpSession(scope, SocketMsrpConnector(), MsrpUri("127.0.0.1", 9, "cli", secure = secure), listener, responseTimeoutMs = 5000)
+
+    @Test fun passiveEndpointTakesThePeersBindingThenSendsAndReceives() = runBlocking {
+        PassiveEndpoint().use { peer ->
+            SocketMsrpAcceptor().listen(false).use { listening ->
+                val got = LinkedBlockingQueue<ByteArray>()
+                val session = passiveSession(object : MsrpListener {
+                    override fun message(contentType: String, body: ByteArray, messageId: String) { got.put(body) }
+                })
+                val client = MsrpUri("127.0.0.1", listening.port, "cli")
+                peer.connect(client)
+                session.accept(listening, peer.uri, 5000)
+                // RFC 4975 §7.2: the binding SEND answered 200, To-Path the peer's URI.
+                val ok = peer.next()
+                assertEquals(200, ok.status)
+                assertEquals(listOf(peer.uri), ok.toPath)
+                assertTrue(session.isConnected)
+                // This client sends to the URI of the peer's SDP; the peer's SEND reaches the listener.
+                session.send("text/plain", "hi".toByteArray())
+                val send = peer.next()
+                assertEquals("SEND", send.method)
+                assertEquals(listOf(peer.uri), send.toPath)
+                assertEquals("cli", send.fromPath.single().session)
+                peer.send(MsrpMessage("p1", method = "SEND", toPath = listOf(client), fromPath = listOf(peer.uri), messageId = "m1",
+                    byteRange = ByteRange(1, 3, 3), contentType = "text/plain", body = "abc".toByteArray()))
+                assertArrayEquals("abc".toByteArray(), got.poll(5, TimeUnit.SECONDS))
+                session.close()
+            }
+        }
+    }
+
+    @Test fun passiveEndpointRefusesAConnectionForAnotherSessionAndTakesTheNext() = runBlocking {
+        PassiveEndpoint().use { wrong ->
+            PassiveEndpoint().use { peer ->
+                SocketMsrpAcceptor().listen(false).use { listening ->
+                    val session = passiveSession()
+                    val client = MsrpUri("127.0.0.1", listening.port, "cli")
+                    // RFC 4975 §7.3: To-Path naming another session: 481, the connection closed.
+                    wrong.connect(client, toPath = MsrpUri("127.0.0.1", listening.port, "other"))
+                    val accepting = scope.async { session.accept(listening, peer.uri, 5000) }
+                    assertEquals(481, wrong.next().status)
+                    peer.connect(client)
+                    accepting.await()
+                    assertEquals(200, peer.next().status)
+                    session.close()
+                }
+            }
+        }
+    }
+
+    @Test fun passiveEndpointRefusesABindingFromAnotherPeer() = runBlocking {
+        PassiveEndpoint().use { stranger ->
+            SocketMsrpAcceptor().listen(false).use { listening ->
+                val session = passiveSession()
+                // From-Path is not the URI of the peer's SDP.
+                stranger.connect(MsrpUri("127.0.0.1", listening.port, "cli"))
+                val error = runCatching { session.accept(listening, MsrpUri("127.0.0.1", 2855, "theserver"), 1500) }.exceptionOrNull() as? MsrpError
+                assertEquals(481, stranger.next().status)
+                assertEquals(408, error?.status)
+                assertTrue(!session.isConnected)
+            }
+        }
+    }
+
+    @Test fun passiveEndpointTimesOutWithoutAConnectionOrWithoutABinding() = runBlocking {
+        SocketMsrpAcceptor().listen(false).use { listening ->
+            val started = System.currentTimeMillis()
+            val error = runCatching { passiveSession().accept(listening, MsrpUri("127.0.0.1", 2855, "srv"), 500) }.exceptionOrNull() as? MsrpError
+            assertEquals(408, error?.status)
+            assertTrue(System.currentTimeMillis() - started < 3000)
+        }
+        // A peer that connects and never binds is cut at the deadline.
+        PassiveEndpoint().use { silent ->
+            SocketMsrpAcceptor().listen(false).use { listening ->
+                silent.connect(MsrpUri("127.0.0.1", listening.port, "cli"), bind = false)
+                val error = runCatching { passiveSession().accept(listening, silent.uri, 700) }.exceptionOrNull() as? MsrpError
+                assertEquals(408, error?.status)
+            }
+        }
+    }
+
+    @Test fun aClosedListenerRefusesConnections() {
+        val listening = SocketMsrpAcceptor().listen(false)
+        val port = listening.port
+        listening.close()
+        assertTrue(runCatching { Socket(InetAddress.getLoopbackAddress(), port).close() }.isFailure)
+    }
+
+    @Test fun msrpsPassiveEndpointIsTheTlsServer() = runBlocking {
+        // RFC 4975 §14.1: msrps; the peer connects with TLS, this client the TLS server with its own certificate.
+        val context = org.openmcx.client.http.TestTls.context
+        SocketMsrpAcceptor(context).listen(true).use { listening ->
+            assertTrue(listening.secure)
+            val session = passiveSession(secure = true)
+            val peerUri = MsrpUri("127.0.0.1", 2855, "srv", secure = true)
+            val client = MsrpUri("127.0.0.1", listening.port, "cli", secure = true)
+            val peer = scope.async(Dispatchers.IO) {
+                val socket = context.socketFactory.createSocket(InetAddress.getLoopbackAddress(), listening.port) as javax.net.ssl.SSLSocket
+                socket.startHandshake()
+                socket.outputStream.write(MsrpMessage("b1", method = "SEND", toPath = listOf(client), fromPath = listOf(peerUri),
+                    messageId = "bind").encode())
+                socket.outputStream.flush()
+                val decoder = MsrpDecoder()
+                val buffer = ByteArray(4096)
+                var answer: MsrpMessage? = null
+                while (answer == null) { val n = socket.inputStream.read(buffer); if (n < 0) break; answer = decoder.feed(buffer, n).firstOrNull() }
+                socket.close()
+                answer
+            }
+            session.accept(listening, peerUri, 5000)
+            assertTrue(session.security?.startsWith("TLS") == true)
+            assertEquals(200, peer.await()?.status)
+            session.close()
+        }
+        // No TLS context: no msrps endpoint.
+        assertTrue(runCatching { SocketMsrpAcceptor().listen(true) }.exceptionOrNull() is MsrpError)
     }
 }
