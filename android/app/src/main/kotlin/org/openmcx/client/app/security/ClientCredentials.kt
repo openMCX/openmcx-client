@@ -44,6 +44,9 @@ object ClientCredentials {
 
     fun remove() = keyStore().deleteEntry(ALIAS)
 
+    /** The installed certificate (the leaf of the chain), or null. */
+    fun certificate(): X509Certificate? = runCatching { keyStore().getCertificate(ALIAS) as? X509Certificate }.getOrNull()
+
     /**
      * Make a new EC P-256 key in the Keystore for activation (MCX Admin slice F2): it never
      * leaves the device; the Credential Service certifies it (installCertificate).

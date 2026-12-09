@@ -271,6 +271,8 @@ object Engine {
                 org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints),
                 acceptor = org.openmcx.client.msrp.SocketMsrpAcceptor(ssl))
             media.fileDirectory = File(AttachmentFiles.fdDirectory(context), "media")
+            // RFC 4975 §14.4: the fingerprint of the certificate this phone presents on an msrps connection, in its msrps media.
+            media.fingerprint = ClientCredentials.certificate()?.let { org.openmcx.client.mcdata.MsrpMedia.fingerprint(it.encoded) }
             // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
             media.fileDecision = { "ask" }
             media.listener = object : org.openmcx.client.mcdata.MediaListener {

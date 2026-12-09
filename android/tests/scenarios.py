@@ -2702,6 +2702,141 @@ class Lab:
         self.cmd(A, "sds-session", "close")
         self.last_media(B, "session", False, "bob's session released", lambda m: m["state"] == "released")
 
+    def s69_media_msrps(self) -> None:
+        """RFC 4975 §14 (msrps) with TS 24.282 §9.2.3.2.1 and TS 24.582 §6.1.1.2.1: alice asks for MSRP over TLS
+        (mcdata-msrps on): her offers are TCP/TLS/MSRP with her certificate's a=fingerprint (RFC 4975 §14.4). The MCData
+        server answers in kind: listening with TLS (alice connects, the TLS client), and, with its lab hook msrp-active,
+        connecting to alice as the TLS client (TS 24.582 §6.1.1.2.1 2.b), alice's certificate checked against her SDP
+        fingerprint. Her standalone SDS and the messages of her SDS session go over TLS either way; bob receives them."""
+        if not self.needs("mcdata_lab_hooks", "S69"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+        setting = self.cmd(A, "mcdata-msrps", "on")
+        self.check("alice asks for msrps and has her certificate's fingerprint", setting["msrps"] and
+                   str(setting.get("fingerprint") or "").startswith("sha-256 "), setting=setting)
+        try:
+            # The server listens with TLS; alice connects as the TLS client.
+            text = f"Over TLS to the server {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+            c = sent["communication"]
+            self.check("alice's msrps SDS is delivered, alice the active endpoint over TLS",
+                       c["state"] == "delivered" and c.get("msrp_role") == "active" and bool(c.get("security")), communication=c)
+            got = self.inbox_message(B, text)
+            self.check("bob receives it whole", got["plane"] == "media" and got["sender"] == alice, got=got)
+            # The server connects as the TLS client (msrp-active).
+            def reactions():
+                return [e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"]
+            before = len(reactions())
+            self.mcdata_lab(f"msrp-active {alice}")
+            text = f"The server connects over TLS {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+            c = sent["communication"]
+            self.check("alice's msrps SDS answered active is delivered on the server's TLS connection",
+                       c["state"] == "delivered" and c.get("msrp_role") == "passive" and bool(c.get("security")), communication=c)
+            now = reactions()
+            self.check("the server answered a=setup:active to alice's msrps offer and connected with TLS",
+                       len(now) > before and now[-1].get("user_id") == alice and now[-1].get("tls") is True, reactions=now[-1:])
+            failed = self.server_events("mcdata_lab_msrp_active_failed", "mcdata-server")
+            self.check("the server's TLS connection to alice did not fail", not failed, failed=failed[-1:])
+            got = self.inbox_message(B, text)
+            self.check("bob receives the SDS alice sent on the server's TLS connection", got["sender"] == alice, got=got)
+            # An SDS session on the server's TLS connection, both directions.
+            self.mcdata_lab(f"msrp-active {alice}")
+            opened = self.cmd(A, "sds-session", MCDATA[B])
+            self.check("alice's msrps SDS session answered active is open over TLS", opened["state"] == "open" and
+                       opened.get("msrp_role") == "passive" and bool(opened.get("security")), session=opened)
+            self.last_media(B, "session", False, "bob's session open", lambda m: m["state"] == "open")
+            said = f"In the server's TLS connection {stamp}"
+            self.cmd(A, "sds-session", "send", said)
+            self.check("bob receives alice's message", self.inbox_message(B, said)["sender"] == alice)
+            reply = f"Reply over the server's TLS connection {stamp}"
+            self.cmd(B, "sds-session", "send", reply)
+            self.check("alice receives bob's reply on the TLS connection", self.inbox_message(A, reply)["sender"] == MCDATA[B])
+            self.cmd(A, "sds-session", "close")
+            self.last_media(B, "session", False, "bob's session released", lambda m: m["state"] == "released")
+        finally:
+            self.cmd(A, "mcdata-msrps", "off")
+
+    def s89_pre_session_server_active(self) -> None:
+        """TS 24.582 §12 (§12.2 with §6.2, §12.1 with §6.1.1.2.1 2.b) and TS 24.282 §18.3.2.2: the MCData server answers
+        alice's pre-established session "a=setup:active" (its lab hook msrp-active-pre) and connects to the session's
+        MSRP URI, alice's listener, for each communication over the session: her standalone SDS and group SDS (REFER,
+        §9.2.5.2.1.1, §9.2.5.3.1.1) and bob's SDS session offered over her session (§9.2.5.2.1.2), whose messages go both
+        ways on that connection. Then the same over TLS: alice's msrps session, the server the TLS client."""
+        if not self.needs("mcdata_lab_hooks", "S89"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+
+        def fresh_active(what: str) -> dict:
+            if self.pre(A).get("state") == "established":
+                self.cmd(A, "mcdata-pre-release")
+                self.wait("alice's session released", lambda: self.pre(A).get("state") != "established", timeout=20)
+            self.mcdata_lab(f"msrp-active-pre {alice}")
+            p = self.cmd(A, "mcdata-pre-establish")
+            self.check(f"alice's {what} pre-established session is answered a=setup:active", p["state"] == "established"
+                       and p["setup"] == "active", pre=p)
+            self.wait(f"alice's {what} session usable", lambda: self.pre(A).get("usable"), timeout=20)
+            return self.pre(A)
+
+        def connects() -> int:
+            return len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("user_id") == alice])
+
+        try:
+            p = fresh_active("plain")
+            before = connects()
+            text = f"Server connects to the session {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, timeout=60)
+            c = sent["communication"]
+            self.check("alice's SDS over the session is delivered on the server's connection", c["state"] == "delivered"
+                       and c["pre_established"] and c.get("msrp_role") == "passive", sent=sent)
+            self.check("bob receives it", self.inbox_message(B, text)["sender"] == alice)
+            q = self.pre_free(A, "alice's session free again", p["terminated"] + 1)
+            gtext = f"Group over the active session {stamp}"
+            sent = self.cmd(A, "sds-media", f"group={GROUP}", gtext, timeout=60)
+            self.check("alice's group SDS over the session is delivered on a new connection",
+                       sent["communication"]["state"] == "delivered" and sent["communication"]["pre_established"], sent=sent)
+            for c in (B, C):
+                self.check(f"{c} receives the group SDS", self.inbox_message(c, gtext)["group"] == GROUP)
+            self.check("the server connected to alice's session once per communication", connects() >= before + 2,
+                       connects=connects() - before)
+            q = self.pre_free(A, "alice's session free after the group SDS", q["terminated"] + 1)
+            # Bob's SDS session offered over alice's session: the server connects to her listener.
+            opened = self.cmd(B, "sds-session", MCDATA[A])
+            self.check("bob's SDS session is open", opened["state"] == "open", session=opened)
+            leg = self.last_media(A, "session", False, "alice's leg over her session", lambda m: m["state"] == "open")
+            self.check("alice's leg is over her session, the server's connection", leg["pre_established"] and
+                       leg.get("msrp_role") == "passive", leg=leg)
+            said = f"Bob to alice's active session {stamp}"
+            self.cmd(B, "sds-session", "send", said)
+            self.check("alice receives bob's message", self.inbox_message(A, said)["sender"] == MCDATA[B])
+            reply = f"Alice replies on the server's connection {stamp}"
+            self.cmd(A, "sds-session", "send", reply)
+            self.check("bob receives alice's reply", self.inbox_message(B, reply)["sender"] == alice)
+            self.cmd(B, "sds-session", "close")
+            self.last_media(A, "session", False, "alice's leg released", lambda m: m["state"] == "released")
+            self.pre_free(A, "alice's session free after bob's session", q["terminated"] + 1)
+            failed = self.server_events("mcdata_pre_session_msrp_connect_failed", "mcdata-server")
+            self.check("no connection of the server to alice's session failed", not failed, failed=failed[-1:])
+            # The same over TLS.
+            self.cmd(A, "mcdata-msrps", "on")
+            p = fresh_active("msrps")
+            before = len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("tls")])
+            text = f"Server connects to the msrps session {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, timeout=60)
+            c = sent["communication"]
+            self.check("alice's SDS over the msrps session is delivered on the server's TLS connection", c["state"] == "delivered"
+                       and c["pre_established"] and c.get("msrp_role") == "passive" and bool(c.get("security")), sent=sent)
+            self.check("bob receives it", self.inbox_message(B, text)["sender"] == alice)
+            after = len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("tls")])
+            self.check("the server connected to alice's msrps session with TLS", after > before, connects=after - before)
+            self.pre_free(A, "alice's msrps session free again", p["terminated"] + 1)
+        finally:
+            self.cmd(A, "mcdata-msrps", "off")
+            if self.pre(A).get("state") == "established":
+                self.cmd(A, "mcdata-pre-release")
+
     def s61_media_group_sds(self) -> None:
         stamp = time.strftime("%H%M%S")
         # TS 24.282 §9.2.3: a group standalone SDS over the media plane (sds-media forces it; the group allows 400 bytes).
@@ -4275,7 +4410,7 @@ class Lab:
                  "S29": s29_floor_priority, "S30": s30_regroup, "S31": s31_temporary_group,
                  "S60": s60_long_sds, "S61": s61_media_group_sds, "S62": s62_one_to_one_session, "S63": s63_group_session,
                  "S64": s64_media_fd, "S65": s65_media_priority, "S66": s66_media_release, "S67": s67_media_reference_client,
-                 "S68": s68_media_server_active,
+                 "S68": s68_media_server_active, "S69": s69_media_msrps, "S89": s89_pre_session_server_active,
                  "S32": s32_ambient_remote, "S33": s33_ambient_local, "S34": s34_call_back, "S35": s35_remote_private,
                  "S36": s36_remote_group, "S37": s37_transfer, "S38": s38_forward_manual, "S39": s39_forward_by_server,
                  "S70": s70_pre_session_sds, "S71": s71_pre_session_offered, "S72": s72_pre_session_priority,

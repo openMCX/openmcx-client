@@ -70,6 +70,8 @@ class McdataMediaServiceTest {
     private inner class FakeServer(var status: Int = 200, var answerSetup: String = "passive") : McdataMediaPeer {
         /** Answering "active", the server connects to the client's offer (RFC 6135 §4), unless false. */
         var activeConnects = true
+        /** Connecting (answered "active") to an msrps offer: as the TLS client of this context (RFC 4975 §14). */
+        var connectTls: javax.net.ssl.SSLContext? = null
         val invites = CopyOnWriteArrayList<Pair<List<Part>, List<Pair<String, String>>>>()
         val reinvites = CopyOnWriteArrayList<List<Part>>()
         val byes = CopyOnWriteArrayList<List<Pair<String, String>>>()
@@ -92,7 +94,7 @@ class McdataMediaServiceTest {
             if (status >= 300) return SipResponse(status, "Refused", Headers().add("Warning", "399 mcdata \"198 no users\"")) to null
             val e = PassiveEndpoint(refuse).also { endpoints += it; endpoint = it }
             val answer = MsrpMedia("127.0.0.1", e.uri.port, e.uri.text(), answerSetup, "recvonly").encode()
-            if (answerSetup == "active" && activeConnects) e.connect(sdp(parts).uri)
+            if (answerSetup == "active" && activeConnects) e.connect(sdp(parts).uri, ssl = connectTls)
             val (type, body) = Multipart.encode(listOf(Part("application/sdp", answer.toByteArray())))
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to dialog()
         }
@@ -129,10 +131,11 @@ class McdataMediaServiceTest {
 
     private var lastClient: McxClient? = null
 
-    private fun services(server: FakeServer, acceptTimeoutMs: Long = 5000): Pair<McdataService, McdataMediaService> {
+    private fun services(server: FakeServer, acceptTimeoutMs: Long = 5000,
+                         acceptor: org.openmcx.client.msrp.MsrpAcceptor = org.openmcx.client.msrp.SocketMsrpAcceptor()): Pair<McdataService, McdataMediaService> {
         val client = McxClient(scope, config(), noHttp, connector = { _, _ -> throw IllegalStateException("offline") }).also { lastClient = it }
         val sds = McdataService(client)
-        val media = McdataMediaService(scope, server, sds, SocketMsrpConnector(), acceptTimeoutMs = acceptTimeoutMs)
+        val media = McdataMediaService(scope, server, sds, SocketMsrpConnector(), acceptor = acceptor, acceptTimeoutMs = acceptTimeoutMs)
         sds.media = media
         return sds to media
     }
@@ -253,6 +256,40 @@ class McdataMediaServiceTest {
         assertEquals("delivered", media.communications.value.single().state)
         // The listening endpoint is closed once the connection is bound.
         assertTrue(runCatching { java.net.Socket("127.0.0.1", offer.port).close() }.isFailure)
+    }
+
+    @Test fun anMsrpsOfferAnsweredActiveTakesTheServersTlsConnection() = runBlocking {
+        // RFC 4975 §14 with TS 24.582 §6.1.1.2.1 2.b: this client asks for TLS (msrps): its offer is TCP/TLS/MSRP with an
+        // msrps URI and its certificate's a=fingerprint (RFC 4975 §14.4); answered "active", the server connects as the
+        // TLS client to the client's listening endpoint, and the SDS goes on that TLS connection.
+        val server = FakeServer(answerSetup = "active").apply { connectTls = org.openmcx.client.http.TestTls.context }
+        val (sds, media) = services(server, acceptor = org.openmcx.client.msrp.SocketMsrpAcceptor(org.openmcx.client.http.TestTls.context))
+        media.msrps = true
+        media.fingerprint = "sha-256 AB:CD"
+        val sent = sds.send(bob, "y".repeat(500), group = false)
+        val offer = sdp(server.invites.single().first)
+        assertTrue(offer.secure)
+        assertTrue(offer.uri.secure)
+        assertEquals("sha-256 AB:CD", offer.fingerprint)
+        val e = server.endpoint!!
+        assertEquals(200, e.next().status)
+        val send = e.next()
+        assertEquals(sent.messageId, SdsSignalling.decode(msrpParts(send).first { it.mediaType == McdataService.SIGNALLING }.content).messageId)
+        assertTrue(e.socket is javax.net.ssl.SSLSocket)
+        waitFor("delivered") { media.communications.value.single().state == "delivered" }
+        val c = media.communications.value.single()
+        assertEquals("passive", c.msrpRole)
+        assertNotNull(c.security)
+    }
+
+    @Test fun withoutMsrpsTheOfferIsPlainAndCarriesNoFingerprint() = runBlocking {
+        val server = FakeServer()
+        val (sds, media) = services(server)
+        media.fingerprint = "sha-256 AB:CD"
+        sds.send(bob, "y".repeat(500), group = false)
+        val offer = sdp(server.invites.single().first)
+        assertFalse(offer.secure)
+        assertNull(offer.fingerprint)
     }
 
     @Test fun anActiveAnswerWithoutTheServersConnectionFails() = runBlocking {
@@ -462,6 +499,7 @@ class McdataMediaServiceTest {
     @Test fun aSecureOfferIsAnsweredSecure() = runBlocking {
         // TS 24.282 §9.2.3.2.2 1)b): "TCP/TLS/MSRP" for TLS according to the received offer.
         val (_, media) = services(FakeServer())
+        media.fingerprint = "sha-256 01:02"
         val e = PassiveEndpoint().also { endpoints += it }
         val tx = Answer(invite(e, "one-to-one-sds") { it.copy(secure = true, path = MsrpUri("127.0.0.1", e.uri.port, "srv", secure = true).text()) })
         media.handle(tx)
@@ -469,6 +507,22 @@ class McdataMediaServiceTest {
         assertTrue(answer.secure)
         assertTrue(answer.uri.secure)
         assertEquals("active", answer.setup)
+        // RFC 4975 §14.4: the certificate this client presents, for the server to check.
+        assertEquals("sha-256 01:02", answer.fingerprint)
+    }
+
+    @Test fun theFingerprintAttribute() {
+        // RFC 8122 §5: SHA-256 of the DER certificate, upper-case hex octets separated by colons.
+        val print = MsrpMedia.fingerprint(byteArrayOf(1, 2, 3))
+        assertEquals("sha-256 03:90:58:C6:F2:C0:CB:49:2C:53:3B:0A:4D:14:EF:77:CC:0F:78:AB:CC:CE:D5:28:7D:84:A1:A2:01:1C:FB:81", print)
+        val media = MsrpMedia.local("10.0.0.1", "s1", "actpass", "sendrecv", port = 4000, secure = true).copy(fingerprint = print)
+        val encoded = media.encode(1)
+        assertTrue(encoded.contains("m=message 4000 TCP/TLS/MSRP *\r\n"))
+        assertTrue(encoded.contains("a=fingerprint:$print\r\n"))
+        assertEquals(print, MsrpMedia.parse(encoded).fingerprint)
+        // the session-level attribute applies to the media without its own
+        val sessionLevel = encoded.replace("a=fingerprint:$print\r\n", "").replace("m=message", "a=fingerprint:sha-256 0A:0B\r\nm=message")
+        assertEquals("sha-256 0A:0B", MsrpMedia.parse(sessionLevel).fingerprint)
     }
 
     @Test fun theServersReinviteChangesTheSessionPriority() = runBlocking {

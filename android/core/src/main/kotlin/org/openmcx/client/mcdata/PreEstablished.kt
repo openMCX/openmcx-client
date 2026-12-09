@@ -147,10 +147,13 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         phase = "establishing"; error = null; releaseReason = null; communication = null; current = null
         val address = peer.localAddress()
         listening?.close()
-        listening = s.listen()
+        // RFC 4975 §14: msrps when this client asks for TLS ([McdataMediaService.msrps]), its certificate's fingerprint
+        // in the offer (RFC 4975 §14.4), the listening endpoint a TLS server.
+        val secure = s.msrps
+        listening = s.listen(secure)
         val port = listening?.port
-        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv", port = port ?: 9)
-            .copy(ice = iceAttributes(address, passivePort = port))
+        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv", port = port ?: 9, secure = secure)
+            .copy(ice = iceAttributes(address, passivePort = port), fingerprint = s.fingerprint.takeIf { secure })
         local = media; remote = null; uri = null; dialog = null
         publish()
         val info = McdataInfo(preEstablishedSession = true)
