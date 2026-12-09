@@ -1200,6 +1200,7 @@ class DebugControl(private val context: Context) {
         .put("size", r.metadata.size).put("sha256", r.metadata.sha256).put("url", r.url).put("state", r.state.name.lowercase())
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
+        .put("notification_log", JSONArray(r.notificationLog.map { JSONObject().put("from", it.from).put("type", it.type.name.lowercase()) }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
         .put("available_until", r.metadata.availableUntil).put("modified", r.metadata.modified).put("description", r.metadata.description)
         .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
@@ -1326,6 +1327,11 @@ class DebugControl(private val context: Context) {
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
             .put("mcvideo_pre_session", Engine.mcvideo?.preSession?.status?.value?.let(::videoPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
+            .put("mcdata_regroups", JSONObject().also { o ->
+                McdataExtras.regroups?.state?.value?.regroups?.forEach { (uri, r) ->
+                    o.put(uri, JSONObject().put("type", if (r.userRegroup) "user" else "group").put("preconfigured", r.preconfigured)
+                        .put("groups", JSONArray(r.groups)).put("users", JSONArray(r.users)))
+                } })
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
                     .put("text", m.text).put("status", m.status).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("plane", m.plane)

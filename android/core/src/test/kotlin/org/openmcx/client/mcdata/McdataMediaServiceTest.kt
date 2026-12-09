@@ -7,6 +7,7 @@ package org.openmcx.client.mcdata
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -90,6 +91,21 @@ class McdataMediaServiceTest {
             val (type, body) = Multipart.encode(listOf(Part("application/sdp", answer.toByteArray())))
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to dialog()
         }
+        /** While set, an INVITE stays without a final response until CANCELled (then 487), or until [hold] completes. */
+        var hold: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+        val cancels = CopyOnWriteArrayList<SipRequest>()
+        override suspend fun inviteCancellable(uri: String?, parts: List<Part>, headers: List<Pair<String, String>>,
+                                               sent: (SipRequest) -> Unit): Pair<SipResponse, Dialog?> {
+            val held = hold ?: return super.inviteCancellable(uri, parts, headers, sent)
+            sent(SipRequest("INVITE", "sip:mcdata@mcx.test", Headers().add("Call-ID", "held@x").add("CSeq", "1 INVITE")))
+            invites += parts to headers
+            // true: the 2xx crossed the CANCEL
+            if (!held.await()) return SipResponse(487, "Request Terminated") to null
+            hold = null
+            return invite(emptyList(), emptyList()).also { invites.removeAt(invites.size - 1) }
+        }
+        override suspend fun cancel(invite: SipRequest) { cancels += invite; hold?.complete(crossed) }
+        var crossed = false
         val reinviteHeaders = CopyOnWriteArrayList<List<Pair<String, String>>>()
         override suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse {
             reinvites += parts; reinviteHeaders += headers; return SipResponse(status, "OK")
@@ -124,6 +140,35 @@ class McdataMediaServiceTest {
     private fun sdp(parts: List<Part>) = MsrpMedia.parse(parts.first { it.mediaType == "application/sdp" }.text)
     private fun info(parts: List<Part>) = McdataInfo.parse(parts.first { it.mediaType == McdataInfo.CONTENT_TYPE }.text)
     private fun msrpParts(m: MsrpMessage) = Multipart.parse(m.contentType, m.body)
+
+    @Test fun aSessionReleasedWhileBeingEstablishedIsCancelled() = runBlocking {
+        // TS 24.282 §24.2.3.1.1 1): "if the session is in the process of being established, shall send a SIP CANCEL
+        // request" and skip the rest: no BYE; the communication released, not failed.
+        val server = FakeServer().apply { hold = kotlinx.coroutines.CompletableDeferred() }
+        val (_, media) = services(server)
+        val open = scope.async { runCatching { media.openSession(AdhocTarget.PREFIX + "$bob,sip:carol.mcdata@mcx.test", group = false) } }
+        waitFor("INVITE pending") { media.establishing?.pendingInvite != null }
+        assertNull(media.session)
+        media.close()
+        assertEquals("held@x", server.cancels.single().callId)
+        assertTrue(kotlinx.coroutines.withTimeout(5000) { open.await() }.exceptionOrNull() is SdsError)
+        assertTrue(server.byes.isEmpty())
+        assertEquals("released", media.communications.value.single().state)
+        assertNull(media.establishing)
+    }
+
+    @Test fun aTwoHundredThatCrossedTheCancelIsEndedWithABye() = runBlocking {
+        // RFC 3261 §9.1, §15: the 2xx to an INVITE already CANCELled: its dialog ended with a BYE.
+        val server = FakeServer().apply { hold = kotlinx.coroutines.CompletableDeferred(); crossed = true }
+        val (_, media) = services(server)
+        val open = scope.async { runCatching { media.openSession(bob, group = false) } }
+        waitFor("INVITE pending") { media.establishing?.pendingInvite != null }
+        media.close()
+        assertTrue(kotlinx.coroutines.withTimeout(5000) { open.await() }.exceptionOrNull() is SdsError)
+        assertEquals(1, server.cancels.size)
+        assertEquals(1, server.byes.size)
+        assertEquals("released", media.communications.value.single().state)
+    }
 
     @Test fun standaloneSdsAboveTheSignallingLimitGoesOverTheMediaPlane() = runBlocking {
         val server = FakeServer()

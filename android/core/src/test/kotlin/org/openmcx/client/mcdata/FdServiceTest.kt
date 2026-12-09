@@ -319,6 +319,25 @@ class FdServiceTest {
             fd.record(sent.id)!!.notifications)
     }
 
+    @Test fun everyNotificationIsKeptInOrder() = runTest {
+        // TS 24.282 §12.2.1.2 2): a recipient's ACCEPTED and its COMPLETED right after, each told to the user.
+        val peer = FakePeer(); val files = FakeFiles()
+        val fd = service(backgroundScope, peer, files)
+        val (file, metadata) = staged()
+        val sent = fd.send("sip:ops@mcx.test", true, file, metadata)
+        fun notice(type: FdNotificationType, from: String) = request(listOf(Part(McdataService.SIGNALLING,
+            FdNotification(type, 1, UUID.fromString(sent.conversationId), UUID.fromString(sent.id), sender = from).encode())))
+        assertEquals(200, fd.receive(notice(FdNotificationType.ACCEPTED, "sip:bob@mcx.test")))
+        assertEquals(200, fd.receive(notice(FdNotificationType.COMPLETED, "sip:bob@mcx.test")))
+        assertEquals(200, fd.receive(notice(FdNotificationType.REJECTED, "sip:carol@mcx.test")))
+        val record = fd.record(sent.id)!!
+        assertEquals(listOf("sip:bob@mcx.test" to FdNotificationType.ACCEPTED, "sip:bob@mcx.test" to FdNotificationType.COMPLETED,
+            "sip:carol@mcx.test" to FdNotificationType.REJECTED), record.notificationLog.map { it.from to it.type })
+        assertEquals(mapOf("sip:bob@mcx.test" to FdNotificationType.COMPLETED, "sip:carol@mcx.test" to FdNotificationType.REJECTED),
+            record.notifications)
+        assertEquals(record, FdRecord.fromJson(record.toJson()))
+    }
+
     @Test fun unauthorizedHttpRetriesOnce() = runTest {
         val peer = FakePeer(); val files = FakeFiles()
         val fd = service(backgroundScope, peer, files)

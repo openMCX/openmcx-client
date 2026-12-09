@@ -565,7 +565,11 @@ class FdService(
         val from = notice.sender ?: info?.callingUserId ?: "unknown"
         val sent = record(id)?.takeIf { !it.incoming }
         event("${notice.type.name} from $from for $id${if (sent == null) " (unknown file)" else ""}")
-        if (sent != null) update(id) { it.copy(notifications = it.notifications + (from to notice.type)) }
+        // §12.2.1.2 2): the user told of each notification, the latest per recipient kept as its state
+        if (sent != null) update(id) {
+            it.copy(notifications = it.notifications + (from to notice.type),
+                notificationLog = it.notificationLog + FdNotice(from, notice.type, System.currentTimeMillis()))
+        }
     }
 
     private fun networkNotification(notice: FdNetworkNotification) {
