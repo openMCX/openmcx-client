@@ -19,14 +19,14 @@ State on `android-final` (2026-11-26), all phases merged; the "Status" section b
 | Service settings (TS 24.379 7.2.3, 7.2.4) | settings-only PUBLISH, settings subscription | the same, MCPTT and MCVideo (phases 1, 7) | none |
 | Affiliation | own groups, `monitor` groups, remote affiliation (9.2.1.2-9.2.1.5), GDD subscription (9.2.1.6), rules based affiliation (9.2.1.7) | the same (phases 1, 6; MCVideo in phase 7) | a received negotiated-mode request is unit-tested only (the servers do not pass it on) |
 | MCPTT private calls | automatic, manual, forced, with and without floor control, first-to-answer | the same | originating protected first-to-answer calls |
-| MCPTT group calls | prearranged, chat, broadcast, ad hoc (participants or criteria, modification) | the same (phase 2) | group-broadcast and user-broadcast groups as their own call kind |
+| MCPTT group calls | prearranged, chat, broadcast, ad hoc (participants or criteria, modification); the outcome of an acknowledged call (warning 111, `<non-acknowledged-user>`) | the same (phase 2; the acknowledged call's outcome since) | group-broadcast and user-broadcast groups as their own call kind |
 | Floor control | priority, queueing, pre-emption, `mc_granted`, Floor Indicator by call type and bit F | the same (phases 0, 2) | none |
 | MCPTT call services | ambient listening, remotely initiated calls, call-back, transfer, forwarding | all five (phase 3); the announced transfer (11.1.8.2.3) and the remote change of a selected group (10.1.4.2) since | the announced transfer's Supported "replaces" check (its step 3) and its use over pre-established sessions: done, branch `test/android-transfer`, step 3) only for the held call of an announced transfer in progress); the step 1A check of manual forwarding |
 | Groups | regroups, temporary groups | both (phase 2) | none |
 | Emergency, imminent peril, alerts | all three services, ad hoc group alerts | the same; MCData emergency and imminent peril communications over the media plane and the pre-established session (phases 4, 5); the MCPTT annex G states, G.1 to G.20 (the ad hoc ones, G.14 to G.20, since) | ad hoc group MCData emergency; the MCData in-progress emergency cancel by MESSAGE outside a communication (6.2.7.5) (the MDEG/MDEGC/MDEA/MDIG/MDIGC/MDEPC/MDEPP state machines of TS 24.282 6.2.8: done, branch `android-q2-mcdata`) |
-| Functional aliases | all, location based activation | all, location based activation (phase 6), media-plane communications to an alias (phase 4b) | the per-alias user status subscription, FD over HTTP to an alias |
+| Functional aliases | all, location based activation | all, location based activation (phase 6), media-plane communications to an alias (phase 4b) | the per-alias user status subscription |
 | Pre-established sessions | MCPTT (TS 24.379 8, ICE), MCData (TS 24.282 18.3, emergency included) | both (phase 5: host candidates only; MCPTT ad hoc calls since) | ICE checks; protected calls over the MCPTT session other than the originated ad hoc call |
-| MCData SDS | signalling plane and media plane (MSRP), SDS sessions, ad hoc | the same (phases 4, 4b), MSRP bodies protected | none |
+| MCData SDS | signalling plane and media plane (MSRP), SDS sessions, ad hoc | the same (phases 4, 4b), MSRP bodies protected; the ad hoc group determination and the end-to-end security of ad hoc groups (TS 24.282 24.1, 24.2.7.2; since) | protected ad hoc group communications over the MCData pre-established session |
 | MCData FD | HTTP and media plane, deferral, extension, release | the same (phase 4), protected media-plane files | FD by reference to a stored object |
 | MCData other | IP connectivity, enhanced status, communication release, message store, notification channels | all (phases 4, 4b) | IP connectivity to the phone's own IP stack (no `VpnService`), IPv6 in the tunnel; message store upload, retrieve, folder copy/move, notification restart; data streaming |
 | Location | the three services, location rules, group geographic areas, SEAL (TS 24.545) | the same (phase 6) | MCData group configuration rules (as Linux), MCVideo affiliation rules, hysteresis |
@@ -34,6 +34,9 @@ State on `android-final` (2026-11-26), all phases merged; the "Status" section b
 | End-to-end protection | GMK, PCK, XML signalling for the three services | the same: media, XML signalling for the three services, protected MCData payloads, files and MSRP bodies | none (protected MCPTT ad hoc floor control and MCVideo ad hoc transmission control work with the server fix on `android-server-faults`) |
 
 ## Status (2026-11-26)
+
+Every branch named in this plan has since been merged into main (both repositories); "not yet on main" below
+describes the state on 2026-11-26.
 
 All phases are merged on `android-final` (from `android-parity` with `android-p4b`). The full regression on redroid
 passed every scenario but S15 (phone mode, not run) and the server faults below; see TEST_REPORT.md, "Final
@@ -68,7 +71,7 @@ machines on demand and over the pre-established session with the SIP INFO of §6
 over HTTP, one MIME body sent as it is (§6.4).
 
 Also open outside the phases: P-Access-Network-Info (planned), MCData data streaming, the
-per-alias user status subscription and FD over HTTP to an alias.
+per-alias user status subscription.
 
 Server faults found on the Android labs in `mcdpre-800c657` (CONFORMANCE.md "Deviations and limits", TEST_REPORT.md),
 all **fixed on openmcx-server branch `android-server-faults`**, not yet on the server's main:

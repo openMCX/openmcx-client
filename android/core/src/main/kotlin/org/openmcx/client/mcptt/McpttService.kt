@@ -129,6 +129,13 @@ class Call internal constructor(
      * named in <preconfigured-group-id>, whose GMK keys its speech (TS 33.180 §5.7, §7.3); null in the clear.
      */
     @Volatile var securityGroup: String? = null
+    /**
+     * An acknowledged group call (TS 24.379 §6.3.3.3): its 2xx had warning 111, "group call proceeded without all
+     * required group members" (step 1) a) ii)); [nonAcknowledgedUsers] the MCPTT IDs of the SIP INFO request that
+     * follows (annex F.1.3 n)), empty before it.
+     */
+    @Volatile var proceededWithoutRequired: Boolean = false
+    @Volatile var nonAcknowledgedUsers: List<String> = emptyList()
     /** An ad hoc call's listed participants (§17.2.2.1.1 step 11), candidates for the sender of its protected speech. */
     @Volatile var adhocParticipants: List<String> = emptyList()
     /** A protected incoming call's keys, opened before it is answered: its PCK (private) or GMK (group). */
@@ -333,7 +340,13 @@ class McpttService(
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
 
     // TS 33.180 clause 8.4: the GMK of a group also protects MCData payloads for its MC group IDs (as the Linux client).
-    init { client.mcpttGroupKeys = groupKeys }
+    init {
+        client.mcpttGroupKeys = groupKeys
+        // TS 24.282 clause 24.1: the preconfigured group an MCData ad hoc group was given, when its GMK is not held: the
+        // GKTP subscription is made then (as for the group an ad hoc call names, obtainGroupKey).
+        if (client.config.security?.protectMedia == true)
+            client.mcdataProtection?.obtainGroupKey = { group -> withContext(NonCancellable) { obtainGroupKey(group) } }
+    }
     private val keySubscriptions = GroupKeySubscriptions()
     private var keyRefresh: Job? = null
 
@@ -341,7 +354,10 @@ class McpttService(
         val token = client.tokens?.accessToken ?: return
         val gms = config.gmsSubscriptionPsi ?: run { event("group key subscription: no GMS-URI configured"); return }
         // §17.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
-        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups)) subscribeGroupKey(gms, group, token)
+        // TS 24.282 clause 24.1 (TS 33.180 clause 8.4): and those of MCData ad hoc group data communications, when MCData
+        // payloads are protected (`mcdata.adhoc_security_groups`, as the Linux client's update_key_subscriptions).
+        val mcdataGroups = client.config.mcdata?.takeIf { it.protectPayload }?.adhocSecurityGroups ?: emptyList()
+        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups + mcdataGroups)) subscribeGroupKey(gms, group, token)
     }
 
     /**
@@ -974,6 +990,11 @@ class McpttService(
                 throw CallError("${response.status} ${response.reason}$warning", response.status)
             }
             extra?.outcome?.complete(true)
+            // §6.3.3.3 1) a) ii): an acknowledged group call that went ahead without all its required members.
+            if (type != CallType.PRIVATE && AcknowledgedCall.proceededWithoutRequired(response.headers.values("Warning"))) {
+                call.proceededWithoutRequired = true
+                event("call ${call.id}: proceeded without all required group members (§6.3.3.3)")
+            }
             // §11.1.6.2.1.1 (200 (OK)): the release capability of an ambient listening call (annex D.3).
             if (ambientType != null) call.mayRelease = PrivateServiceRules.ambientReleaseAllowed(response.headers.values("Feature-Caps"))
             val dialog = Dialog.fromResponse(sent, response)
@@ -1167,6 +1188,17 @@ class McpttService(
                         event("call ${call.id}: ambient listening call terminating ($reason)")
                         changed(call)
                     } else event("call ${call.id}: release reason $reason recorded")
+                    return true
+                }
+                // §6.3.3.3, annex F.1.3 n): the SIP INFO request (g.3gpp.mcptt-info package) after the ACK of a 200 (OK)
+                // with warning 111, with the invited members that have not answered: 200 (OK), the list kept with the
+                // call. It is no priority notice: the group's states are not touched.
+                if (request.method == "INFO" && info != null && info.nonAcknowledgedUsers.isNotEmpty() && call.type != CallType.PRIVATE &&
+                    request.headers["Info-Package"]?.substringBefore(';')?.trim() == "g.3gpp.mcptt-info") {
+                    tx.respond(200)
+                    call.nonAcknowledgedUsers = info.nonAcknowledgedUsers
+                    event("call ${call.id}: not acknowledged by ${info.nonAcknowledgedUsers.joinToString(", ")} (§6.3.3.3)")
+                    changed(call)
                     return true
                 }
                 tx.respond(200)

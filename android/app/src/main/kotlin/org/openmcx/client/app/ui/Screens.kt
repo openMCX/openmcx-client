@@ -958,6 +958,7 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
                 "imminent" -> PriorityBanner("IMMINENT PERIL", Mcx.Peril, Color.Black)
             }
             Text(call.title, color = Mcx.Ink, style = CallTitle)
+            call.acknowledgement?.let { Text(it, color = Mcx.Muted, style = MaterialTheme.typography.bodyMedium) }
             call.alias?.let { Text(it, color = Mcx.Ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag(Tags.CALL_ALIAS)) }
             if (call.members.isNotEmpty()) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

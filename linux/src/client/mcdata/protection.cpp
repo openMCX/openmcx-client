@@ -95,6 +95,24 @@ void Client::require_mcdata_csk_in_use() const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+// replaced, if received content names it by its CSK-ID while it is accepted (client_rules::replaced_csk_accepted).
+// The caller checks its Expiry time (annex E.6.10).
+const keying::KeyMessage *Client::mcdata_replaced_csk(std::optional<std::uint32_t> id) const {
+  if (!id || !mcdata_csk_replaced_ || mcdata_csk_replaced_->csb_id != *id) return nullptr;
+  return client_rules::replaced_csk_accepted(mcdata_csk_replaced_until_, std::time(nullptr)) ? &*mcdata_csk_replaced_
+                                                                                             : nullptr;
+}
+
+//------------------------------------------------------------------------------
+// The CSK that received content names by its CSK-ID: the MCData CSK (also while it is uploaded), or the replaced
+// one (mcdata_replaced_csk).
+const keying::KeyMessage *Client::mcdata_receiving_csk(std::uint32_t id) const {
+  if (mcdata_csk_ && mcdata_csk_->csb_id == id) return &*mcdata_csk_;
+  return mcdata_replaced_csk(id);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 6.5.3.3.1: integrity protection of the XML MIME bodies sent to the MCData server, as the
 // <integrity-protection> of the MCData service configuration document enables it ("set to "true" or no
 // <integrity-protection> element is present"). False until that document has been read.
@@ -180,12 +198,20 @@ std::vector<BodyPart> Client::mcdata_encrypt_xml(std::vector<BodyPart> parts, co
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.5.2.4: decrypt the confidentiality protected XML content of received MIME bodies. The CSK
 // being uploaded in the service authorisation (clause 7.2.2 step 3) also opens them: the server's first protected
-// request (e.g. the location configuration) can overtake its 200 (OK) to the authorisation.
+// request (e.g. the location configuration) can overtake its 200 (OK) to the authorisation. Content that names the
+// CSK a renewed service authorisation replaces (its XPK-ID) is opened with that one while it is accepted
+// (mcdata_replaced_csk), within its Expiry time.
 std::vector<BodyPart> Client::mcdata_decrypt_xml(std::vector<BodyPart> parts) {
   const auto key = mcdata_xml_key(true);
   for (auto &part : parts) {
     if (!mcdata_xml_part(part.content_type) || !xmlsec::is_protected(part.body)) continue;
     if (!key) throw std::runtime_error("encrypted XML without an XPK");
+    if (const auto *replaced = mcdata_replaced_csk(xmlsec::key_id(part.body))) {
+      keying::require_in_use(*replaced, static_cast<std::uint64_t>(std::time(nullptr)));
+      part.body = xmlsec::decrypt(part.body, xmlsec::Key{replaced->key, replaced->csb_id, mcdata_user()});
+      ++mcdata_xml_decrypted_;
+      continue;
+    }
     require_mcdata_csk_in_use();
     part.body = xmlsec::decrypt(part.body, *key);
     ++mcdata_xml_decrypted_;
@@ -246,18 +272,19 @@ Client::mcdata_seal_msrp(std::vector<std::pair<std::string, std::string>> parts)
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.5.4: open the MCData Data signalling messages protected under the
-// CSK; clear signalling while protection is in use is refused.
+// CSK; clear signalling while protection is in use is refused. A message under the CSK a renewed service
+// authorisation replaces (its DPPK-ID) is opened with that one while it is accepted (mcdata_replaced_csk).
 std::vector<BodyPart> Client::mcdata_open_signalling(std::vector<BodyPart> parts) {
-  const auto *key = mcdata_signalling_key();
-  if (!key) throw std::runtime_error("no CSK for MCData signalling");
-  // TS 33.180 annex E.6.10: nothing is opened under the CSK past its Expiry time (the message is refused).
-  keying::require_in_use(*key, static_cast<std::uint64_t>(std::time(nullptr)));
+  if (!mcdata_signalling_key()) throw std::runtime_error("no CSK for MCData signalling");
   for (auto &part : parts) {
     if (part.content_type != mcdata::signalling_mime) continue;
     if (part.body.empty() || !(static_cast<std::uint8_t>(part.body[0]) & 0x40))
       throw std::runtime_error("clear signalling while signalling protection is in use");
     const std::span bytes(reinterpret_cast<const std::uint8_t *>(part.body.data()), part.body.size());
-    if (keying::payload_key_id(bytes) != key->csb_id) throw std::runtime_error("signalling under another key");
+    const auto *key = mcdata_receiving_csk(keying::payload_key_id(bytes));
+    if (!key) throw std::runtime_error("signalling under another key");
+    // TS 33.180 annex E.6.10: nothing is opened under a CSK past its Expiry time (the message is refused).
+    keying::require_in_use(*key, static_cast<std::uint64_t>(std::time(nullptr)));
     // TS 33.180 annex F.1.5 (last paragraph): CSK signalling, the one use of DP_AES_256_GCM, accepted as well.
     const auto opened = keying::open_payload(bytes, key->key, payload_profile(), true);
     if (opened.plain.empty() || (opened.message_type & 0x3f) != (opened.plain[0] & 0x3f) || (opened.plain[0] & 0xc0))

@@ -591,6 +591,51 @@ class McpttCallTypesTest {
     }
 
     /**
+     * TS 24.379 §6.3.3.3 (the acknowledged group call, what its originator receives): step 1) a) ii), the 200 (OK) with
+     * "the warning text set to "111 group call proceeded without all required group members"" is kept with the call;
+     * the SIP INFO request (g.3gpp.mcptt-info) that follows the ACK, with a <non-acknowledged-user> per invited member
+     * that has not answered (annex F.1.3 n)), is answered 200 (OK) and its MCPTT IDs kept; the group's priority states
+     * are untouched. An INFO without the info package changes nothing; a 2xx without the warning shows nothing.
+     */
+    @Test
+    fun acknowledgedGroupCallOutcome() = runBlocking {
+        val carol = "sip:carol@mcx.test"
+        val lab = start(headersFor = { r -> if (r.method == "INVITE" && r.to.tag == null)
+                listOf("Warning" to "399 mcx.test \"111 group call proceeded without all required group members\"") else emptyList() },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        assertTrue(call.proceededWithoutRequired)
+        assertTrue(call.nonAcknowledgedUsers.isEmpty())
+        assertEquals("established", call.state)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val notice = McpttInfo(requestUri = "sip:alice@mcx.test", callingGroupId = group, nonAcknowledgedUsers = listOf(bob, carol))
+        val encoded = notice.encode()
+        assertEquals(2, Regex("<non-acknowledged-user[^>]*><mcpttURI>").findAll(encoded).count())
+        assertEquals(listOf(bob, carol), McpttInfo.parse(encoded).nonAcknowledgedUsers)
+        // Without the info package: answered as any other INFO, the list not taken.
+        fromCore(lab.core, "INFO", invite.callId, McpttInfo.CONTENT_TYPE to encoded.toByteArray(), toTag = invite.from.tag, branch = "z9hG4bKna0")
+        assertEquals(200, lab.core.answer().status)
+        assertTrue(call.nonAcknowledgedUsers.isEmpty())
+        reinviteFromCore(lab, invite, notice, "z9hG4bKna1", "INFO")
+        waitFor("the list") { call.nonAcknowledgedUsers == listOf(bob, carol) }
+        assertTrue(call.proceededWithoutRequired)
+        assertEquals(GroupPriorityStates(), lab.service.groupStore.of(group))
+        assertEquals("established", call.state)
+        lab.service.hangup(call)
+        lab.client.stop()
+
+        // Every required member acknowledged: no warning, nothing kept.
+        val plain = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val other = plain.service.groupCall(group)
+        assertFalse(other.proceededWithoutRequired)
+        plain.service.hangup(other)
+        plain.client.stop()
+        // The warn-code is the first word of the quoted warn-text of a warning-value (clause 4.4).
+        assertTrue(org.openmcx.client.mcptt.AcknowledgedCall.proceededWithoutRequired(listOf("399 a \"149 SIP INFO request pending\"", "399 a \"111 group call proceeded\"")))
+        assertFalse(org.openmcx.client.mcptt.AcknowledgedCall.proceededWithoutRequired(listOf("399 a \"1110 other\"", "399 a \"text 111\"")))
+    }
+
+    /**
      * §6.2.8.1.3 third case 2) b), §10.1.1.2.1.4 (2xx) 4) and §6.2.8.1.13 4): the user's own alert ("MEA 3", in the
      * store the app shares with the EmergencyAlerts) cancelled with the call's emergency is "MEA 4"; a 2xx with warning
      * 149 leaves it so, and the INFO's <alert-ind> "false" ends it ("MEA 1"). The app is not told before (no

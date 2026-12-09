@@ -117,6 +117,18 @@ inline constexpr std::int64_t csk_renewal_margin_s = 30;
 inline constexpr std::int64_t csk_renewal_retry_s = 30;
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK that a renewed service authorisation
+// replaces is never used to send again, but still opens what is received: until the server answers (until_unix 0),
+// and when it answers 200 (OK) for csk_replaced_grace_s more, as what the server protected under it before it held
+// the new CSK can arrive after that answer, on the media plane (MSRP) for example, which is not ordered with the SIP
+// response. OpenMCX's choice: no specification gives a grace period (TS 33.180 clause 9.2.1.4 says to discard the
+// previous CSKs, of a key download).
+inline constexpr std::int64_t csk_replaced_grace_s = 30;
+constexpr bool replaced_csk_accepted(std::int64_t until_unix, std::int64_t now_unix) {
+  return until_unix == 0 || now_unix <= until_unix;
+}
+
+//------------------------------------------------------------------------------
 // Whether a CSK with the Expiry time expiry_unix (0: "the key shall not expire", annex E.6.10) is due for the client's
 // renewal at now_unix: within csk_renewal_margin_s, at most a quarter of key_period_s, of it, or past it.
 constexpr bool csk_renewal_due(std::uint64_t expiry_unix, std::int64_t now_unix, std::uint64_t key_period_s) {

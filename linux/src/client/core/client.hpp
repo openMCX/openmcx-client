@@ -1095,8 +1095,9 @@ class Client {
   // TS 24.379 clause 7.2.2 step 3: whether the MCPTT service authorisation carries a CSK (media or floor protection,
   // XML confidentiality or integrity protection).
   [[nodiscard]] bool mcptt_csk_required() const;
-  // TS 33.180 annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: an MCPTT or MCVideo CSK the server has
-  // not renewed shortly before its Expiry time is replaced by a renewed service authorisation (core/tokens.cpp).
+  // TS 33.180 annex E.6.10 with TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3: an MCPTT, MCVideo or MCData
+  // CSK the server has not renewed shortly before its Expiry time is replaced by a renewed service authorisation
+  // (core/tokens.cpp).
   void csk_renewal_tick();
   // Whether a CSK is due for that renewal now (Unix seconds), and when one that could not be made is tried again.
   bool csk_renewal_due(const std::optional<keying::KeyMessage> &csk, const KeyClient *keys, std::int64_t now) const;
@@ -2379,6 +2380,17 @@ private:
   std::optional<keying::KeyMessage> mcdata_csk_;
   std::string mcdata_csk_upload_;
   bool mcdata_csk_accepted_ = false;
+  // TS 24.282 clause 7.2.2 step 3: the MCData CSK that the upload in a renewed service authorisation (or a key
+  // download) replaces: still accepted for what is received (the server's requests protected under it before it held
+  // the new CSK can arrive after the upload went out), within its Expiry time, never used to send; until the server
+  // answers and, after a 200 (OK), until mcdata_csk_replaced_until_ (Unix seconds; 0: no answer yet;
+  // client_rules::replaced_csk_accepted).
+  std::optional<keying::KeyMessage> mcdata_csk_replaced_;
+  std::int64_t mcdata_csk_replaced_until_ = 0;
+  // The replaced MCData CSK while it is accepted, if id is its CSK-ID (nullptr otherwise).
+  const keying::KeyMessage *mcdata_replaced_csk(std::optional<std::uint32_t> id) const;
+  // The MCData CSK or the replaced one, by its CSK-ID, for received content (nullptr: neither).
+  const keying::KeyMessage *mcdata_receiving_csk(std::uint32_t id) const;
   unsigned mcdata_signalling_sealed_ = 0, mcdata_signalling_opened_ = 0, mcdata_signalling_refused_ = 0;
 
   const keying::KeyMessage *mcdata_signalling_key() const;
@@ -2534,7 +2546,7 @@ private:
   void mcdata_request(const std::string &event_name, std::vector<BodyPart> parts, std::vector<SipHeader> headers,
                       std::function<void(const SipResponse &)> done, const std::string &method = "PUBLISH");
 
-  void mcdata_authorize();
+  void mcdata_authorize(std::uint64_t csk_outlive_unix = 0);
 
   std::string mcdata_status_subscribe(const std::string &target, bool fetch);
 

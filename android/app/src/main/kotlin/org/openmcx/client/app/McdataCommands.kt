@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.IpconService
 import org.openmcx.client.mcdata.IpconSession
+import org.openmcx.client.mcdata.determineAdhoc
 import org.openmcx.client.mcdata.sendAdhoc
 
 /**
@@ -17,7 +18,7 @@ import org.openmcx.client.mcdata.sendAdhoc
  */
 internal object McdataCommands {
     val NAMES = setOf("ipcon", "ipcon-ping", "ipcon-status", "sds-status", "sds-status-values", "sds-status-received",
-        "msgstore-ctrl", "msgstore", "sds-adhoc")
+        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-adhoc-determine")
 
     suspend fun execute(cmd: String, args: List<String>): Any = when (cmd) {
         // TS 24.282 §20.2.1: ipcon <MCData ID> | ipcon fa=<functional alias> | ipcon close
@@ -68,9 +69,22 @@ internal object McdataCommands {
             val sent = sds.sendAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(words[0]), words.drop(1).joinToString(" "), d)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("group", sent.target).put("plane", sent.plane)
+                .put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("key_group", sent.keyGroup ?: JSONObject.NULL)
+        }
+        // TS 24.282 §24.2.7.2: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>> (as the reference client's)
+        "mcdata-adhoc-determine" -> {
+            require(args.size == 1) { "usage: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>>" }
+            val sds = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
+            determinedJson(sds.determineAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(args[0])))
         }
         else -> throw IllegalArgumentException("unknown command $cmd")
     }
+
+    /** What an ad hoc group determination answered (TS 24.282 §24.2.7.2), as the reference client's `mcdata_adhoc_determined`. */
+    fun determinedJson(d: org.openmcx.client.mcdata.AdhocDetermination?): Any = d?.let {
+        JSONObject().put("status", it.status).put("group", it.group ?: JSONObject.NULL)
+            .put("preconfigured_group", it.preconfiguredGroup ?: JSONObject.NULL).put("criteria", it.criteria ?: JSONObject.NULL)
+    } ?: JSONObject.NULL
 
     private fun store() = McdataExtras.store ?: throw IllegalStateException("no MCData message store is configured")
 

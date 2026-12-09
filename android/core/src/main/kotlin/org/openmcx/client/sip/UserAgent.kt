@@ -149,7 +149,7 @@ class UserAgent(
     private val clients = ConcurrentHashMap<String, ClientTx>()
     private val servers = ConcurrentHashMap<String, ServerTransaction>()
     private val digest = DigestAuth(identity.privateUserId, identity.password)
-    private var challenges = mutableMapOf<String, DigestChallenge>()
+    private val challenges = mutableMapOf<String, DigestChallenge>()
 
     @Volatile var flow: SipFlow? = null
     /** Handles new incoming requests. The handler must answer the transaction. */
@@ -234,25 +234,38 @@ class UserAgent(
 
     /**
      * Send [request] in a client transaction and return its final response. A 401 or 407
-     * is answered once with credentials (RFC 3261 §22.2), in a new transaction; with [authenticate] false it is
-     * returned as it is (an IMS AKA REGISTER, whose answer goes over new security associations).
+     * is answered once with credentials (RFC 3261 §22.2), in a new transaction: the first of its challenges that
+     * this UA can answer, in the server's order (RFC 7616 §3.7; TS 33.203 clause N.2.1.1: SHA-256 before MD5). With
+     * [authenticate] false it is returned as it is (an IMS AKA REGISTER, whose answer goes over new security
+     * associations).
+     *
+     * TS 33.203 clauses N.2.1.1 (SM12) and N.2.2.2: the 2xx to a REGISTER sent with a digest response of qop "auth"
+     * has to carry the home network's response digest (Authentication-Info, RFC 7616 §3.5). "If the comparison fails
+     * the UE shall abort the communication": the caller then gets a 403 made here in place of the 2xx, and the
+     * challenge is forgotten.
      */
     suspend fun send(request: SipRequest, dialog: Dialog? = null, authenticate: Boolean = true,
                      over: SipFlow? = null, provisional: suspend (SipResponse) -> Unit = {}): SipResponse {
-        if (authenticate) applyCredentials(request)
+        var credentials = if (authenticate) applyCredentials(request) else null
         var response = transact(request, provisional, over)
         if (authenticate && (response.status == 401 || response.status == 407)) {
             val header = if (response.status == 401) "WWW-Authenticate" else "Proxy-Authenticate"
-            val challenge = response.headers.all(header).map(DigestChallenge::parse).firstOrNull() ?: return response
-            challenges[header] = challenge
+            val challenge = response.headers.all(header).mapNotNull { runCatching { DigestChallenge.parse(it) }.getOrNull() }
+                .firstOrNull { it.supported } ?: return response
+            synchronized(challenges) { challenges[header] = challenge }
             val retry = SipRequest(request.method, request.uri, request.headers.copy(), request.body)
             val cseq = request.cseq
             retry.headers.set("CSeq", "${dialog?.nextSeq() ?: (cseq.number + 1)} ${cseq.method}")
-            applyCredentials(retry)
+            credentials = applyCredentials(retry)
             response = transact(retry, provisional)
             lastSent[request.callId] = retry
         } else {
             lastSent[request.callId] = request
+        }
+        if (request.method == "REGISTER" && response.isSuccess && credentials != null &&
+            !credentials.networkAuthenticated(response.headers["Authentication-Info"])) {
+            synchronized(challenges) { challenges.remove("WWW-Authenticate") }
+            return SipResponse(403, "Network authentication failed", response.headers.copy())
         }
         return response
     }
@@ -264,12 +277,20 @@ class UserAgent(
     /** The request last sent for a Call-ID after authentication, so its CSeq can be followed. */
     val lastSent = ConcurrentHashMap<String, SipRequest>()
 
-    private fun applyCredentials(request: SipRequest) {
-        if (request.method == "ACK" || request.method == "CANCEL") return
-        for ((header, challenge) in challenges) {
+    /**
+     * The credentials for the challenges kept, on [request]; returns those of its Authorization (the registrar's
+     * challenge), whose answer the 2xx to a REGISTER has to confirm.
+     */
+    private fun applyCredentials(request: SipRequest): DigestCredentials? {
+        if (request.method == "ACK" || request.method == "CANCEL") return null
+        var registrar: DigestCredentials? = null
+        for ((header, challenge) in synchronized(challenges) { challenges.toMap() }) {
             val target = if (header == "WWW-Authenticate") "Authorization" else "Proxy-Authorization"
-            request.headers.set(target, digest.authorization(challenge, request.method, request.uri))
+            val made = digest.credentials(challenge, request.method, request.uri)
+            request.headers.set(target, made.header)
+            if (target == "Authorization") registrar = made
         }
+        return registrar
     }
 
     /** [over]: the flow to send on instead of the UA's (an IMS AKA REGISTER over a new set, TS 24.229 clause 5.1.1.5.1). */

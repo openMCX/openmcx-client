@@ -940,7 +940,8 @@ class DebugControl(private val context: Context) {
         .put("id", c.id).put("kind", c.kind).put("outgoing", c.outgoing).put("peer", c.peer).put("group", c.group)
         .put("state", c.state).put("status", c.status).put("warning", c.warning).put("error", c.error)
         .put("emergency", c.emergency).put("imminent_peril", c.imminentPeril).put("message_id", c.messageId?.toString())
-        .put("adhoc", c.adhoc).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
+        .put("adhoc", c.adhoc).put("key_group", c.keyGroup ?: JSONObject.NULL).put("protected", c.dppkId != null)
+        .put("dppk_id", c.dppkId ?: JSONObject.NULL).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
         .put("conversation_id", c.conversationId.toString()).put("security", c.security).put("release", c.release)
         .put("file", c.fileName).put("size", c.fileSize).put("sha256", c.sha256).put("path", c.filePath)
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
@@ -1116,6 +1117,11 @@ class DebugControl(private val context: Context) {
         .put("criteria", call.criteria ?: JSONObject.NULL).put("associated_group", call.associatedGroup ?: JSONObject.NULL)
         .put("floor_priority", call.floorPriority ?: JSONObject.NULL).put("session_uri", call.sessionUri ?: JSONObject.NULL)
         .put("last_modification", call.lastModification ?: JSONObject.NULL)
+        // TS 24.379 §6.3.3.3: an acknowledged group call that went ahead without required members (warning 111), and
+        // the members of the SIP INFO request that have not acknowledged it; null for any other call.
+        .put("acknowledged_call", if (!call.proceededWithoutRequired && call.nonAcknowledgedUsers.isEmpty()) JSONObject.NULL
+            else JSONObject().put("proceeded_without_required", call.proceededWithoutRequired)
+                .put("non_acknowledged_users", JSONArray(call.nonAcknowledgedUsers)))
         .put("ambient_type", call.ambientType ?: JSONObject.NULL).put("ambient_role", call.ambientRole ?: JSONObject.NULL)
         .put("hidden", call.hidden).put("may_release", call.mayRelease).put("service", call.service ?: JSONObject.NULL)
         .put("answer_mode", call.answerMode ?: JSONObject.NULL).put("forwarding_sequence", call.forwardingSequence)
@@ -1199,15 +1205,22 @@ class DebugControl(private val context: Context) {
                     .put("sender_alias", m.senderAlias).put("called_alias", m.calledAlias)
                     .put("disposition", m.disposition?.name).put("displayed", m.displayed).put("notified", m.notified?.name)
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
-                    .put("plane", m.plane).put("length", m.text.length)
+                    .put("plane", m.plane).put("length", m.text.length).put("key_group", m.keyGroup ?: JSONObject.NULL)
             } ?: emptyList<JSONObject>()))
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))
+            // TS 24.282 §24.1: the preconfigured group each ad hoc group was given, the GMK-ID held of each such group
+            // (null: none yet) and the last determination (§24.2.7.2), as the reference client's status.
+            .put("mcdata_adhoc_security", JSONObject(Engine.client?.mcdataProtection?.adhocSecurityKnown ?: emptyMap<String, String>()))
+            .put("mcdata_adhoc_key_ids", JSONObject().also { o ->
+                Engine.client?.mcdataProtection?.adhocKeyIds?.forEach { (g, id) -> o.put(g, id ?: JSONObject.NULL) } })
+            .put("mcdata_adhoc_determined", McdataCommands.determinedJson(Engine.mcdata?.adhocDetermined?.value))
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
                     .put("text", m.text).put("status", m.status).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("plane", m.plane)
+                    .put("key_group", m.keyGroup ?: JSONObject.NULL)
                     .put("notifications", JSONObject(m.notifications.mapValues { it.value.name }))
             } ?: emptyList<JSONObject>()))
     }

@@ -146,6 +146,12 @@ UNITS = [
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
          keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
+    # End-to-end protected MCData ad hoc group data communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4): the
+    # fixture's --mcdata-adhoc-security gives the MCData server and every client the preconfigured group
+    # sip:adhoc-security@<domain>; the Linux reference client is client-c, a participant that may send (--peer-image).
+    unit("mcdata-adhoc-protected", ["mcdata", "peer"],
+         ["--protected", "--xml-protection", "--integrity-protection", "--reference-client", "client-c",
+          "--fixture-arg=--mcdata-adhoc-security"], ["S1", "S94"], also=["S1"]),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
     # the client's own renewal before the Expiry time (integrity protection only) replaces the CSK, and a new CSK with
@@ -559,7 +565,7 @@ def main(argv=None):
     parser.add_argument("--server-tree", default=SERVER_TREE, help=f"the openmcx-server checkout whose fixture generator makes the labs (default {SERVER_TREE})")
     parser.add_argument("--server-image", help="the openmcx-all application image of the labs")
     parser.add_argument("--sip-image", default=SIP_IMAGE, help=f"the SIP core image (default {SIP_IMAGE})")
-    parser.add_argument("--peer-image", help="the Linux mcx-client image, client-d of the units tagged peer")
+    parser.add_argument("--peer-image", help="the Linux mcx-client image, the reference client (client-d, or client-c) of the units tagged peer")
     parser.add_argument("--apk", type=Path, help="a debug APK to install (default: build this tree's with tools/gradle-docker.sh :app:assembleDebug)")
     parser.add_argument("--select", help="comma-separated unit names or tags, =name for one unit alone")
     parser.add_argument("--all", action="store_true", help="every unit")

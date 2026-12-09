@@ -190,6 +190,14 @@ data class ClientConfig(
         val msgstore: String? = null,
         val notification: String? = null,
         val msgstoreStore: String = "mcdata",
+        /**
+         * TS 24.282 §24.1 (TS 33.180 §8.4): the preconfigured groups whose security related information may protect the
+         * payloads of an ad hoc group data communication end to end (`adhoc_security_groups`, as the Linux client's
+         * `mcdata.adhoc_security_groups`), used with [protectPayload]: their GMKs are subscribed to from the start, and
+         * the first is the one this client expects for a new ad hoc group (§24.2.2.1.1). Another group the server names
+         * is subscribed to then.
+         */
+        val adhocSecurityGroups: List<String> = emptyList(),
     )
 
     data class Media(val portRange: IntRange, val amrWbMode: Int)
@@ -304,7 +312,7 @@ data class ClientConfig(
                         it.flag("protect_payload"), it.flag("protect_signalling"), it.flag("authenticate_payload"),
                         it.count("pck_lifetime_s", DEFAULT_PCK_LIFETIME_S, 1),
                         (it["ipconn"] as? JsonObject)?.optStr("address"), it.optStr("msgstore"), it.optStr("notification"),
-                        it.optStr("msgstore_store") ?: "mcdata")
+                        it.optStr("msgstore_store") ?: "mcdata", it.strings("adhoc_security_groups").onEach(::sipUri))
                 },
                 media = Media(ports[0]..ports[1], media.int("amr_wb_mode", 2)),
                 mcvideo = (root["mcvideo"] as? JsonObject)?.let {

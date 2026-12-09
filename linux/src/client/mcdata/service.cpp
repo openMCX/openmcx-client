@@ -45,8 +45,9 @@ void Client::mcdata_request(const std::string &event_name, std::vector<BodyPart>
 //------------------------------------------------------------------------------
 // TS 24.282 clause 7.2.2: service authorisation and MCData service settings by PUBLISH; with
 // mcptt.authorise_by_register, clause 7.2.1: the mcdata-info (and the CSK upload) in a REGISTER of its own, which the
-// SIP core passes to the MCData server in a third-party REGISTER (clause 7.3.2).
-void Client::mcdata_authorize() {
+// SIP core passes to the MCData server in a third-party REGISTER (clause 7.3.2). csk_outlive_unix: the Expiry time of
+// the CSK a renewal replaces, which the new CSK outlives (KeyClient::make_csk).
+void Client::mcdata_authorize(std::uint64_t csk_outlive_unix) {
   if (!mcdata_enabled() || token_.empty() || logged_off_) return;
   const bool by_register = authorise_by_register();
   mcdata::Info info;
@@ -61,8 +62,22 @@ void Client::mcdata_authorize() {
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
   // TS 24.282 clause 7.2.2 6): the selected MCData user profile (no answer mode in MCData).
   if (!by_register) parts.push_back({"application/poc-settings+xml", mcdata_poc_settings()});
-  // TS 24.282 clause 7.2.2 step 3: the CSK, once, in the first service authorisation.
-  const bool uploading = !mcdata_csk_accepted_ && !mcdata_csk_upload_.empty();
+  // TS 24.282 clause 7.2.2 step 3 and clause 7.2.1 (TS 33.180 clauses 5.4 and 9.2.1.2): each service authorisation,
+  // a renewal with the renewed access token as well, carries a new CSK (as the MCPTT client's, new_csk_upload), valid
+  // to the end of the identity key period, so that a renewal after the end of the period gives the server a CSK it may
+  // use again (annex E.6.10). The first one was made with the key provisioning (service_authorized). The new CSK
+  // protects what is sent from now on, this request included; the one it replaces is never used to send again, but
+  // still opens what is received until the server answers and a short time after its 200 (OK) (mcdata_csk_replaced_).
+  if (mcdata_keys_ && mcdata_needs_csk() && mcdata_csk_ && mcdata_csk_upload_.empty()) {
+    auto [csk, upload] = mcdata_keys_->make_csk(mcdata_service(), csk_outlive_unix);
+    if (mcdata_authorized_ && mcdata_csk_accepted_) {
+      mcdata_csk_replaced_ = mcdata_csk_;
+      mcdata_csk_replaced_until_ = 0;
+    }
+    mcdata_csk_ = csk;
+    mcdata_csk_upload_ = std::move(upload);
+  }
+  const bool uploading = !mcdata_csk_upload_.empty();
   if (uploading) {
     // TS 24.282 clause 7.2.2 step 4: the access token and client ID encrypted with the CSK being uploaded.
     parts = mcdata_encrypt_xml(std::move(parts), mcdata_xml_key(true));
@@ -70,7 +85,17 @@ void Client::mcdata_authorize() {
   }
   ++mcdata_authorization_retry_.generation;
   auto answered = [this, uploading, refresh](const SipResponse &response) {
+    // An upload is answered: the next authorisation makes a new CSK (an I_MESSAGE is accepted once).
+    if (uploading) mcdata_csk_upload_.clear();
+    // The replaced CSK: gone with a refusal; after a 200 (OK), accepted a little longer for what the server sent
+    // under it before (client_rules::csk_replaced_grace_s).
+    if (response.status_code != 200)
+      mcdata_csk_replaced_.reset();
+    else if (uploading && mcdata_csk_replaced_)
+      mcdata_csk_replaced_until_ = std::time(nullptr) + client_rules::csk_replaced_grace_s;
     if (response.status_code != 200) {
+      // The server did not take the CSK uploaded: it is no key for signalling until an authorisation is accepted.
+      if (uploading) mcdata_csk_accepted_ = false;
       // TS 24.282 clause 7.2.2: not authorised, and so not affiliated.
       mcdata_authorized_ = mcdata_affiliated_ = false;
       failure("MCData service authorisation: " + std::to_string(response.status_code));
@@ -103,10 +128,7 @@ void Client::mcdata_authorize() {
     mcdata_auth_etag_ = get_header(response.headers, "SIP-ETag");
     mcdata_authorization_retry_.attempts = 0;
     mcdata_authorized_ = true;
-    if (uploading) {
-      mcdata_csk_accepted_ = true;
-      mcdata_csk_upload_.clear();
-    }
+    if (uploading) mcdata_csk_accepted_ = true;
     event("mcdata_service_authorized");
     mcdata_location_logon_pending_ = !mcdata_location_.configured();
     mcdata_location_.signal(location::Event::InitialLogOn, monotonic_ms());

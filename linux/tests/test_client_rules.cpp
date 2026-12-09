@@ -129,6 +129,17 @@ void Clause_9_2_1_4_CskRenewalDue() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+// replaces opens received content until the server answers, and for the grace period after its 200 (OK).
+void Clause_9_2_1_2_ReplacedCskAccepted() {
+  using namespace mcx::client_rules;
+  check(replaced_csk_accepted(0, 5000), "accepted while the server has not answered");
+  check(replaced_csk_accepted(5000 + csk_replaced_grace_s, 5000), "accepted after the 200 (OK)");
+  check(replaced_csk_accepted(5000 + csk_replaced_grace_s, 5000 + csk_replaced_grace_s), "to the end of the grace");
+  check(!replaced_csk_accepted(5000 + csk_replaced_grace_s, 5001 + csk_replaced_grace_s), "not after the grace");
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 table B.4.2.2-1: the scopes follow the configured services, key management only with keys.
 void test_oidc_scope() {
   using mcx::client_rules::oidc_scope;
@@ -1081,6 +1092,7 @@ static void test_store_search() {
 int main() {
   test_store_search();
   Clause_9_2_1_4_CskRenewalDue();
+  Clause_9_2_1_2_ReplacedCskAccepted();
   test_application_priority();
   test_alert_notice_effect();
   test_own_alert();

@@ -49,4 +49,13 @@ class CallDisplayTest {
         assertEquals("Patrol car 12 (Alice)", CallDisplay.caller(alice, patrol, null, "MCPTT"))
         assertEquals("MCPTT", CallDisplay.caller(null, null, null, "MCPTT"))
     }
+
+    /** TS 24.379 §6.3.3.3: warning 111 alone, then the members of the SIP INFO request; nothing for any other call. */
+    @Test
+    fun acknowledgedCallOutcome() {
+        assertEquals(null, CallDisplay.acknowledgement(false, emptyList()))
+        assertEquals("Proceeded without all required members", CallDisplay.acknowledgement(true, emptyList()))
+        assertEquals("Not acknowledged by Bob, Carol",
+            CallDisplay.acknowledgement(true, listOf("sip:bob@mcx.test", "sip:carol@mcx.test")))
+    }
 }

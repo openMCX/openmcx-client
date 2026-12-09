@@ -164,6 +164,10 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
         for key in ("protect_payload", "protect_signalling", "authenticate_payload"):
             if key in mcdata:
                 bundle["mcdata"][key] = bool(mcdata[key])
+        # TS 24.282 clause 24.1 (TS 33.180 clause 8.4): the preconfigured groups of end-to-end protected ad hoc group data
+        # communications, as the reference client has them (the fixture's --mcdata-adhoc-security).
+        if mcdata.get("adhoc_security_groups"):
+            bundle["mcdata"]["adhoc_security_groups"] = list(mcdata["adhoc_security_groups"])
     mcvideo = ref.get("mcvideo")
     if mcvideo:
         # Chat groups (TS 24.281 §9.2.2) the user belongs to: joined on demand from the Call tab.

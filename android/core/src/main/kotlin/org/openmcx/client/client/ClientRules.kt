@@ -60,6 +60,16 @@ object ClientRules {
     const val CSK_RENEWAL_RETRY_S = 30L
 
     /**
+     * TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK that a renewed service authorisation
+     * replaces still opens what is received until the server answers ([untilUnix] null) and, after its 200 (OK), for
+     * [CSK_REPLACED_GRACE_S] more: what the server protected under it before it held the new CSK can arrive after that
+     * answer, on the media plane (MSRP) for example. OpenMCX's choice, no specification gives a grace period (the Linux
+     * client's client_rules::replaced_csk_accepted).
+     */
+    const val CSK_REPLACED_GRACE_S = 30L
+    fun replacedCskAccepted(untilUnix: Long?, nowUnix: Long): Boolean = untilUnix == null || nowUnix <= untilUnix
+
+    /**
      * Whether a CSK with the Expiry time [expiryUnix] (0: "the key shall not expire", annex E.6.10) is due for the
      * client's renewal at [nowUnix]: within [CSK_RENEWAL_MARGIN_S], at most a quarter of [keyPeriodS], of it, or past it
      * (the Linux client's client_rules::csk_renewal_due).

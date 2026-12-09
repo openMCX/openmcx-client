@@ -264,16 +264,21 @@ class McxClient(
      * TS 24.379 clause 7.2.2 step 3 (TS 24.281 likewise): the CSK that the upload in a renewed service authorisation
      * replaces, until the server answers it: still accepted for received XML (the server's requests protected under it
      * before it held the new CSK can arrive after the upload went out), never used to send. A key download (TS 33.180
-     * clause 9.2.1.4) puts the CSK it replaces here likewise. As the Linux client's csk_replaced_.
+     * clause 9.2.1.4) puts the CSK it replaces here likewise. As the Linux client's csk_replaced_. The MCData one (TS
+     * 24.282 clause 7.2.2 step 3) stays a little longer after the server's 200 (OK), until [cskReplacedUntil] (Unix
+     * seconds, [ClientRules.replacedCskAccepted]), also for MCData signalling: an MSRP SEND of the server is not ordered
+     * with its SIP response.
      */
     private val cskReplaced = java.util.concurrent.ConcurrentHashMap<McService, KeyMessage>()
+    private val cskReplacedUntil = java.util.concurrent.ConcurrentHashMap<McService, Long>()
     /** When the client's own CSK renewal ([renewDueCsks]) may be tried again after a failure, Unix seconds. */
     @Volatile private var cskRenewalRetryAt = 0L
 
     fun keysOf(service: McService): KeyClient? = keyClients[service]
     fun cskOf(service: McService): KeyMessage? = csks[service]
     /** The CSK of [service] a renewal's upload or a key download replaced, while it is still accepted ([cskReplaced]). */
-    fun replacedCskOf(service: McService): KeyMessage? = cskReplaced[service]
+    fun replacedCskOf(service: McService): KeyMessage? =
+        cskReplaced[service]?.takeIf { ClientRules.replacedCskAccepted(cskReplacedUntil[service], clock()) }
     val videoKeys: KeyClient? get() = keyClients[McService.MCVIDEO]
     val videoCsk: KeyMessage? get() = csks[McService.MCVIDEO]
 
@@ -312,7 +317,7 @@ class McxClient(
      */
     val protection = SignallingProtection(config, { serviceProtection[it] }, { csks[it] },
         // A renewal's upload (a replaced CSK) does not stop XML protection: the new CSK protects what is sent from now on.
-        { csks[it] != null && (cskUploads[it] == null || cskReplaced[it] != null) }, clock, { cskReplaced[it] })
+        { csks[it] != null && (cskUploads[it] == null || cskReplaced[it] != null) }, clock, { replacedCskOf(it) })
 
     /** The GMKs of the MCPTT groups (the MCPTT service's, TS 33.180 clause 5.7), which also protect MCData payloads. */
     @Volatile var mcpttGroupKeys: org.openmcx.client.security.GroupKeys? = null
@@ -343,20 +348,21 @@ class McxClient(
     }
 
     /**
-     * TS 24.379 and TS 24.281 clause 7.2.2 step 3 and clause 7.2.1: each service authorisation, the renewals with a
-     * renewed access token as well, carries "an application/mikey MIME body with the CSK" when confidentiality or
-     * integrity protection is enabled (the MCPTT and MCVideo services keyed, [keyed]). TS 33.180 clause 9.2.1.2: the
+     * TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3 and clause 7.2.1: each service authorisation, the renewals
+     * with a renewed access token as well, carries "an application/mikey MIME body with the CSK" when confidentiality or
+     * integrity protection is enabled (the MCPTT and MCVideo services keyed, [keyed]; MCData as [uploadsCsk]). TS 33.180 clause 9.2.1.2: the
      * client generates the CSK; a new one each time (an I_MESSAGE is accepted once, RFC 3830 section 5.4, and the server
      * refuses a CSK-ID it holds), one that outlives [outliveUnix] (the Expiry time of the CSK it replaces,
      * [KeyClient.makeCsk]). The new CSK protects what is sent from now on, the renewal request included, and
      * the floor or transmission control of the calls in progress goes on under it ([useCsk]); the CSK it replaces is
-     * still accepted for received XML until the server answers ([cskReplaced]). As the Linux client's new_csk_upload.
-     * Not for MCData (no new MCData CSK in its renewals; the MCData server takes none, see docs/CONFORMANCE.md).
+     * still accepted for received XML until the server answers ([cskReplaced]). As the Linux client's new_csk_upload
+     * and, for MCData, its mcdata_authorize.
      */
     private suspend fun renewalCsk(service: McService, outliveUnix: Long) {
         val keys = keyClients[service] ?: return
         val (csk, upload) = keys.makeCsk(psi(service), outliveUnix)
         csks[service]?.let { cskReplaced[service] = it }
+        cskReplacedUntil.remove(service)
         cskUploads[service] = upload
         useCsk(service, csk)
         event("${service.name} new CSK %08x with the service authorisation".format(csk.csbId))
@@ -373,7 +379,17 @@ class McxClient(
     }
 
     /** The CSKs go (TS 33.180 9.2.1: a new one with the next service authorisation). */
-    private fun dropCsks() { csks.clear(); cskUploads.clear(); cskReplaced.clear() }
+    private fun dropCsks() { csks.clear(); cskUploads.clear(); cskReplaced.clear(); cskReplacedUntil.clear() }
+
+    /**
+     * The server answered the service authorisation of [service]: the CSK its upload replaced is no longer accepted for
+     * received XML; the MCData one, after a success, for [ClientRules.CSK_REPLACED_GRACE_S] more ([cskReplacedUntil]).
+     */
+    private fun authorisationAnswered(service: McService, success: Boolean) {
+        if (success && service == McService.MCDATA && cskReplaced[service] != null)
+            cskReplacedUntil[service] = clock() + ClientRules.CSK_REPLACED_GRACE_S
+        else { cskReplaced.remove(service); cskReplacedUntil.remove(service) }
+    }
 
     internal val documents = DocumentClient(http, config.cms, config.gms)
 
@@ -722,8 +738,7 @@ class McxClient(
         event("renewing the access token")
         refreshTokens()
         // A refused service is not authorised again here: its retry ([retryService]) takes the new token. One service's
-        // failure (e.g. MCData XML protection under its CSK past the Expiry time: no new MCData CSK in its renewals, see
-        // docs/CONFORMANCE.md) does not keep the others from their renewal (each with a new CSK); the first is thrown.
+        // failure does not keep the others from their renewal (each with a new CSK); the first is thrown.
         var failure: Exception? = null
         for (service in listOf(McService.MCPTT, McService.MCDATA, McService.MCVIDEO)) {
             if (!serviceState(service).authorised) continue
@@ -1422,7 +1437,7 @@ class McxClient(
 
     /**
      * The service authorisation; false (and the reason in the service's state) when the service is not started. A
-     * renewal (the service authorised, its publication held) of MCPTT or MCVideo carries a new CSK ([renewalCsk]),
+     * renewal (the service authorised, its publication held) carries a new CSK ([renewalCsk]),
      * one that outlives [cskOutliveUnix] for the client's renewal of a CSK before its Expiry time ([renewDueCsks]).
      */
     private suspend fun authorise(service: McService, cskOutliveUnix: Long = 0): Boolean {
@@ -1435,10 +1450,10 @@ class McxClient(
         val token = tokens?.accessToken ?: throw IllegalStateException("no access token")
         val answerMode = answerModeOf(service)
         if (keyed(service)) provisionKeys(service, token)
-        // TS 24.379 and TS 24.281 clause 7.2.2 step 3: the CSK goes to the server with each authorisation, in
-        // application/mikey, a renewal's a new one ([renewalCsk]; MCData: its first authorisation only).
+        // TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3: the CSK goes to the server with each authorisation,
+        // in application/mikey, a renewal's a new one ([renewalCsk]).
         val renewal = serviceState(service).authorised && (authEtags[service] != null || serviceState(service).byRegister)
-        if (renewal && service != McService.MCDATA && keyed(service) && csks[service] != null && cskUploads[service] == null)
+        if (renewal && keyed(service) && csks[service] != null && cskUploads[service] == null)
             // Never one that expires before the CSK it replaces (a token renewal near the end of the key period
             // would otherwise get a CSK the server renews again at once).
             renewalCsk(service, maxOf(cskOutliveUnix, csks[service]?.properties?.expiry ?: 0))
@@ -1456,8 +1471,8 @@ class McxClient(
             request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
             response = ua.send(request)
         }
-        // The server answered: the CSK the upload replaced is no longer accepted for received XML.
-        cskReplaced.remove(service)
+        // The server answered: the CSK the upload replaced is no longer accepted for received XML (MCData: soon).
+        authorisationAnswered(service, response.isSuccess)
         // §7.2.2: not authorised; this service is tried again after a growing delay, on the same registration
         // ([refuseService]). A 486 (§7.3.3 steps 3a and 3b,
         // warning 164, MCVideo 166, MCData 228) means the user is authorised on another client: the retry succeeds
@@ -1496,7 +1511,7 @@ class McxClient(
         val parts = listOfNotNull(infoPart(service, token = token), cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) })
         event("${service.name} service authorisation by REGISTER (§7.2.1)")
         val (request, response) = sendRegister(registerExpires(), parts)
-        cskReplaced.remove(service)
+        authorisationAnswered(service, response.isSuccess)
         if (!response.isSuccess && cskUploads[service] != null) csks.remove(service)
         if (!response.isSuccess) throw AuthorisationRefused("${service.name} service authorisation by REGISTER: ${response.status} ${response.reason}" +
             (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
@@ -2155,16 +2170,17 @@ class McxClient(
     /**
      * TS 33.180 clause 9.2.1.4 lets the server renew a CSK by a key download, "due to CSK revocation or expiry" (TS
      * 24.379 and TS 24.281 clause 7.3.7: only with confidentiality protection enabled); annex E.6.10: past its Expiry
-     * time the CSK "shall no longer be used", and XML and floor control protection under it stop. An MCPTT or MCVideo
-     * CSK the server has not renewed [ClientRules.CSK_RENEWAL_MARGIN_S] before its Expiry time (integrity protection
-     * only, or a server that does not renew) is replaced by the client: its service authorisation is renewed with the
-     * access token it holds and a new CSK that outlives the old one (TS 24.379 and TS 24.281 clause 7.2.2 step 3,
+     * time the CSK "shall no longer be used", and XML and floor control protection under it stop. A CSK the server
+     * has not renewed [ClientRules.CSK_RENEWAL_MARGIN_S] before its Expiry time (integrity protection only, or a server
+     * that does not renew: the MCData server never does, it sends no key download) is replaced by the client: its
+     * service authorisation is renewed with the access token it holds and a new CSK that outlives the old one (TS
+     * 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3,
      * [authorise]). Once per CSK: none while an upload is pending. A failure is tried again after
      * [ClientRules.CSK_RENEWAL_RETRY_S]. As the Linux client's csk_renewal_tick.
      */
     private suspend fun renewDueCsks(now: Long) {
         if (loggedOff || signedOut || now < cskRenewalRetryAt) return
-        for (service in listOf(McService.MCPTT, McService.MCVIDEO)) {
+        for (service in listOf(McService.MCPTT, McService.MCVIDEO, McService.MCDATA)) {
             val csk = csks[service] ?: continue
             val keys = keyClients[service] ?: continue
             val expiry = csk.properties?.expiry ?: continue
