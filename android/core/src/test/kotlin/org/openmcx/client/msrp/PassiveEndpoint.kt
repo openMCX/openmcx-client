@@ -69,9 +69,10 @@ internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : A
             val n = runCatching { s.getInputStream().read(buffer) }.getOrDefault(-1)
             if (n < 0) break
             for (m in decoder.feed(buffer, n)) {
+                // The client's URI before the message is handed over: a test reads it as soon as next() returns.
+                if (m.method == "SEND" && clientUri == null) clientUri = m.fromPath.first()
                 received.put(m)
                 if (m.method == "SEND") {
-                    if (clientUri == null) clientUri = m.fromPath.first()
                     val status = refuse(m) ?: 200
                     if (m.failureReport != "no") send(m.response(status, if (status == 200) "OK" else "Refused", uri))
                 }
