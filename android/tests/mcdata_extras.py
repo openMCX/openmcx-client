@@ -468,7 +468,7 @@ def linux_text(lab, key: str, text: str):
                     if any(p.get("text") == text for p in m.get("payloads") or [])), None), timeout=25)
 
 
-def s105_adhoc_security_and_alias(lab) -> None:
+def s109_adhoc_security_and_alias(lab) -> None:
     """TS 24.282 clause 24.1, 24.2.2.1.1, 24.2.2.1.2, 24.2.7.2 and 9.2.2.2.1 3A), TS 33.180 clause 8.4 (a lab made with
     --protected --fixture-arg=--mcdata-adhoc-security --reference-client client-d): the payloads of MCData ad hoc group
     communications protected end to end under the GMK of the preconfigured group the server names, between the
@@ -477,7 +477,7 @@ def s105_adhoc_security_and_alias(lab) -> None:
     alias, protected with a PCK for the user the server selects, from a phone and from the Linux client."""
     refs = meta(lab.name).get("reference_clients") or []
     if not lab.protected or "client-d" not in refs or C not in lab.devices:
-        print("  [SKIP] S105 needs --protected, --reference-client client-d and client-c"); lab.skipped.append("S105"); return
+        print("  [SKIP] S109 needs --protected, --reference-client client-d and client-c"); lab.skipped.append("S109"); return
     stamp = time.strftime("%H%M%S")
     D = linux_id(lab)
     keys = {c: lab.wait(f"{c} holds the GMK of {SECURITY}", lambda c=c: (lab.cmd(c, "keys")["mcdata_protection"].get("adhoc_key_ids") or {}).get(SECURITY),
@@ -578,4 +578,4 @@ def s105_adhoc_security_and_alias(lab) -> None:
 
 SCENARIOS = {"S100": s100_adhoc_over_session, "S101": s101_adhoc_rejoin, "S102": s102_mcdata_adhoc_alert,
              "S103": s103_on_the_alerts_group, "S104": s104_group_dynamic_data, "S80": s80_ip_connectivity, "S81": s81_enhanced_status, "S82": s82_message_store, "S83": s83_protected_msrp,
-             "S84": s84_adhoc_and_alias_media, "S105": s105_adhoc_security_and_alias}
+             "S84": s84_adhoc_and_alias_media, "S109": s109_adhoc_security_and_alias}

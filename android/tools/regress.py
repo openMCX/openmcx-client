@@ -163,10 +163,10 @@ UNITS = [
     # End-to-end security of MCData ad hoc group communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4; the
     # fixture's --mcdata-adhoc-security names the preconfigured group whose GMK protects them) between the phones and the
     # Linux reference client client-d both ways, and one-to-one SDS to a functional alias protected for the user the
-    # server's 300 selects (S105); S84 again with the ad hoc groups protected.
+    # server's 300 selects (S109); S84 again with the ad hoc groups protected.
     unit("mcdata-adhoc-security", ["mcdata", "protected", "peer"],
          ["--protected", "--functional-alias", "--reference-client", "client-d", "--fixture-arg=--mcdata-adhoc-security"],
-         ["S1", "S105", "S84"], also=["S1", "S84"]),
+         ["S1", "S109", "S84"], also=["S1", "S84"]),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
     # the client's own renewal before the Expiry time (integrity protection only) replaces the CSK, and a new CSK with
