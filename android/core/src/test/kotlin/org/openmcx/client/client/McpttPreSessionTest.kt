@@ -1067,6 +1067,9 @@ class McpttPreSessionTest {
         }
         private fun request() { while (FloorMessage.decode(receive()).type != FloorType.REQUEST) Unit }
 
+        /** Everything the client sent so far, each packet checked. */
+        fun drainAll() = drain()
+
         /** What else the client sent (a Floor Release), each packet checked. */
         private fun drain() {
             serverFloor.soTimeout = 300
@@ -1355,6 +1358,159 @@ class McpttPreSessionTest {
         val caller = CallProtection.privateCall(null, pck, localInitiator = true, mcvideo = false)
         assertTrue(rtp.contentEquals(protection.unprotectRtp(caller.protectRtp(rtp)!!)))
         function.talk(c)
+    }
+
+    /** The target and bodies of the first entry of the last REFER the client sent. */
+    private fun referEntry(lab: Lab): Pair<String, List<org.openmcx.client.body.Part>> {
+        val refer = lab.core.requests.last { it.method == "REFER" }
+        return McdataPreSession.parseEntryUri(ResourceLists.parse(Multipart.parse(refer.contentType, refer.body).single().text).first())
+    }
+
+    private val goodPck = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x10000031, Mikey.nowNtp())
+    private val goodIMessage = java.util.Base64.getEncoder().encodeToString(byteArrayOf(7, 7, 7))
+
+    /** A lab with protected media whose PCKs are stubbed: [goodIMessage] opens as [goodPck] from whoever is named. */
+    private fun protectedLab(): Lab {
+        val lab = start()
+        protect(lab, media = true)
+        lab.service.pckAcceptor = { _, encoded -> if (encoded == goodIMessage) goodPck else throw IllegalStateException("not authentic") }
+        lab.service.pckMaker = { _ -> goodPck to goodIMessage }
+        return lab
+    }
+
+    /**
+     * TS 24.379 §11.1.1.2.2.2 and §10.1.1.2.2.2 with the INVITE procedures they name (as the Linux client's
+     * pre_session_call_offer): with protected media a call offered by re-INVITE in the session's dialog (manual
+     * commencement) is keyed before it rings: a private call with the caller's PCK of the offer's a=key-mgmt (one that
+     * does not authenticate: 488 with warning 136), a group call with its group's GMK; the answer is RTP/SAVP.
+     */
+    @Test fun aProtectedCallOfferedByReInviteIsKeyed() = runBlocking {
+        val lab = protectedLab()
+        val gmk = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000041, Mikey.nowNtp() - 100)
+        groupKeysOf(lab).add(group, gmk)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        val privateInfo = Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice).encode().toByteArray())
+        val bad = McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = java.util.Base64.getEncoder().encodeToString(byteArrayOf(9))))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", bad.toByteArray()), privateInfo))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("136"))
+        assertTrue(lab.service.calls.value.isEmpty())
+        val good = McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = goodIMessage))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", good.toByteArray()), privateInfo))
+        val ok = okAfterRinging(lab)
+        assertTrue(String(ok.body).contains("RTP/SAVP"))
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
+        function.acknowledge()
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertEquals(goodPck to null, c.keys)
+        assertTrue(c.media!!.protection!!.protectsMedia)
+        function.talk(c)
+        lab.service.hangup(c)
+        waitFor("free") { lab.service.preSession.usable }
+        // A group call offered so: under the group's GMK.
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(protected = true)).toByteArray()),
+            Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "prearranged", callingUserId = bob, callingGroupId = group).encode().toByteArray())))
+        waitFor("ringing") { lab.service.calls.value.firstOrNull()?.state == "ringing" }
+        assertTrue(lab.service.answer())
+        waitFor("200") { lab.core.answers.any { it.status == 200 && String(it.body).contains("RTP/SAVP") } }
+        function.drainAll()
+        function.send(connect(McpcSessionType.PREARRANGED, group = group, from = bob).copy(ssrc = function.ssrc).encode())
+        function.acknowledge()
+        waitFor("group call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        assertEquals(gmk.csbId, (lab.service.calls.value.single().media!!.protection as CallProtection.Group).gmkId)
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.2.1 and §11.1.1.2.2.1 (as the Linux client): with protected media this client's calls go
+     * over the session too: a group call keyed here with its GMK, a private call with its PCK in the entry's SDP offer
+     * (step 8 c) i): RTP/SAVP with a=key-mgmt).
+     */
+    @Test fun protectedCallsGoOverTheSession() = runBlocking {
+        val lab = protectedLab()
+        val gmk = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000042, Mikey.nowNtp() - 100)
+        groupKeysOf(lab).add(group, gmk)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        val groupCall = async(Dispatchers.Default) { lab.service.groupCall(group) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        assertTrue(lab.core.requests.none { it.method == "INVITE" && !it.uri.endsWith(";mcptt-pre-established") })
+        function.connect(group)
+        function.acknowledge()
+        val g = groupCall.await()
+        assertTrue(g.preEstablished)
+        assertEquals(gmk.csbId, (g.media!!.protection as CallProtection.Group).gmkId)
+        function.talk(g)
+        lab.service.hangup(g)
+        waitFor("free") { lab.service.preSession.usable }
+        function.drainAll()
+        val privateCall = async(Dispatchers.Default) { lab.service.privateCall(bob) }
+        waitFor("second REFER") { lab.core.requests.count { it.method == "REFER" } == 3 }
+        val (target, body) = referEntry(lab)
+        assertEquals(bob, target)
+        val offer = McpttSdp.remote(body.first { it.mediaType == "application/sdp" }.text)
+        assertTrue(offer.protected)
+        assertEquals(goodIMessage, offer.keyMgmt)
+        function.send(connect(McpcSessionType.PRIVATE).copy(ssrc = function.ssrc).encode())
+        function.acknowledge()
+        val p = privateCall.await()
+        assertTrue(p.preEstablished && p.media!!.protection!!.protectsMedia)
+        function.talk(p)
+    }
+
+    /**
+     * TS 24.379 §11.1.1.2.2.1 (re-INVITE step 1) a), as the Linux client (TS 37.579-2 6.2.22 steps 7 to 10B): this
+     * client's protected first-to-answer call over the session offers no key; the participating function's re-INVITE
+     * carries the PCK of the invitee that answered (its IDRi one of the invitees), answered 200 with the session's
+     * media, and the Connect follows; the speech is under that PCK. A PCK that does not authenticate: 488 with warning
+     * 136, and the call is left by REFER "BYE" whose BYE carries the <release-reason> (iv) D)).
+     */
+    @Test fun aProtectedFirstToAnswerCallIsKeyedByTheReInvite() = runBlocking {
+        val lab = protectedLab()
+        val carol = "sip:carol.mcptt@mcx.test"
+        lab.service.pckAcceptor = { sender, encoded -> if (encoded == goodIMessage && sender == bob) goodPck else throw IllegalStateException("not authentic") }
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        val fta = async(Dispatchers.Default) { lab.service.firstToAnswerCall(listOf(bob, carol)) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val bodies = referEntry(lab).second
+        assertTrue(bodies.none { it.mediaType == "application/sdp" && it.text.contains("key-mgmt") })
+        lab.service.pckSender = { encoded -> if (encoded == goodIMessage) bob else carol }
+        val badIMessage = java.util.Base64.getEncoder().encodeToString(byteArrayOf(5))
+        // The PCK of the invitee that answered, in the participating function's re-INVITE.
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = goodIMessage)).toByteArray())))
+        val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(200, ok.status)
+        assertTrue(String(ok.body).contains("RTP/SAVP") && !String(ok.body).contains("key-mgmt"))
+        function.send(connect(McpcSessionType.PRIVATE).copy(ssrc = function.ssrc, invitedUser = bob).encode())
+        function.acknowledge()
+        val c = fta.await()
+        assertEquals(goodPck to null, c.keys)
+        assertEquals(bob, c.peer)
+        // The invitee initiated the PCK: its speech (CS-ID 0) is opened, this client's under CS-ID 1.
+        val invitee = CallProtection.privateCall(null, goodPck, localInitiator = true, mcvideo = false)
+        val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
+        assertTrue(rtp.contentEquals(c.media!!.protection!!.unprotectRtp(invitee.protectRtp(rtp)!!)))
+        function.talk(c)
+        lab.service.hangup(c)
+        waitFor("free") { lab.service.preSession.usable }
+        function.drainAll()
+        // A PCK that does not authenticate: 488 (warning 136); the call is left with the <release-reason>.
+        val second = async(Dispatchers.Default) { runCatching { lab.service.firstToAnswerCall(listOf(bob, carol)) } }
+        waitFor("second REFER") { lab.core.requests.count { it.method == "REFER" } == 3 }
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = badIMessage)).toByteArray())))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("136"))
+        val failure = second.await().exceptionOrNull()
+        assertTrue("$failure", failure?.message?.contains("PCK refused") == true)
+        val leave = lab.core.requests.last { it.method == "REFER" }.headers["Refer-To"]!!
+        assertTrue(leave, leave.contains(";method=BYE?") && leave.contains("body="))
+        assertTrue(java.net.URLDecoder.decode(leave.substringAfter("body=").removeSuffix(">"), "UTF-8")
+            .contains("authentication of the MIKEY-SAKE I_MESSAGE failed"))
+        waitFor("free again") { lab.service.preSession.usable }
     }
 
     /**

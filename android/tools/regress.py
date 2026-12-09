@@ -127,9 +127,10 @@ UNITS = [
     # scenarios are homed in pre-established.
     unit("pre-established-split", ["mcptt", "pre-established", "split", "peer"], PM + ["--fixture-arg=--split"],
          ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
-    # Protected calls offered over an MCPTT pre-established session (S107): a group call's Connect keyed with the GMK, a
-    # private call's with the caller's PCK of its PCK I_MESSAGE.
-    unit("pre-established-protected", ["mcptt", "pre-established", "protected"], PM + ["--protected"], ["S1", "S107"],
+    # Protected calls over an MCPTT pre-established session: offered by Connect (S107: a group call keyed with the GMK, a
+    # private call with the caller's PCK of its PCK I_MESSAGE); originated over it, a first-to-answer call keyed by the
+    # key re-INVITE, and a private call offered by re-INVITE (S108).
+    unit("pre-established-protected", ["mcptt", "pre-established", "protected"], PM + ["--protected"], ["S1", "S107", "S108"],
          also=["S1"]),
     # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],

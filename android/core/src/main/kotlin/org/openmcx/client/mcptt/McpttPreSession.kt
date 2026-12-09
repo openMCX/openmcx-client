@@ -55,9 +55,12 @@ import java.net.InetSocketAddress
 //
 // Protected calls offered by Connect are keyed (the PCK I_MESSAGE of a private call's Connect, the group's GMK).
 //
-// Not implemented: ICE connectivity checks; other protected calls over the session (those this client originates go
-// on demand; the key re-INVITE of a first-to-answer call; a protected call offered by re-INVITE, manual commencement,
-// and a protected ad hoc group call offered so, §17.2.2.2.2, are refused 488); the location of the REFER
+// Protected calls go over the session as the Linux client: those this client originates (a group call under its GMK,
+// a private call's PCK in the entry's SDP offer, a first-to-answer call keyed by the participating function's key
+// re-INVITE), and those offered by re-INVITE (manual commencement: the PCK of its offer, the group's GMK, an ad hoc
+// call's preconfigured group's GMK).
+//
+// Not implemented: ICE connectivity checks; the location of the REFER
 // (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
@@ -131,10 +134,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     }
 
     /**
-     * An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it. Not for a
-     * protected call this client originates (its PCK or GMK is not offered in the REFER), but for a protected ad hoc
-     * one (its GMK named by the REFER's 2xx, TS 24.379 §17.2.2.2.1 2xx 2)); protected calls offered by Connect are
-     * keyed ([McpttService.connectKeys]).
+     * An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it. Protected
+     * calls too (see the header).
      */
     val usable: Boolean get() = phase == "established" && call == null && remote != null && ports != null &&
         control.state == PreSessionControlState.NOT_IN_USE
@@ -490,13 +491,20 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
      * Refer-To the MCPTT session identity with method "BYE", Refer-Sub "false", Supported "norefersub", Target-Dialog
      * (steps 2-10); its 2xx: 'U: Pre-established session not in use' (TS 24.380 §9.2.2.4.6) and the call ends.
      */
-    internal suspend fun leave(c: Call, releaseAll: Boolean = false) {
+    internal suspend fun leave(c: Call, releaseAll: Boolean = false, releaseReason: String? = null) {
         val d = dialog
         val session = uri
         if (d != null && session != null) {
             val identity = c.sessionUri ?: session
             val request = svc.ua.newRequest("REFER", session, NameAddr(preUri))
-            request.headers.add("Refer-To", "<$identity;method=BYE>").add("Refer-Sub", "false").add("Supported", "norefersub")
+            // §11.1.1.2.2.1 (re-INVITE) 1) a) iv) D) I) with §11.1.3.1.2.1: the BYE carries the <release-reason>, in the
+            // hname "body" of the Refer-To (protected as an entry's, §6.6.2.1), as the Linux client's pre_session_leave.
+            val referTo = if (releaseReason == null) "<$identity;method=BYE>" else {
+                val info = svc.client.protection.mcpttBodies(listOf(Part(McpttInfo.CONTENT_TYPE,
+                    McpttInfo(releaseReason = releaseReason).encode().toByteArray()))).single()
+                "<" + uriWithHeaders("$identity;method=BYE", listOf("Content-Type" to info.contentType)) + "&body=${escapeUriHeader(info.content)}>"
+            }
+            request.headers.add("Refer-To", referTo).add("Refer-Sub", "false").add("Supported", "norefersub")
                 .add("Target-Dialog", targetDialog(d)).add("P-Preferred-Service", Icsi.MCPTT)
                 .add("Contact", svc.client.sessionContact(McService.MCPTT))
             // §17.2.3.2.1 1): the originator's release of its ad hoc group session for all (§6.2.5.2) says so.
@@ -684,8 +692,28 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         timer(request.headers["Session-Expires"], ourRequest = false)
         val timerHeaders = request.headers["Session-Expires"]?.let { listOf("Session-Expires" to it, "Require" to "timer") } ?: emptyList()
         val c = call
+        if (request.method == "INVITE" && c != null && offer != null && c.firstToAnswer && c.outgoing && svc.protectedMedia &&
+            c.keys.first == null && offer.keyMgmt != null) {
+            // §11.1.1.2.2.1 (re-INVITE) 1) a) (§6.3.2.1.8.7 at the participating function; TS 37.579-2 6.2.22 steps 7 to
+            // 10B): in this client's protected first-to-answer call, the PCK of the invitee that answered; the 200 (OK)
+            // with the session's media (4) to 6)); a PCK refused: 488, and the call is left with the <release-reason>
+            // (iv) D)). The Connect follows.
+            val key = runCatching { svc.answerKey(c, offer.keyMgmt) }.getOrNull()
+            if (key == null) {
+                tx.respond(488, extra = listOf("Warning" to "399 ${svc.ua.sentBy} \"136 authentication of the MIKEY-SAKE I_MESSAGE failed\""))
+                val waiting = pending
+                svc.scope.launch { runCatching { leave(c, releaseReason = svc.MIKEY_RELEASE_REASON) }; waiting?.complete(null) }
+                return true
+            }
+            c.media?.let { it.protection = continued(svc.offeredProtection(c)) }
+            val (type, body) = namedAnswer(answer(offer, (c.media?.local ?: local!!)), null, d)
+            tx.respond(200, body = body, contentType = type,
+                extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)
+            event("call ${c.id}: first-to-answer key re-INVITE: speech under the PCK %08x".format(key.csbId))
+            return true
+        }
         if (request.method == "INVITE" && c != null && offer != null) {
-            // §6.2.8.1.16 (and the first-to-answer key re-INVITE, not handled: protected calls do not go over the session).
+            // §6.2.8.1.16.
             // §17.2.2.2.1 (re-INVITE 1) to 5)), §6.2.8.1.26: in this client's emergency or imminent peril ad hoc call, a
             // re-INVITE without the indications grants the priority asked for (the call keeps it); with them,
             // <adhoc-emergency-ind> "true" makes it an emergency call (2) b) with its NOTE), <imminentperil-ind> "true"
@@ -731,11 +759,23 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         if (adhoc && AdhocRules.invalid(info, svc.config.userId)) {
             tx.respond(488, extra = listOf("Warning" to AdhocRules.invalidWarning(svc.ua.sentBy))); return
         }
-        // Protected calls do not go over the session here (an ad hoc call: no security information, step 7).
-        if (offer.keyMgmt != null || svc.protectedMedia) {
-            tx.respond(488, extra = if (adhoc) listOf("Warning" to AdhocRules.securityWarning(svc.ua.sentBy)) else emptyList()); return
-        }
+        // A first-to-answer call is offered by an INVITE with Replaces, never so (its invitee's PCK goes in the answer).
+        if (info.sessionType == CallType.FIRST_TO_ANSWER && (offer.keyMgmt != null || svc.protectedMedia)) { tx.respond(488); return }
+        // A PCK this client would not use (its media not protected).
+        if (offer.keyMgmt != null && !svc.protectedMedia) { tx.respond(488); return }
         val c = Call(svc.ids.incrementAndGet(), type, false, info.callingUserId, if (type == CallType.PRIVATE) null else info.callingGroupId)
+        // §10.1.1.2.2.2, §11.1.1.2.2.2, §17.2.2.2.2 with the INVITE procedures they name (as the Linux client's
+        // pre_session_call_offer): with protected media the call is keyed before it rings: a private call with the
+        // caller's PCK of the offer's a=key-mgmt, authenticated as from the calling MCPTT ID (§11.1.1.2.1.2 step 4: else
+        // 488 with warning 136); a group call with its group's GMK; an ad hoc call with the GMK of the preconfigured
+        // group of <preconfigured-group-id> (§17.2.2.1.2 step 7: else 488 with its warning).
+        if (svc.protectedMedia) when (val keying = svc.offerKeys(c, type, info, offer.copy(protected = true), firstToAnswer = false)) {
+            is McpttService.OfferKeys.Refused -> {
+                tx.respond(488, extra = listOfNotNull(keying.warning?.let { "Warning" to it })); event("call offered by re-INVITE refused: ${keying.why}"); return
+            }
+            is McpttService.OfferKeys.Keyed -> c.keys = keying.pck to keying.gmk
+        }
+        val keyed = c.keys.first != null || c.keys.second != null
         c.floorControl = offer.floorControl && !offer.noFloorControl
         c.preEstablished = true
         c.dialog = dialog
@@ -764,7 +804,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             publish()
             return
         }
-        val keys = try { continued(svc.clearSpeech(c)) } catch (e: CallError) {
+        val keys = try { continued(if (keyed) svc.offeredProtection(c) else svc.clearSpeech(c)) } catch (e: CallError) {
             tx.respond(480)
             call = null
             svc.release(c, e.message ?: "no keys")
@@ -772,9 +812,12 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             return
         }
         val (sessionPorts, sessionLocal) = media()
-        val callLocal = if (c.floorControl) sessionLocal else sessionLocal.copy(noFloorControl = true, audioSsrc = McpttSdp.newFloorSsrc())
+        val callLocal = (if (c.floorControl) sessionLocal else sessionLocal.copy(noFloorControl = true, audioSsrc = McpttSdp.newFloorSsrc()))
+            .let { if (keyed) it.copy(protected = true) else it }
         val m = svc.newMedia(c, sessionPorts, callLocal)
         m.protection = keys
+        if (keyed) svc.event("call ${c.id}: speech under the " +
+            (c.keys.first?.let { "PCK %08x".format(it.csbId) } ?: "GMK %08x".format(c.keys.second!!.csbId)))
         m.keepPorts = true
         m.externalFloor = true
         c.media = m

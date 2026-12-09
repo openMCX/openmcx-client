@@ -4003,6 +4003,90 @@ class Lab:
         self.mcptt_pre_free(B, "bob's session free after the private call")
         self.cmd(B, "pre-session-release")
 
+    def s108_pre_protected_originated(self) -> None:
+        """On a lab made with --pre-established --protected, as the Linux client: protected calls this client originates go
+        over its pre-established session (TS 24.379 §10.1.1.2.2.1, §11.1.1.2.2.1): a group call under the group's GMK; a
+        private call whose PCK is in the REFER entry's SDP offer (step 8 c) i)); a first-to-answer call keyed by the
+        participating function's re-INVITE with the PCK of the invitee that answered (re-INVITE step 1) a)). And a
+        protected private call offered by re-INVITE in the called user's session (manual commencement, §11.1.1.2.2.2) is
+        keyed with the caller's PCK of the offer. The speech is opened at each end."""
+        if not self.needs("protected", "S108") or not self.needs("pre_established", "S108"):
+            return
+        self.mcptt_pre_establish(A)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call goes over her session, keyed with the group's GMK",
+                   call["state"] == "established" and call["pre_established"] and call.get("protected") is True and call.get("gmk_id"),
+                   call={k: call.get(k) for k in ("state", "pre_established", "protected", "gmk_id")})
+        for c in (B, C):
+            got = self.established(c)
+            self.check(f"{c} keys it with the same GMK", got.get("gmk_id") == call.get("gmk_id"), gmk=got.get("gmk_id"))
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(A, "alice's session free after the group call")
+        call = self.cmd(A, "private", MCPTT[B])
+        self.check("alice's protected private call goes over her session", call["state"] == "established" and call["pre_established"]
+                   and call.get("protected") is True, call={k: call.get(k) for k in ("state", "pre_established", "protected")})
+        import urllib.parse
+        refer = urllib.parse.unquote(self.last_sent(A, "REFER ", MCPTT[B].split("@")[0].split(":")[1]) or "")
+        self.check("the REFER entry's SDP offer carries the PCK (RTP/SAVP, a=key-mgmt)", "key-mgmt:mikey" in refer and "RTP/SAVP" in refer)
+        got = self.established(B)
+        self.check("bob's call is keyed with alice's PCK", got.get("protected") is True and got.get("pck_id") is not None, call=got.get("pck_id"))
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0))
+        self.hangup(A)
+        self.idle_everywhere([A, B])
+        self.mcptt_pre_free(A, "alice's session free after the private call")
+        # First-to-answer over alice's session: the PCK of the invitee that answered comes in a re-INVITE.
+        result: dict = {}
+        t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "first-to-answer", MCPTT[B], MCPTT[C], ok=False, timeout=40)))
+        t.start()
+        for c in (B, C):
+            self.ringing(c)
+        self.cmd(B, "answer")
+        t.join()
+        r = result.get("r") or {}
+        fta = r.get("result") or {}
+        self.check("alice's protected first-to-answer call goes over her session and is established with bob",
+                   r.get("ok") and fta.get("pre_established") and fta.get("peer") == MCPTT[B] and fta.get("protected") is True, result=r)
+        self.check("it is keyed with bob's PCK from the participating function's re-INVITE",
+                   fta.get("pck_id") is not None and "first-to-answer key re-INVITE" in " ".join(self.cmd(A, "events", "200")), pck=fta.get("pck_id"))
+        self.established(B)
+        self.wait("carol is no longer ringing", lambda: self.call(C) is None, timeout=15)
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(A, "alice's session free after the first-to-answer call")
+        self.cmd(A, "pre-session-release")
+        # Manual commencement over bob's session: the call offered by re-INVITE with alice's PCK.
+        self.mcptt_pre_establish(B)
+        self.cmd(B, "answer-mode", "manual")
+        try:
+            result = {}
+            t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "private", MCPTT[B], "manual", ok=False, timeout=40)))
+            t.start()
+            ringing = self.wait("bob rings over his session", lambda: (c := self.call(B)) and c["state"] == "ringing" and c)
+            self.check("bob's ringing protected call is over his session", ringing["pre_established"], call=ringing)
+            self.cmd(B, "answer")
+            t.join(30)
+            r = result.get("r") or {}
+            self.check("alice's call is answered", r.get("ok") and r["result"]["state"] == "established", error=r.get("error"))
+            got = self.established(B)
+            self.check("bob's call offered by re-INVITE is keyed with alice's PCK", got["pre_established"] and got.get("protected") is True
+                       and got.get("pck_id") is not None, call={k: got.get(k) for k in ("pre_established", "protected", "pck_id")})
+            self.talk_and_verify(A, [B])
+            self.talk_and_verify(B, [A])
+            self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0))
+            self.hangup(A)
+            self.idle_everywhere([A, B])
+            self.mcptt_pre_free(B, "bob's session free after the manual call")
+        finally:
+            self.cmd(B, "answer-mode", "automatic")
+            self.cmd(B, "pre-session-release")
+
     def v11_gmk_rekey_in_call(self) -> None:
         """TS 33.180 §5.7.1, §5.7.2, §7.4.2 with TS 24.581 §13.3.3 on a lab made with --protected --mcvideo: a new GMK of the
         group (the GMS's new epoch, notified by GKTP NOTIFY) during a protected MCVideo group call re-keys it at both
@@ -4049,7 +4133,7 @@ class Lab:
                  "S23": s23_remote_affiliation, "S24": s24_group_dynamic_data,
                  "V1": v1_transmission_control, "V2": v2_adhoc, "V3": v3_priority_extras, "V4": v4_settings_and_gdd, "V5": v5_kms,
                  "V6": v6_affiliation, "V7": v7_alias_binding, "V8": v8_remote_group_selection,
-                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc, "V11": v11_gmk_rekey_in_call, "S107": s107_pre_protected_connect,
+                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc, "V11": v11_gmk_rekey_in_call, "S107": s107_pre_protected_connect, "S108": s108_pre_protected_originated,
                  "S40": s40_location_aliases, "S41": s41_rules_affiliation, "S42": s42_group_mandatory_area,
                  "S43": s43_group_geographic_area, "S44": s44_emergency_alert_area, "S45": s45_seal_location,
                  "S25": s25_first_to_answer, "S26": s26_chat, "S27": s27_broadcast, "S28": s28_adhoc_criteria,

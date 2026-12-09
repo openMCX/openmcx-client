@@ -282,6 +282,50 @@ class McpttCallTypesTest {
         lab.client.stop()
     }
 
+    /**
+     * §11.1.1.2.1.1 (200 (OK)) step 2 with TS 33.180 §7.2.4.2, as the Linux client's answer_private_key: a protected
+     * first-to-answer call offers RTP/SAVP with no key; the 200 (OK)'s a=key-mgmt carries the PCK of the invitee that
+     * answered (its IDRi one of the invitees, authenticated), and the speech is under it. One that does not authenticate
+     * ends the call: the BYE carries the <release-reason> (2) d)).
+     */
+    @Test
+    fun protectedFirstToAnswerTakesTheAnswersPck() = runBlocking {
+        val pck = org.openmcx.client.security.KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x10000051, org.openmcx.client.security.Mikey.nowNtp())
+        val good = java.util.Base64.getEncoder().encodeToString(byteArrayOf(7, 7))
+        var answerKey = good
+        val lab = start(answer = { r ->
+            if (r.method != "INVITE") null else Multipart.encode(listOf(
+                Part("application/sdp", McpttSdp.answer(McpttSdp.remote(part(r, "application/sdp")!!),
+                    LocalMedia("127.0.0.1", 4002, 5002, 777, protected = true), keyMgmt = answerKey).toByteArray()),
+                Part(McpttInfo.CONTENT_TYPE, McpttInfo(sessionType = "first-to-answer", calledPartyId = carol).encode().toByteArray())))
+        })
+        val security = ClientConfig.parse("""{"name": "a", "domain": "mcx.test", "client_id": "urn:uuid:1",
+                "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s", "proxy": "p", "proxy_port": 5061, "transport": "TLS"},
+                "idms": {"issuer": "https://idms", "client_id": "c", "redirect_uri": "http://127.0.0.1/cb"}, "cms": "https://cms", "gms": "https://gms",
+                "media": {"port_range": [22000, 22400], "amr_wb_mode": 2},
+                "security": {"kms_uri": "https://kms", "key_parameter_profile": {}}}""").security!!.copy(protectMedia = true, protectFloor = false)
+        ClientConfig::class.java.getDeclaredField("security").apply { isAccessible = true }.set(lab.client.config, security)
+        lab.service.pckSender = { carol }
+        lab.service.pckAcceptor = { sender, encoded -> if (encoded == good && sender == carol) pck else throw IllegalStateException("not authentic") }
+        val call = lab.service.firstToAnswerCall(listOf(bob, carol))
+        val offer = McpttSdp.remote(part(lab.core.requests.last { it.method == "INVITE" }, "application/sdp")!!)
+        assertTrue(offer.protected)
+        assertNull(offer.keyMgmt)
+        assertEquals("established", call.state)
+        assertEquals(pck to null, call.keys)
+        assertEquals(carol, call.peer)
+        val invitee = org.openmcx.client.mcvideo.CallProtection.privateCall(null, pck, localInitiator = true, mcvideo = false)
+        val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
+        assertTrue(rtp.contentEquals(call.media!!.protection!!.unprotectRtp(invitee.protectRtp(rtp)!!)))
+        lab.service.hangup(call)
+        answerKey = java.util.Base64.getEncoder().encodeToString(byteArrayOf(1))
+        val failure = runCatching { lab.service.firstToAnswerCall(listOf(bob, carol)) }.exceptionOrNull()
+        assertTrue("$failure", failure?.message?.contains("PCK refused") == true)
+        val bye = lab.core.requests.last { it.method == "BYE" }
+        assertTrue(String(bye.body).contains("authentication of the MIKEY-SAKE I_MESSAGE failed"))
+        lab.client.stop()
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun firstToAnswerNeedsTwoTargets() = runBlocking { start().service.firstToAnswerCall(listOf(bob)); Unit }
 
