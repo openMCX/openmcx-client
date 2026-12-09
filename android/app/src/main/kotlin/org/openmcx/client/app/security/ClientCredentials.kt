@@ -85,7 +85,11 @@ object ClientCredentials {
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?) = arrayOf(ALIAS)
         override fun getCertificateChain(alias: String?) = chain
         override fun getPrivateKey(alias: String?) = key
-        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = null
-        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = null
+        // The TLS server of an msrps connection the server opens to this client (RFC 4975 §14.1, RFC 6135): the same
+        // certificate, for a key of its type.
+        private fun serverAlias(keyType: String?) = ALIAS.takeIf { keyType == null || keyType.substringBefore('_') == key.algorithm }
+        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = serverAlias(keyType)?.let { arrayOf(it) }
+        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = serverAlias(keyType)
+        override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: SSLEngine?) = serverAlias(keyType)
     }
 }

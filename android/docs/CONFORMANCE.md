@@ -210,20 +210,31 @@ them: `call-services` `group_states` (`meg`, `megc`, `mig`, `migc`, `mea`), each
 
 MSRP (RFC 4975) in `core/…/msrp/`; the procedures in `core/…/mcdata/McdataMediaService.kt`, `FdMedia.kt`, `Release.kt`.
 
-**The phone is the MSRP active endpoint.** It never listens (one outbound flow), so it always connects:
-- **Offers.** Its offers carry `a=setup:actpass` (TS 24.282 §9.2.3.2.1 1g). The MCData server always answers `passive`:
-  it listens on both legs (openmcx-server `media_offer`), and it answers 488 to an offer that would make it connect.
-  The phone then connects and binds the connection (TS 24.582 §6.1.1.2.1 step 2a, RFC 6135 §4).
-- **Answers.** Offered a stream, the phone answers `active`, port 9 (RFC 4145) and connects.
-- **Limit.** A peer that answers or offers `active` would need the phone to listen. That communication fails, or is
-  refused with 488. So a test that wants the UE as the passive endpoint (the suite's D.12.3) cannot pass.
-- **Transport.** The OpenMCX server's MSRP is TCP (`msrp:`). `msrps:` is supported with the flow's TLS context, but
-  untested.
+**The phone is either MSRP endpoint (RFC 6135 §4, RFC 4145 §4).** SIP stays one outbound flow; for MSRP the phone
+listens when the SDP exchange says so:
+- **Offers.** Its offers carry `a=setup:actpass` (TS 24.282 §9.2.3.2.1 1g), so it listens from the offer on, on an
+  endpoint of its own whose real port is in `m=` and `a=path` (`MsrpAcceptor`). The OpenMCX MCData server answers
+  `passive` (openmcx-server `media_offer`) and the phone connects and binds the connection (TS 24.582 §6.1.1.2.1 2.a).
+  Answered `active` (the server's lab hook `msrp-active`, suite D.12.3, S68), the phone is the passive endpoint
+  (2.b, §6.1.2.2.1 2.b, §7.1.2.1 2)b)): it accepts the server's connection, takes its first SEND, which must name this
+  session in To-Path and the server's `a=path` in From-Path (else 481 and the next connection), answers it 200 and
+  sends on that connection. No connection within 15 s fails the communication (BYE). The listener is closed once the
+  connection is bound, or when the communication ends.
+- **Answers.** Offered `actpass` or `passive`, the phone answers `active`, port 9, and connects; offered `active`, it
+  answers `passive` with a listener and waits for the connection (TS 24.582 §6.1.1.3.1 2.). The answer is
+  `TCP/TLS/MSRP` when the offer is (TS 24.282 §9.2.3.2.2 1)b)).
+- **Pre-established session.** It listens for the session's lifetime on the port of the session's MSRP URI (host
+  candidates TCP active, port 9, and TCP passive on that port). Answered `active`, the participating function connects
+  to it for each communication; the OpenMCX server answers `passive` and has no lab form of `active` there, so only
+  `PreEstablishedTest` shows it.
+- **Transport.** The OpenMCX server's MSRP is TCP (`msrp:`). For `msrps:` the phone connects with the flow's TLS
+  context, and accepting it is the TLS server with the same certificate (asking for the peer's); unit tested only.
 
 | Requirement | Clause | Code | Evidence |
 |---|---|---|---|
 | MSRP SEND, REPORT and responses; Byte-Range; continuation flags; incremental decoding of binary bodies | RFC 4975 §6, §7, §9 | `msrp/Msrp.kt` | `MsrpTest` |
 | Active endpoint: connect, bind with an empty SEND and wait for its 200 | RFC 6135 §4; TS 24.582 §6.1.1.2.1 steps 1-4 | `MsrpSession.connect` | `MsrpTest`; S60 |
+| Passive endpoint: listen on the offer's port, accept the peer's connection, check and answer its binding SEND (481 for another session or peer), time out; msrps as the TLS server | RFC 6135 §4; RFC 4145 §4; RFC 4975 §7.3, §14.1; TS 24.582 §6.1.1.2.1 2.b, §6.1.1.3.1 2., §6.1.2.2.1 2.b, §7.1.2.1 2)b) | `SocketMsrpAcceptor`, `MsrpSession.accept`, `McdataMediaService.connect`, `answer` | `MsrpTest`, `McdataMediaServiceTest`, `PreEstablishedTest`; S68 |
 | Chunking (2048 octets), abort (`#`) on a refused chunk, the reassembly of received chunks | RFC 4975 §5.1, §7.1.1 | `MsrpSession.send`, `receivedSend` | `MsrpTest`; S60, S64 |
 | Transaction responses (Failure-Report no or partial), the success REPORT (Success-Report yes), 481 for another session | RFC 4975 §7.1.2, §7.3.1 | `MsrpSession` | `MsrpTest` |
 | Several MCData bodies in one multipart/mixed SEND | TS 24.582 §6.4.1 | `MsrpSession.sendParts` | `McdataMediaServiceTest`; S60-S63 |
@@ -255,14 +266,14 @@ MSRP (RFC 4975) in `core/…/msrp/`; the procedures in `core/…/mcdata/McdataMe
 MCData in `core/…/mcdata/PreEstablished.kt` (`McdataPreSession`), MCPTT in `core/…/mcptt/McpttPreSession.kt` and
 `PreEstablishedControl.kt`.
 
-**Outbound only, checked against the server.** The Linux client keeps an MSRP listener open for its MCData session
-(`keep_listening`) only in case the participating function answers `active`. The OpenMCX participating function never
-does: `pre_session_invite` (openmcx-server `src/mcdata/pre_established.cpp`) answers `a=setup:passive`, refuses an offer
-that would listen with 488, and keeps *its own* listener (`keep_listening`) for the session's lifetime; the client
-connects to it anew for each communication (TS 24.582 §12.1, TS 37.579-1 table 5.3C.12.3-1 step 8). So the phone keeps
-no listener and no idle connection: its offer is `actpass` with one host candidate, TCP active on port 9 (RFC 6544
-§4.5), and it connects as for an on-demand communication. A server answering `active` would leave the session unused
-(communications on demand). No server change is needed. MCPTT media are UDP from the session's own ports, as every
+**Checked against the server.** The OpenMCX participating function answers `a=setup:passive`:
+`pre_session_invite` (openmcx-server `src/mcdata/pre_established.cpp`) refuses an offer that would listen with 488,
+and keeps *its own* listener (`keep_listening`) for the session's lifetime; the client connects to it anew for each
+communication (TS 24.582 §12.1, TS 37.579-1 table 5.3C.12.3-1 step 8). The phone's offer is `actpass` (RFC 4145 §4:
+either side may connect), so it keeps a listener for the session's lifetime on the port of the session's MSRP URI, with
+host candidates TCP active (port 9, RFC 6544 §4.5) and TCP passive on that port. A function answering `active`
+connects to it for each communication, which waits for its binding SEND ([MCData media plane](#mcdata-media-plane-phase-4));
+the Linux client keeps such a listener too (`keep_listening`) but leaves the session unused then. MCPTT media are UDP from the session's own ports, as every
 Android call; the server sends to the SDP addresses.
 
 | Requirement | Clause | Code | Evidence |

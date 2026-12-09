@@ -16,6 +16,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -94,6 +95,8 @@ class PreEstablishedTest {
         val byes = CopyOnWriteArrayList<Dialog>()
         val answers = CopyOnWriteArrayList<Answer>()
         var inviteStatus = 200
+        /** The function answers the session "a=setup:active" and connects to the client for each communication. */
+        var active = false
         var referStatus = 200
         var reinviteStatus = 200
         var sessionExpires: String? = null
@@ -111,7 +114,7 @@ class PreEstablishedTest {
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts to headers
             if (inviteStatus >= 300) return SipResponse(inviteStatus, "Forbidden", Headers().add("Warning", "399 mcdata \"226 function not allowed\"")) to null
-            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.text(), "passive", "sendrecv").encode()
+            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.text(), if (active) "active" else "passive", "sendrecv").encode()
             val headersOut = Headers().add("Contact", "<$sessionUri>;+g.3gpp.mcdata.sds").add("Content-Type", "application/sdp")
             sessionExpires?.let { headersOut.add("Session-Expires", it) }
             return SipResponse(200, "OK", headersOut, answer.toByteArray()) to dialog()
@@ -137,7 +140,11 @@ class PreEstablishedTest {
                 return SipResponse(200, "OK", out, McdataInfo(callingGroupId = adhocGroup).encode().toByteArray())
             }
             val state = if (leave) "terminated" else outcome
-            if (state != null) scope.launch { delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>") }
+            if (state != null) scope.launch {
+                delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>")
+                // TS 24.582 §6.1.1.2.1 2.b: the active function connects to the session's MSRP URI and binds.
+                if (active && state == "establish-success") endpoint.connect(media.preSession.local!!.uri)
+            }
             return SipResponse(200, "OK", Headers().add("Refer-Sub", "false"))
         }
         override fun event(text: String) { println(text) }
@@ -221,14 +228,40 @@ class PreEstablishedTest {
         assertEquals("actpass", offer.setup)
         assertEquals("sendrecv", offer.direction)
         assertEquals(listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), offer.acceptTypes)
-        // The one host candidate: TCP active, port 9 (RFC 6544 §4.5): the phone does not listen.
+        // "actpass" (RFC 4145 §4): the phone listens on the port of the session's MSRP URI; its host candidates are TCP
+        // active (port 9, RFC 6544 §4.5) and TCP passive on that port, the m= line's (RFC 8839 §5.1: the default one).
+        assertNotEquals(9, offer.port)
+        assertEquals(offer.port, offer.uri.port)
         assertTrue(sdp.contains(Regex("a=candidate:1 1 TCP \\d+ 127.0.0.1 9 typ host tcptype active")))
+        assertTrue(sdp.contains(Regex("a=candidate:2 1 TCP \\d+ 127.0.0.1 ${offer.port} typ host tcptype passive")))
         assertTrue(sdp.contains("a=ice-ufrag:") && sdp.contains("a=ice-pwd:"))
         val status = services.second.preSession.status.value!!
         assertEquals("established", status.state)
         assertEquals(sessionUri, status.uri)
         assertEquals("passive", status.setup)
         assertTrue(services.second.preSession.usable)
+    }
+
+    @Test fun anActiveFunctionConnectsToTheSessionsListenerForEachCommunication() = runBlocking {
+        val function = Function().apply { active = true }
+        val (sds, media) = services(function)
+        media.preSession.establish()
+        assertEquals("active", media.preSession.status.value!!.setup)
+        assertTrue(media.preSession.usable)
+        val port = media.preSession.local!!.port
+        val sent = sds.send(bob, "x".repeat(500), group = false)
+        // The function's binding SEND answered 200, then the SDS on its connection.
+        assertEquals(200, endpoint.next().status)
+        val bodies = endpoint.next().let { Multipart.parse(it.contentType, it.body) }
+        assertEquals(sent.messageId, SdsSignalling.decode(bodies[0].content).messageId)
+        waitFor("terminated") { media.preSession.status.value!!.terminated == 1 }
+        // The listener stays for the next communication.
+        sds.send(group, "y".repeat(500), group = true)
+        assertEquals(200, endpoint.next().status)
+        assertEquals("SEND", endpoint.next().method)
+        // Released, the session closes its listener.
+        media.preSession.release()
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", port).close() }.isFailure)
     }
 
     @Test fun aRefusedSessionIsReported() = runBlocking {

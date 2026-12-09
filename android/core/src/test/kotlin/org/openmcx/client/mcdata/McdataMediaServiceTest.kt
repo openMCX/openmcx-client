@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -27,6 +28,7 @@ import org.openmcx.client.http.HttpClient
 import org.openmcx.client.http.HttpResponse
 import org.openmcx.client.msrp.ByteRange
 import org.openmcx.client.msrp.MsrpMessage
+import org.openmcx.client.msrp.MsrpUri
 import org.openmcx.client.msrp.PassiveEndpoint
 import org.openmcx.client.msrp.SocketMsrpConnector
 import org.openmcx.client.sip.Dialog
@@ -66,6 +68,8 @@ class McdataMediaServiceTest {
 
     /** The MCData server: answers INVITEs 2xx with a passive MSRP stream of its own ([status] otherwise). */
     private inner class FakeServer(var status: Int = 200, var answerSetup: String = "passive") : McdataMediaPeer {
+        /** Answering "active", the server connects to the client's offer (RFC 6135 §4), unless false. */
+        var activeConnects = true
         val invites = CopyOnWriteArrayList<Pair<List<Part>, List<Pair<String, String>>>>()
         val reinvites = CopyOnWriteArrayList<List<Part>>()
         val byes = CopyOnWriteArrayList<List<Pair<String, String>>>()
@@ -88,6 +92,7 @@ class McdataMediaServiceTest {
             if (status >= 300) return SipResponse(status, "Refused", Headers().add("Warning", "399 mcdata \"198 no users\"")) to null
             val e = PassiveEndpoint(refuse).also { endpoints += it; endpoint = it }
             val answer = MsrpMedia("127.0.0.1", e.uri.port, e.uri.text(), answerSetup, "recvonly").encode()
+            if (answerSetup == "active" && activeConnects) e.connect(sdp(parts).uri)
             val (type, body) = Multipart.encode(listOf(Part("application/sdp", answer.toByteArray())))
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to dialog()
         }
@@ -124,10 +129,10 @@ class McdataMediaServiceTest {
 
     private var lastClient: McxClient? = null
 
-    private fun services(server: FakeServer): Pair<McdataService, McdataMediaService> {
+    private fun services(server: FakeServer, acceptTimeoutMs: Long = 5000): Pair<McdataService, McdataMediaService> {
         val client = McxClient(scope, config(), noHttp, connector = { _, _ -> throw IllegalStateException("offline") }).also { lastClient = it }
         val sds = McdataService(client)
-        val media = McdataMediaService(scope, server, sds, SocketMsrpConnector())
+        val media = McdataMediaService(scope, server, sds, SocketMsrpConnector(), acceptTimeoutMs = acceptTimeoutMs)
         sds.media = media
         return sds to media
     }
@@ -179,6 +184,9 @@ class McdataMediaServiceTest {
         val (parts, headers) = server.invites.single()
         val offer = sdp(parts)
         assertEquals("actpass", offer.setup)
+        // RFC 4145 §4: "actpass" accepts a connection, so the port is that of a listening endpoint, not 9.
+        assertNotEquals(9, offer.port)
+        assertEquals(offer.port, offer.uri.port)
         assertEquals("sendonly", offer.direction)
         assertEquals(listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), offer.acceptTypes)
         assertFalse(offer.secure)
@@ -224,12 +232,80 @@ class McdataMediaServiceTest {
         assertEquals("refused", media.communications.value.single().state)
     }
 
-    @Test fun anActiveAnswerIsRefusedSinceTheClientDoesNotListen() = runBlocking {
+    @Test fun anActiveAnswerMakesThisClientThePassiveEndpoint() = runBlocking {
+        // TS 24.582 §6.1.1.2.1 2.b: answered a=setup:active, the server connects to the offer's MSRP URI and binds the
+        // connection; this client answers its SEND 200, then sends the SDS on that connection and releases.
         val server = FakeServer(answerSetup = "active")
         val (sds, media) = services(server)
+        val sent = sds.send(bob, "y".repeat(500), group = false)
+        val e = server.endpoint!!
+        val offer = sdp(server.invites.single().first)
+        val ok = e.next()
+        assertEquals(200, ok.status)
+        assertEquals(listOf(e.uri), ok.toPath)
+        val send = e.next()
+        assertEquals("SEND", send.method)
+        assertEquals(listOf(e.uri), send.toPath)
+        assertEquals(offer.uri.session, send.fromPath.single().session)
+        assertEquals(sent.messageId, SdsSignalling.decode(msrpParts(send).first { it.mediaType == McdataService.SIGNALLING }.content).messageId)
+        waitFor("BYE") { server.byes.isNotEmpty() }
+        assertEquals(listOf("Reason" to "SIP;cause=200;text=\"transmission succeeded\""), server.byes.single())
+        assertEquals("delivered", media.communications.value.single().state)
+        // The listening endpoint is closed once the connection is bound.
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", offer.port).close() }.isFailure)
+    }
+
+    @Test fun anActiveAnswerWithoutTheServersConnectionFails() = runBlocking {
+        val server = FakeServer(answerSetup = "active").apply { activeConnects = false }
+        val (sds, media) = services(server, acceptTimeoutMs = 500)
         assertTrue(runCatching { sds.send(bob, "y".repeat(500), group = false) }.exceptionOrNull() is SdsError)
-        assertEquals("failed", media.communications.value.single().state)
+        val c = media.communications.value.single()
+        assertEquals("failed", c.state)
+        assertTrue(c.error!!, c.error!!.contains("no MSRP connection"))
         assertEquals(1, server.byes.size)
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", sdp(server.invites.single().first).port).close() }.isFailure)
+    }
+
+    @Test fun aRefusedOffersListeningEndpointIsClosed() = runBlocking {
+        val server = FakeServer(status = 403)
+        val (sds, _) = services(server)
+        runCatching { sds.send(group, "y".repeat(500), group = true) }
+        val port = sdp(server.invites.single().first).port
+        assertNotEquals(9, port)
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", port).close() }.isFailure)
+    }
+
+    @Test fun aFileAnsweredActiveIsSentOnTheServersConnection() = runBlocking {
+        // TS 24.582 §7.1.2.1 2)b): the file over the connection the server opened.
+        val server = FakeServer(answerSetup = "active")
+        val (_, media) = services(server)
+        val contents = ByteArray(3000) { (it * 3).toByte() }
+        val c = media.sendFile(bob, group = false, name = "a.bin", contents = contents, type = "application/octet-stream", mandatory = true)
+        val e = server.endpoint!!
+        assertEquals(200, e.next().status)
+        val chunks = (1..2).map { e.next() }
+        assertTrue(chunks.all { it.contentType == McdataMediaService.FILE })
+        assertEquals(contents.toList(), chunks.map { it.body }.reduce { a, b -> a + b }.toList())
+        assertEquals("delivered", c.state)
+    }
+
+    @Test fun anActiveAnswerOpensASessionThatSendsAndReceives() = runBlocking {
+        // TS 24.582 §6.1.2.2.1 2.b: an SDS session answered a=setup:active.
+        val server = FakeServer(answerSetup = "active")
+        val (sds, media) = services(server)
+        val c = media.openSession(group, group = true, priority = "emergency", alert = false)
+        assertTrue(c.open)
+        val e = server.endpoint!!
+        assertEquals(200, e.next().status)
+        media.sessionSend("hello")
+        assertEquals("SEND", e.next().method)
+        val signalling = SdsSignalling(1, c.conversationId, UUID.randomUUID(), sender = bob)
+        sdsSend(e, signalling, "back")
+        waitFor("received") { sds.inbox.value.isNotEmpty() }
+        // A re-offer in the session keeps the role taken (RFC 4145 §4: the connection exists).
+        media.setPriority(emergency = true, enable = false)
+        assertEquals("passive", sdp(server.reinvites.single()).setup)
+        media.close(c)
     }
 
     @Test fun groupSessionWithEmergencyThenCancelAndClose() = runBlocking {
@@ -356,12 +432,43 @@ class McdataMediaServiceTest {
     @Test fun incomingOffersThisClientCannotTakeAreRefused() = runBlocking {
         val (_, media) = services(FakeServer())
         val e = PassiveEndpoint().also { endpoints += it }
-        // An offer that would make this client listen.
-        val active = Answer(invite(e, "one-to-one-sds", setup = "active"))
-        media.handle(active)
-        assertEquals(488, active.responses.single().first)
         // Not MCData SDS or FD: another handler's.
         assertFalse(media.handle(Answer(invite(e, "one-to-one-sds", service = Icsi.MCPTT))))
+    }
+
+    @Test fun anActiveOfferIsAnsweredPassiveAndTheServerConnects() = runBlocking {
+        // TS 24.582 §6.1.1.3.1 2.: offered a=setup:active, this client answers "passive" (RFC 6135 §4, RFC 4145 §4) with
+        // its listening endpoint, takes the server's connection and binding, and receives the SDS on it.
+        val server = FakeServer()
+        val (sds, media) = services(server)
+        val e = PassiveEndpoint().also { endpoints += it }
+        val tx = Answer(invite(e, "one-to-one-sds", setup = "active"))
+        assertTrue(media.handle(tx))
+        val (status, body, _) = tx.responses.single()
+        assertEquals(200, status)
+        val answer = MsrpMedia.parse(body!!)
+        assertEquals("passive", answer.setup)
+        assertNotEquals(9, answer.port)
+        assertEquals(answer.port, answer.uri.port)
+        e.connect(answer.uri)
+        assertEquals(200, e.next().status) // the binding, answered
+        val signalling = SdsSignalling(1, UUID.randomUUID(), UUID.randomUUID())
+        sdsSend(e, signalling, "over the server's connection")
+        waitFor("delivered") { sds.inbox.value.isNotEmpty() }
+        assertEquals(signalling.messageId, sds.inbox.value.single().messageId)
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", answer.port).close() }.isFailure)
+    }
+
+    @Test fun aSecureOfferIsAnsweredSecure() = runBlocking {
+        // TS 24.282 §9.2.3.2.2 1)b): "TCP/TLS/MSRP" for TLS according to the received offer.
+        val (_, media) = services(FakeServer())
+        val e = PassiveEndpoint().also { endpoints += it }
+        val tx = Answer(invite(e, "one-to-one-sds") { it.copy(secure = true, path = MsrpUri("127.0.0.1", e.uri.port, "srv", secure = true).text()) })
+        media.handle(tx)
+        val answer = MsrpMedia.parse(tx.responses.single().second!!)
+        assertTrue(answer.secure)
+        assertTrue(answer.uri.secure)
+        assertEquals("active", answer.setup)
     }
 
     @Test fun theServersReinviteChangesTheSessionPriority() = runBlocking {
