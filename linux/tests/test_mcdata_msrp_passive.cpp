@@ -174,7 +174,8 @@ std::vector<std::pair<std::string, std::string>> sds_bodies(const std::string &t
 //------------------------------------------------------------------------------
 // Helper: the server's INVITE of a one-to-one standalone SDS over the media plane from bob (TS 24.282 clause
 // 9.2.3.2.4), its offer with the given setup role, MSRP URI and transport.
-mcx::SipMessage sds_invite(const std::string &setup, const Uri &server, bool secure) {
+mcx::SipMessage sds_invite(const std::string &setup, const Uri &server, bool secure,
+                           const std::string &fingerprint = {}) {
   mcx::mcdata::Info info;
   info.request_type = "one-to-one-sds";
   info.request_uri = alice;
@@ -185,6 +186,7 @@ mcx::SipMessage sds_invite(const std::string &setup, const Uri &server, bool sec
   offer.path = server.text();
   offer.setup = setup;
   offer.secure = secure;
+  offer.fingerprint = fingerprint;
   offer.direction = "sendonly";
   offer.accept_types = {mcx::mcdata::signalling_mime, mcx::mcdata::payload_mime};
   mcx::SipMessage m;
@@ -384,12 +386,15 @@ void test_tls_server() {
   {
     auto c = data_client(with_credentials(false));
     const Uri server_uri{"127.0.0.1", mcx::msrp::random_ident(), "tcp", 9, true};
-    const auto response = c->mcdata_media_invite(sds_invite("active", server_uri, true));
+    const auto response = c->mcdata_media_invite(
+        sds_invite("active", server_uri, true, mcx::msrp::certificate_fingerprint(server_tls.cert_file)));
     check(response.status_code == 200, "an SDS offered TCP/TLS/MSRP a=setup:active is accepted");
     if (response.status_code != 200 || !c->mcdata_media_) return;
     const auto answer = answer_of(response);
     check(answer.secure && answer.setup == "passive" && answer.path.starts_with("msrps://"),
           "TS 24.282 9.2.3.2.2 1)b): answered TCP/TLS/MSRP with an msrps URI");
+    check(mcx::msrp::same_fingerprint(answer.fingerprint, mcx::msrp::certificate_fingerprint(client_tls.cert_file)),
+          "RFC 4975 14.4: the msrps answer carries the fingerprint of the client's certificate");
     Endpoint server;
     std::string trouble;
     server.connect(mcx::msrp::parse_uri(answer.path), server_uri, on({}, [&](std::string_view r) { trouble = r; }),
@@ -399,6 +404,26 @@ void test_tls_server() {
     check(trouble.empty() && c->mcdata_media_received_.size() == 1 && c->mcdata_media_ && c->mcdata_media_->secure() &&
               server.secure(),
           "RFC 4975 14: the client accepts the msrps connection as the TLS server with its own certificate");
+  }
+  {
+    // RFC 4975 14.4: the offer's fingerprint is not the connector's certificate: the connection is not taken
+    auto c = data_client(with_credentials(false));
+    const auto other = pki.entity("other.mcx.test");
+    const Uri server_uri{"127.0.0.1", mcx::msrp::random_ident(), "tcp", 9, true};
+    const auto response = c->mcdata_media_invite(
+        sds_invite("active", server_uri, true, mcx::msrp::certificate_fingerprint(other.cert_file)));
+    if (response.status_code == 200 && c->mcdata_media_) {
+      Endpoint server;
+      std::string trouble;
+      server.connect(mcx::msrp::parse_uri(answer_of(response).path), server_uri,
+                     on({}, [&](std::string_view r) { trouble = r; }), &server_tls);
+      server.send_parts(sds_bodies("not this one"));
+      pump(*c, {&server}, [&] { return !c->mcdata_media_received_.empty() || !trouble.empty(); });
+      check(c->mcdata_media_received_.empty() && !(c->mcdata_media_ && c->mcdata_media_->connected()),
+            "RFC 4975 14.4: a connector whose certificate is not the offer's fingerprint is not taken");
+    } else {
+      check(false, "an SDS offered TCP/TLS/MSRP a=setup:active with a fingerprint is accepted");
+    }
   }
   {
     // the pre-established session offered TCP/TLS/MSRP, answered "active"

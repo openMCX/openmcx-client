@@ -438,7 +438,7 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
     answer.port = mcdata_media_->port();
     answer.path = mcdata_media_->local().text();
   } else if (passive) {
-    const auto tls = mcdata_msrp_tls(peer.host);
+    const auto tls = mcdata_msrp_tls(peer.host, offer.fingerprint);
     const auto local = mcdata_media_->listen(address, mcdata_media_callbacks(false), offer.secure ? &tls : nullptr);
     answer.port = local.port;
     answer.path = local.text();
@@ -447,6 +447,7 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
     answer.path = msrp::Uri{address, msrp::random_ident(), "tcp", 9, offer.secure}.text();
   }
   answer.setup = passive ? "passive" : "active";
+  if (answer.secure) answer.fingerprint = mcdata_msrp_fingerprint(); // RFC 4975 section 14.4
   // TS 24.282 clause 9.2.4.2.2 step 1c: "a=sendrecv" for an SDS session (one-to-one, group, ad hoc); clause
   // 9.2.3.2.2 step 1d: "a=recvonly" for a standalone SDS or a file
   answer.direction = mcdata_media_session_ || adhoc_session ? "sendrecv" : "recvonly";
@@ -461,15 +462,15 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
   response.local_sdp = mcdata_media_answer_;
   mcdata_media_dialog_ = invite.dialog_id;
   if (passive) {
-    mcdata_media_await(peer);
+    mcdata_media_await(peer, offer.fingerprint);
     return;
   }
   const auto local = msrp::parse_uri(answer.path);
-  schedule([this, peer, local] {
+  schedule([this, peer, local, fingerprint = offer.fingerprint] {
     if (!mcdata_media_) return;
     mcdata_media_role_ = "active";
     if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
-    const auto tls = mcdata_msrp_tls(peer.host);
+    const auto tls = mcdata_msrp_tls(peer.host, fingerprint);
     try {
       mcdata_media_->connect(peer, local, mcdata_media_callbacks(false), peer.secure ? &tls : nullptr);
     } catch (const std::exception &error) {
@@ -483,9 +484,9 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
 // the passive endpoint; the peer of the SDP connects. RFC 4975 sections 5.4 and 7.3: only a connection whose first
 // SEND names this session in To-Path and the peer's a=path in From-Path is the communication's (another is answered
 // 481 and closed); what this client sends waits for it (mcdata_media_tick), at most mcdata_media_accept_limit.
-void Client::mcdata_media_await(const msrp::Uri &peer) {
+void Client::mcdata_media_await(const msrp::Uri &peer, const std::string &fingerprint) {
   mcdata_media_role_ = "passive";
-  mcdata_media_->expect_peer(peer);
+  mcdata_media_->expect_peer(peer, fingerprint); // RFC 4975 section 14.4: an msrps connector checked by it
   mcdata_media_accept_deadline_ = std::chrono::steady_clock::now() + mcdata_media_accept_limit;
   if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "passive";
   event("mcdata_media_awaiting_connection",
@@ -511,14 +512,25 @@ msrp::Endpoint::Callbacks Client::mcdata_media_callbacks(bool originating) {
 
 //------------------------------------------------------------------------------
 // RFC 4975 section 14: the client's credentials and trust for MSRP over TLS (the files of its SIP and HTTP flows).
-msrp::TlsConfig Client::mcdata_msrp_tls(const std::string &peer_host) const {
+msrp::TlsConfig Client::mcdata_msrp_tls(const std::string &peer_host, const std::string &fingerprint) const {
   const auto tls = cfg_.value("tls", Json::object());
   msrp::TlsConfig config;
   config.ca_file = tls.value("ca_file", std::string());
   config.cert_file = tls.value("cert_file", std::string());
   config.key_file = tls.value("key_file", std::string());
   config.expected_name = cfg_.value("mcdata", Json::object()).value("msrp_tls_name", peer_host);
+  config.expected_fingerprint = fingerprint;
   return config;
+}
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: the fingerprint of the client's own certificate (tls.cert_file), for an msrps SDP.
+std::string Client::mcdata_msrp_fingerprint() const {
+  try {
+    return msrp::certificate_fingerprint(cfg_.value("tls", Json::object()).value("cert_file", std::string()));
+  } catch (const std::exception &) {
+    return {};
+  }
 }
 
 //------------------------------------------------------------------------------

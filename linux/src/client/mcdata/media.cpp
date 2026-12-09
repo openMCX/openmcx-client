@@ -88,6 +88,7 @@ MsrpMedia Client::mcdata_media_offer() {
   media.port = local.port;
   media.path = local.text();
   media.secure = local.secure;
+  if (media.secure) media.fingerprint = mcdata_msrp_fingerprint(); // RFC 4975 section 14.4
   media.setup = "actpass"; // TS 24.282 clause 9.2.3.2.1 step 1g
   media.direction = "sendonly";
   media.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
@@ -101,13 +102,13 @@ MsrpMedia Client::mcdata_media_offer() {
 void Client::mcdata_media_connect(const MsrpMedia &answer) {
   const auto peer = msrp::parse_uri(answer.path);
   if (answer.setup == "active") {
-    mcdata_media_await(peer);
+    mcdata_media_await(peer, answer.fingerprint);
     return;
   }
   mcdata_media_role_ = "active";
   if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
   const auto local = msrp::parse_uri(mcdata_media_->local().text());
-  const auto tls = mcdata_msrp_tls(peer.host);
+  const auto tls = mcdata_msrp_tls(peer.host, answer.fingerprint);
   mcdata_media_->connect(peer, local, mcdata_media_callbacks(true), peer.secure ? &tls : nullptr);
 }
 

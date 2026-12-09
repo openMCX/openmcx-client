@@ -145,6 +145,8 @@ void Client::mcdata_pre_establish() {
   pre->local.port = local.port;
   pre->local.path = local.text();
   pre->local.secure = local.secure;
+  // RFC 4975 section 14.4: the fingerprint of the client's certificate in an msrps offer
+  if (local.secure) pre->local.fingerprint = mcdata_msrp_fingerprint();
   pre->local.setup = "actpass";                                              // TS 24.282 clause 18.3.1.1 1)f)
   pre->local.direction = "sendrecv";                                         // clause 18.3.1.1 1)c)
   pre->local.accept_types = {mcdata::signalling_mime, mcdata::payload_mime}; // clause 18.3.1.1 1)e)
@@ -191,7 +193,7 @@ void Client::mcdata_pre_answered(const SipResponse &raw) {
   // RFC 4975 sections 5.4 and 7.3: answered "active", the connections to the session's listener are bound only by the
   // participating function's SEND from the answer's MSRP URI.
   if (mcdata_pre_->remote && mcdata_pre_->remote->setup == "active" && mcdata_pre_->listener)
-    mcdata_pre_->listener->expect_peer(msrp::parse_uri(mcdata_pre_->remote->path));
+    mcdata_pre_->listener->expect_peer(msrp::parse_uri(mcdata_pre_->remote->path), mcdata_pre_->remote->fingerprint);
   event("mcdata_pre_session_established",
         {{"session_uri", mcdata_pre_->uri},
          {"setup", mcdata_pre_->remote ? Json(mcdata_pre_->remote->setup) : Json(nullptr)}});
@@ -461,14 +463,14 @@ void Client::mcdata_pre_connect() {
     mcdata_media_ = std::move(mcdata_pre_->listener);
     mcdata_media_on_pre_listener_ = true;
     mcdata_media_->set_callbacks(mcdata_media_callbacks(true));
-    mcdata_media_await(peer);
+    mcdata_media_await(peer, mcdata_pre_->remote->fingerprint);
     return;
   }
   mcdata_media_ = std::make_unique<msrp::Endpoint>();
   mcdata_media_on_pre_listener_ = false;
   mcdata_media_role_ = "active";
   if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
-  const auto tls = mcdata_msrp_tls(peer.host);
+  const auto tls = mcdata_msrp_tls(peer.host, mcdata_pre_->remote->fingerprint);
   mcdata_media_->connect(peer, local, mcdata_media_callbacks(true), peer.secure ? &tls : nullptr);
 }
 

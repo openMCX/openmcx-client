@@ -2852,11 +2852,16 @@ private:
   // RFC 4975 section 14: the TLS of an msrps connection, with the client's own credentials (tls.cert_file,
   // tls.key_file, the ones of its SIP and HTTP flows) and trust (tls.ca_file): the TLS server of a connection it
   // accepts, the TLS client of one it opens, checking the name mcdata.msrp_tls_name (default: the peer's host).
-  msrp::TlsConfig mcdata_msrp_tls(const std::string &peer_host = {}) const;
+  // fingerprint: the "a=fingerprint" of the peer's SDP (RFC 4975 section 14.4, RFC 8122): the peer's certificate is
+  // checked by it instead of by name.
+  msrp::TlsConfig mcdata_msrp_tls(const std::string &peer_host = {}, const std::string &fingerprint = {}) const;
+  // RFC 8122 section 5 (RFC 4975 section 14.4): the fingerprint of the client's certificate, for its msrps SDP; empty
+  // without one.
+  std::string mcdata_msrp_fingerprint() const;
   // Whether this client offers MSRP over TLS ("TCP/TLS/MSRP", mcdata.msrp_tls; default TCP/MSRP).
   bool mcdata_msrp_offer_tls() const;
   // This client the passive endpoint of the open communication: the peer (the SDP's a=path) is expected to connect.
-  void mcdata_media_await(const msrp::Uri &peer);
+  void mcdata_media_await(const msrp::Uri &peer, const std::string &fingerprint = {});
   // The communication's MSRP endpoint released: the pre-established session's listener goes back to the session (its
   // connection ended), any other is closed.
   void mcdata_media_release_endpoint();
