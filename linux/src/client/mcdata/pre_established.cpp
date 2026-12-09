@@ -9,7 +9,9 @@
 // 9.2.5.2.1.1 and 9.2.5.3.1.1), the participating function's re-INVITE that reports its outcome or offers a
 // communication (clauses 9.2.5.2.1.2 and 9.2.5.3.1.2), and its release by a REFER "BYE" or the participating
 // function's re-INVITE (clauses 9.2.5.4.1.1 and 9.2.5.4.1.2). The media plane is that of TS 24.582 clause 6.1
-// (clause 12.1): the client connects, as the active MSRP endpoint, to the session's negotiated MSRP URI.
+// (clause 12.1): answered "passive", the client connects, as the active MSRP endpoint, to the session's negotiated MSRP
+// URI for each communication; answered "active", the participating function connects to the session's MSRP URI, on
+// which the client listens for the session's lifetime (TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.2.2.1 2.b, 7.1.2.1 2)b)).
 //
 // The emergency and imminent peril communications over the session: the REFER of an emergency one-to-one
 // communication (clause 9.2.5.2.1.1 1a): an MCData-Info body of its own, clause 6.2.8.3.2) and of an emergency or
@@ -31,8 +33,7 @@
 //
 // Not implemented: ICE connectivity checks (the offer carries the host candidate of the MSRP listener, RFC 8839; a
 // participating function that answers without ICE attributes turns ICE off, RFC 8839 section 4.2.3), the SIP INFO of
-// clause 6.2.8.1.13 within the session, and a participating function that answers "a=setup:active" (the session is
-// then not used: communications go on demand).
+// clause 6.2.8.1.13 within the session.
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 4975, RFC 4145, RFC 8839, RFC 3261.
@@ -128,16 +129,22 @@ void Client::mcdata_pre_establish() {
   auto pre = std::make_unique<McdataPreSession>();
   const auto address = resolve_ipv4(cfg_.at("media").at("advertise"));
   pre->listener = std::make_unique<msrp::Endpoint>();
-  // A participating function answering "active" would connect here; the communications then go on demand
-  // (mcdata_pre_usable), so what arrives is only read.
+  // RFC 4145 section 4 ("actpass"): a participating function answering "active" connects here, once per communication
+  // (TS 24.582 clause 12.1), so the listener stays for the session's lifetime (keep_listening); each communication
+  // borrows it (mcdata_pre_connect, mcdata_media_answer_offer). "TCP/TLS/MSRP" with mcdata.msrp_tls: a TLS server with
+  // the client's credentials (RFC 4975 section 14).
+  const auto tls = mcdata_msrp_tls();
   const auto local = pre->listener->listen(
       address,
       {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
        [this](std::string_view reason) { event("mcdata_pre_session_msrp_failed", {{"reason", std::string(reason)}}); },
-       {}});
+       {}},
+      mcdata_msrp_offer_tls() ? &tls : nullptr);
+  pre->listener->keep_listening();
   pre->local.address = address;
   pre->local.port = local.port;
   pre->local.path = local.text();
+  pre->local.secure = local.secure;
   pre->local.setup = "actpass";                                              // TS 24.282 clause 18.3.1.1 1)f)
   pre->local.direction = "sendrecv";                                         // clause 18.3.1.1 1)c)
   pre->local.accept_types = {mcdata::signalling_mime, mcdata::payload_mime}; // clause 18.3.1.1 1)e)
@@ -181,6 +188,10 @@ void Client::mcdata_pre_answered(const SipResponse &raw) {
   if (!mcdata_pre_->remote && response.content_type.starts_with("application/sdp"))
     mcdata_pre_->remote = parse_msrp_sdp(response.body);
   mcdata_pre_->state = "established";
+  // RFC 4975 sections 5.4 and 7.3: answered "active", the connections to the session's listener are bound only by the
+  // participating function's SEND from the answer's MSRP URI.
+  if (mcdata_pre_->remote && mcdata_pre_->remote->setup == "active" && mcdata_pre_->listener)
+    mcdata_pre_->listener->expect_peer(msrp::parse_uri(mcdata_pre_->remote->path));
   event("mcdata_pre_session_established",
         {{"session_uri", mcdata_pre_->uri},
          {"setup", mcdata_pre_->remote ? Json(mcdata_pre_->remote->setup) : Json(nullptr)}});
@@ -200,10 +211,14 @@ void Client::mcdata_pre_release() {
 
 //------------------------------------------------------------------------------
 // Whether a communication can start over the pre-established session: established, not in use, and answered
-// "passive" (this client connects to the participating function's MSRP URI, TS 24.582 clause 6.1.1.2.1).
+// "passive" (this client connects to the participating function's MSRP URI, TS 24.582 clause 6.1.1.2.1 2.a) or
+// "active" (the participating function connects to the session's listener, 2.b).
 bool Client::mcdata_pre_usable() const {
   return mcdata_pre_ && mcdata_pre_->state == "established" && mcdata_pre_->communication.empty() &&
-         mcdata_pre_->remote && mcdata_pre_->remote->setup == "passive" && !mcdata_media_;
+         mcdata_pre_->remote &&
+         (mcdata_pre_->remote->setup == "passive" ||
+          (mcdata_pre_->remote->setup == "active" && mcdata_pre_->listener)) &&
+         !mcdata_media_;
 }
 
 //------------------------------------------------------------------------------
@@ -432,25 +447,29 @@ void Client::mcdata_pre_leave(const std::vector<SipHeader> &extra_headers) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.582 clauses 12.1 and 6.1.1.2.1 / 6.1.2.2.1: the communication is established: this client, the active
-// endpoint, connects to the participating function's MSRP URI of the session's SDP answer, from the session's own MSRP
-// URI, and binds the connection with an empty SEND; the pending SDS then goes (mcdata_media_tick).
+// TS 24.582 clauses 12.1 and 6.1.1.2.1 / 6.1.2.2.1 / 7.1.2.1: the communication is established. Answered "passive"
+// (2.a): this client, the active endpoint, connects to the participating function's MSRP URI of the session's SDP
+// answer, from the session's own MSRP URI, and binds the connection with an empty SEND. Answered "active" (2.b): the
+// session's listener is lent to the communication and the participating function connects to it
+// (mcdata_media_await). The pending SDS then goes (mcdata_media_tick).
 void Client::mcdata_pre_connect() {
   if (!mcdata_pre_ || !mcdata_pre_->remote) return;
   const auto peer = msrp::parse_uri(mcdata_pre_->remote->path);
   const auto local = msrp::parse_uri(mcdata_pre_->local.path);
-  mcdata_media_ = std::make_unique<msrp::Endpoint>();
-  mcdata_media_role_ = "active";
   if (mcdata_media_result_.is_object()) mcdata_media_result_["state"] = mcdata_media_session_ ? "open" : "connecting";
-  mcdata_media_->connect(
-      peer, local,
-      {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
-       [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-       [this] { mcdata_media_acknowledged_ = true; },
-       {},
-       [this](unsigned status, std::string_view comment) {
-         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
-       }});
+  if (mcdata_pre_->remote->setup == "active" && mcdata_pre_->listener) {
+    mcdata_media_ = std::move(mcdata_pre_->listener);
+    mcdata_media_on_pre_listener_ = true;
+    mcdata_media_->set_callbacks(mcdata_media_callbacks(true));
+    mcdata_media_await(peer);
+    return;
+  }
+  mcdata_media_ = std::make_unique<msrp::Endpoint>();
+  mcdata_media_on_pre_listener_ = false;
+  mcdata_media_role_ = "active";
+  if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
+  const auto tls = mcdata_msrp_tls(peer.host);
+  mcdata_media_->connect(peer, local, mcdata_media_callbacks(true), peer.secure ? &tls : nullptr);
 }
 
 //------------------------------------------------------------------------------

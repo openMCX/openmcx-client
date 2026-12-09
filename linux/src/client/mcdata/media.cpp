@@ -74,22 +74,20 @@ std::vector<SipHeader> Client::mcdata_media_headers() const {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.3.2.1 step 1 with TS 24.582 clause 6.1.1.2.1: listen for the MSRP connection and build the
-// "m=message" SDP offer ("a=sendonly", "a=setup:actpass").
+// "m=message" SDP offer ("a=sendonly", "a=setup:actpass"); "TCP/TLS/MSRP" with mcdata.msrp_tls, the listener then a TLS
+// server with the client's credentials (RFC 4975 section 14).
 MsrpMedia Client::mcdata_media_offer() {
   mcdata_media_ = std::make_unique<msrp::Endpoint>();
+  mcdata_media_on_pre_listener_ = false;
   const auto address = resolve_ipv4(cfg_.at("media").at("advertise"));
-  const auto local = mcdata_media_->listen(
-      address, {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
-                [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-                [this] { mcdata_media_acknowledged_ = true; },
-       {},
-       [this](unsigned status, std::string_view comment) {
-         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
-       }});
+  const auto tls = mcdata_msrp_tls();
+  const auto local =
+      mcdata_media_->listen(address, mcdata_media_callbacks(true), mcdata_msrp_offer_tls() ? &tls : nullptr);
   MsrpMedia media;
   media.address = address;
   media.port = local.port;
   media.path = local.text();
+  media.secure = local.secure;
   media.setup = "actpass"; // TS 24.282 clause 9.2.3.2.1 step 1g
   media.direction = "sendonly";
   media.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
@@ -97,24 +95,20 @@ MsrpMedia Client::mcdata_media_offer() {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.582 clause 6.1.1.2.1: the answer decides which endpoint connects.
+// TS 24.582 clauses 6.1.1.2.1 2., 6.1.2.2.1 2. and 7.1.2.1 2): the answer decides which endpoint connects: answered
+// "passive", this client is the active endpoint and connects (2.a); answered "active", it is the passive endpoint and
+// the server connects to the listener of its offer (2.b, mcdata_media_await).
 void Client::mcdata_media_connect(const MsrpMedia &answer) {
   const auto peer = msrp::parse_uri(answer.path);
   if (answer.setup == "active") {
-    mcdata_media_role_ = "passive"; // the peer connects to the listener we already hold
+    mcdata_media_await(peer);
     return;
   }
   mcdata_media_role_ = "active";
+  if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
   const auto local = msrp::parse_uri(mcdata_media_->local().text());
-  mcdata_media_->connect(
-      peer, local,
-      {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
-       [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-       [this] { mcdata_media_acknowledged_ = true; },
-       {},
-       [this](unsigned status, std::string_view comment) {
-         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
-       }});
+  const auto tls = mcdata_msrp_tls(peer.host);
+  mcdata_media_->connect(peer, local, mcdata_media_callbacks(true), peer.secure ? &tls : nullptr);
 }
 
 //------------------------------------------------------------------------------
