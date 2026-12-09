@@ -435,12 +435,20 @@ Code in `core/…/mcdata/IpConnectivity.kt`, `EnhancedStatus.kt`, `MessageStore.
   profile names the manual forwarding right `<allow-call-forward-manual-input>` rather than `<allow-call-fwd-manual-any>`.
   A forwarding request that arrives before the 480 of the call it forwards (ms apart) takes that call's answer mode and
   sequence number once it has ended (`PrivateServicesTest.forwardingRequestBeforeThe480`).
+- **Acknowledged group calls** (TS 24.379 §6.3.3.3, as the Linux client 74b73f0): a 2xx to the originator's group
+  call with warning "111 group call proceeded without all required group members" is shown as such, the controlling
+  function's SIP INFO request (Info-Package g.3gpp.mcptt-info) with the `<non-acknowledged-user>` elements is answered
+  200 (OK) and its MCPTT IDs shown with the call, and so is the optional in-dialog SIP MESSAGE "group call proceeded
+  without all required group members" of steps 1) b) and c) (which the Linux client does not take); a refusal with
+  warning 112 is shown as abandoned. Status `acknowledged_call` of the call (`AcknowledgedCallTest`,
+  `McpttCallTypesTest.acknowledgedGroupCall`, lab scenario S120). Not over the pre-established session (the server
+  sends no list there).
 - **Not implemented:**
   - group-broadcast and user-broadcast groups as their own call kind (a broadcast call on them is made as on any
     group); originating protected first-to-answer calls (§11.1.1.2.1.1, the 200 step 2 PCK)
   - MCData data streaming (IP connectivity, enhanced status and the message store: phase 4b above)
-  - end-to-end protection of MCData ad hoc group communications and of acknowledged group calls (the rest of the
-    TS 33.180 protection is done, see above)
+  - end-to-end protection of MCData ad hoc group communications (the rest of the TS 33.180 protection is done, see
+    above)
   - off-network operation
   - **P-Access-Network-Info (planned).** The client never sends the header. TS 24.229 §5.1.2A.1.1 requires it "if
     available to the UE" in every request and response except CANCEL (optional in ACK). On a 3GPP access, annexes L

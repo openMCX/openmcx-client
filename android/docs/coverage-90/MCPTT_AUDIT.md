@@ -43,7 +43,7 @@ Paths:
 - **X4:** for a manual no-floor call the server re-INVITEs with `m=application 0` (c90a-server/src/server/pre_session.cpp:1472-1481). Android's answer drops the m= line (A/McpttSdp.kt:164-166), against RFC 3264. Read, not observed failing.
 - **X5:** the ad hoc REFER after an emergency alert over the session (24.379 17.2.2.2.1 9)) is documented as not implemented; such calls go on demand.
 - **X6:** a new GMK during a call does not re-key it (`keyNotify` only stores it); Linux does (incoming_calls.cpp:643).
-- **X7:** 74b73f0 (main, not coverage-90) added acknowledged group calls to Linux only (Warning 111, `<non-acknowledged-user>`). I found no sign of them in Android core.
+- **X7:** 74b73f0 (main, not coverage-90) added acknowledged group calls to Linux only (Warning 111, `<non-acknowledged-user>`). I found no sign of them in Android core. Done on branch c90c-ack (warning 111 and 112, the SIP INFO list, the in-dialog MESSAGE notice; lab S120).
 
 ## Shared files
 - `FloorParticipant.kt`: P4, P5, P6 (P2 for SSRC 0). One owner.

@@ -198,6 +198,14 @@ class Call internal constructor(
     @Volatile internal var conference: Dialog? = null
     /** The conference subscription is held (its 2xx in). */
     val conferenceSubscribed: Boolean get() = conference != null
+    /**
+     * An acknowledged group call (TS 24.379 §6.3.3.3, [AcknowledgedCall]): "proceeded-without-required" (2xx with
+     * warning 111) or "abandoned" (warning 112), null otherwise; the <non-acknowledged-user> list of the SIP INFO; the
+     * in-dialog SIP MESSAGE notices received.
+     */
+    @Volatile var acknowledgement: String? = null
+    @Volatile var nonAcknowledgedUsers: List<String> = emptyList()
+    @Volatile var acknowledgementNotices: Int = 0
 }
 
 /**
@@ -1010,6 +1018,11 @@ class McpttService(
                 if (response.isSuccess) moveAdhoc(call, "priority ad hoc group call granted (§6.2.8.1.22)") { Step(AdhocPriorityTransitions.granted(it)) }
                 else moveAdhoc(call, "priority ad hoc group call refused (§6.2.8.1.23)") { Step(AdhocPriorityTransitions.refused(it)) }
             }
+            // §6.3.3.3: a group call that went ahead without all required members (111) or was abandoned (112).
+            if (type != CallType.PRIVATE && response.status >= 200) AcknowledgedCall.outcome(response.headers.values("Warning"))?.let {
+                call.acknowledgement = it
+                event("call ${call.id}: acknowledged group call $it (§6.3.3.3)")
+            }
             if (!response.isSuccess) {
                 val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
                 extra?.refusal = response.status to response.headers["Warning"]
@@ -1214,6 +1227,8 @@ class McpttService(
                     return true
                 }
                 tx.respond(200)
+                // §6.3.3.3: the required members that did not answer an acknowledged group call, and the later notices.
+                if (acknowledged(call, request, info)) return true
                 // §6.2.8.1.13 2) to 4): a SIP INFO in the dialog of a priority group call settles the alert and an
                 // imminent peril request the group's emergency state took over.
                 if (request.method == "INFO" && info != null && (info.emergency != null || info.imminentPeril != null || info.alert != null))
@@ -1225,6 +1240,21 @@ class McpttService(
             }
             else -> return false
         }
+        return true
+    }
+
+    /** TS 24.379 §6.3.3.3 ([AcknowledgedCall]): a SIP INFO or MESSAGE about an acknowledged group call, shown; false for another request. */
+    private fun acknowledged(call: Call, request: SipRequest, info: McpttInfo?): Boolean {
+        if (call.type == CallType.PRIVATE) return false
+        val users = AcknowledgedCall.nonAcknowledged(request.method, request.headers["Info-Package"], info)
+        if (users != null) {
+            call.nonAcknowledgedUsers = users
+            event("call ${call.id}: required members that did not acknowledge: ${users.joinToString()}")
+        } else if (info == null && AcknowledgedCall.notice(request.method, String(request.body))) {
+            call.acknowledgementNotices++
+            event("call ${call.id}: ${AcknowledgedCall.NOTICE_TEXT}")
+        } else return false
+        changed(call)
         return true
     }
 

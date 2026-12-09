@@ -3452,6 +3452,64 @@ class Lab:
         finally:
             self.cmd(A, "location-position", "clear", ok=False)
 
+    def s120_acknowledged_call(self) -> None:
+        """TS 24.379 §6.3.3.3 on a lab made with --fixture-arg=--acknowledged-groups (openmcx-server
+        tools/prepare-prearranged-test.py add_acknowledged_groups): the groups <group>-ackproceed and <group>-ackabandon
+        have bob as their required member (<on-network-required>), timer TNG1 of 4 s and one member enough to start;
+        alice's user profile has <allow-to-receive-non-acknowledged-users-information>. Bob answers manually and stays
+        silent. "proceed": alice's call is answered 200 (OK) with warning 111 once TNG1 expires, shown as proceeded
+        without all required members, and the SIP INFO request that follows its ACK lists bob in <non-acknowledged-user>,
+        answered 200 (OK) and shown with the call; client-c is in the call. "abandon": alice's call fails with 480 and
+        warning 112, shown as abandoned."""
+        if "--acknowledged-groups" not in (self.meta.get("fixture_args") or []):
+            print("  [SKIP] S120 needs a lab made with --fixture-arg=--acknowledged-groups")
+            self.skipped_parts.append("S120 (no --fixture-arg=--acknowledged-groups)")
+            return
+        proceed, abandon = GROUP.replace("@", "-ackproceed@"), GROUP.replace("@", "-ackabandon@")
+        clients = (A, B, C)
+        for c in clients:
+            self.cmd(c, "monitor", proceed, abandon)
+            s = self.wait(f"{c} affiliated to the acknowledged groups", lambda c=c: (s := self.status(c)) and all(
+                s["mcptt"]["affiliations"].get(g) == "affiliated" for g in (proceed, abandon)) and s, timeout=20)
+            self.check(f"{c} is affiliated to {proceed} and {abandon}", bool(s))
+        self.cmd(B, "answer-mode", "manual")
+        try:
+            started = time.monotonic()
+            call = self.cmd(A, "group", proceed, timeout=40)
+            took = time.monotonic() - started
+            ack = call.get("acknowledged_call") or {}
+            self.check("alice's call on the 'proceed' group is established", call["state"] == "established", call=call["state"])
+            self.check("its 200 (OK) waited for TNG1 (4 s) while bob stayed silent", took >= 3.5, seconds=round(took, 1))
+            self.check("alice is shown the call proceeded without all required members (warning 111, §6.3.3.3 1) a) ii))",
+                       ack.get("proceeded_without_required") is True, acknowledged_call=ack)
+            got = self.wait("the <non-acknowledged-user> list", lambda: (c := self.call(A)) and
+                            (c.get("acknowledged_call") or {}).get("non_acknowledged_users") and c, timeout=10)
+            users = got["acknowledged_call"]["non_acknowledged_users"]
+            self.check("the SIP INFO request's <non-acknowledged-user> list names bob, shown with alice's call (§6.3.3.3)",
+                       users == [MCPTT[B]], users=users)
+            info = [b for b in self.sip_trace(A).split("----- ") if " send" in b.split("\n", 1)[0]
+                    and b.split("\n", 1)[-1].startswith("SIP/2.0 200")
+                    and "CSeq:" in b and " INFO" in b.split("CSeq:", 1)[1].split("\n", 1)[0]]
+            self.check("alice answered the SIP INFO request 200 (OK) (RFC 6086)", bool(info))
+            self.check("client-c is in the call", bool(self.established(C)))
+            ringing = self.call(B)
+            self.check("bob was invited and has not answered", bool(ringing) and ringing["state"] == "ringing", call=ringing)
+            if ringing:
+                self.cmd(B, "reject", ok=False)
+            self.hangup(A)
+            self.idle_everywhere([A, B, C])
+            r = self.cmd(A, "group", abandon, ok=False, timeout=40)
+            self.check("alice's call on the 'abandon' group fails with 480 and warning 112 (§6.3.3.3 2) a))",
+                       not r.get("ok") and "480" in (r.get("error") or "") and "112" in (r.get("error") or ""), error=r.get("error"))
+            last = self.last_released(A) or {}
+            self.check("alice is shown the call was abandoned", (last.get("acknowledged_call") or {}).get("outcome") == "abandoned",
+                       acknowledged_call=last.get("acknowledged_call"))
+            self.idle_everywhere([A, B, C])
+        finally:
+            self.cmd(B, "answer-mode", "automatic", ok=False)
+            for c in clients:
+                self.cmd(c, "monitor", "none", ok=False)
+
     def s93_register_authorisation(self) -> None:
         """TS 24.379, TS 24.281 and TS 24.282 §7.2.1 with §7.3.2 on a lab made with --fixture-arg=--register-auth
         (`mcptt.authorise_by_register` for every client): each service is authorised by a REGISTER on the client's
@@ -3830,7 +3888,8 @@ class Lab:
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal, "S93": s93_register_authorisation}
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation,
+                 "S120": s120_acknowledged_call}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.
