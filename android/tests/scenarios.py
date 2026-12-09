@@ -2668,22 +2668,22 @@ class Lab:
         taken("standalone SDS", before)
         got = self.inbox_message(B, text)
         self.check("bob receives it whole over the media plane", got["plane"] == "media" and got["sender"] == alice, got=got)
-        # A file (TS 24.582 §7.1.2.1 2)b)).
+        # A group file (TS 24.582 §7.1.2.1 2)b)); alice's one-to-one data limit is below a file, the group takes 2000 bytes.
         local = Path("/tmp") / f"s68-{stamp}.bin"
-        local.write_bytes(bytes((i * 17) % 256 for i in range(3000)))
+        local.write_bytes(bytes((i * 17) % 256 for i in range(1500)))
         remote = f"/data/local/tmp/{local.name}"
         self.devices[A].adb("push", str(local), remote)
         self.devices[A].adb("shell", "chmod", "644", remote)
         import hashlib
         sha = hashlib.sha256(local.read_bytes()).hexdigest()
         before = armed("file")
-        fd = self.cmd(A, "fd-media", MCDATA[B], remote, "name=active.bin", "mandatory", timeout=60)
+        fd = self.cmd(A, "fd-media", f"group={GROUP}", remote, "name=active.bin", "mandatory", timeout=60)
         self.check("alice's file answered active is sent", fd["state"] == "delivered", sent=fd)
         f = self.last_media(A, "fd", True, "alice's file", lambda m: m["file"] == "active.bin")
         self.check("alice was the passive MSRP endpoint of the file", f.get("msrp_role") == "passive", communication=f)
         taken("file", before)
         rx = self.last_media(B, "fd", False, "bob receives the file", lambda m: m["file"] == "active.bin" and m["state"] in ("received", "corrupt", "failed"), timeout=30)
-        self.check("bob receives the file whole", rx["state"] == "received" and rx["sha256"] == sha, got=rx)
+        self.check(f"bob receives the file whole on {GROUP}", rx["state"] == "received" and rx["sha256"] == sha and rx["group"] == GROUP, got=rx)
         # An SDS session (TS 24.582 §6.1.2.2.1 2.b): both directions on the server's connection.
         before = armed("SDS session")
         opened = self.cmd(A, "sds-session", MCDATA[B])
