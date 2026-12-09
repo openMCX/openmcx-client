@@ -113,7 +113,7 @@ internal class McvideoLab(rights: Map<String, Boolean> = emptyMap(), profile: St
         val parts = mutableListOf<Part>()
         if (request.method == "INVITE" && answer.status == 200) part(request, "application/sdp")?.let { offer ->
             val remote = McvideoSdp.remote(offer)
-            parts += Part("application/sdp", McvideoSdp.answer(remote, media(McvideoSdp.answerDirection(remote.direction))).toByteArray())
+            parts += Part("application/sdp", McvideoSdp.answer(remote, media(McvideoSdp.answerDirection(remote.direction)).copy(protected = remote.protected)).toByteArray())
         }
         answer.info?.let { parts += Part(McvideoInfo.CONTENT_TYPE, it.encode().toByteArray()) }
         return if (parts.isEmpty()) null else Multipart.encode(parts)

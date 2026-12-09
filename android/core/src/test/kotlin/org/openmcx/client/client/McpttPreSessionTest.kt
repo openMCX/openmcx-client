@@ -1055,7 +1055,9 @@ class McpttPreSessionTest {
 
         /** The floor asked for, granted and released in [c]: both directions of its floor control. */
         suspend fun talk(c: Call, during: suspend (Call) -> Unit = {}) {
-            waitFor("established") { c.state == "established" && c.media?.isStarted == true }
+            // The floor participant leaves 'start-stop' just after the media start (MediaSession.start).
+            waitFor("established") { c.state == "established" && c.media?.isStarted == true &&
+                c.media!!.floor.state.value != org.openmcx.client.mcptt.FloorState.START_STOP }
             lab.service.pttPress(c)
             request()
             val before = c.floorEvents.size
@@ -1207,5 +1209,185 @@ class McpttPreSessionTest {
         assertTrue(audio.contains("30000 typ host") && audio.contains("30001 typ host"))
         assertTrue(application.contains("30002 typ host"))
         assertTrue(out.indexOf("a=ice-ufrag:uf") < out.indexOf("m=audio"))
+    }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 9): the ad hoc group call following an ad hoc group emergency alert goes over the session (as
+     * the Linux client): a) the Refer-To a cid URL naming the resource list, b) its single <entry> in a <list> the alert's
+     * ad hoc group, with the two Accept-Contact in the headers portion of its URI, c) the Content-ID; d) the MCPTT-Info
+     * <adhoc-grp-emg-alert-grp-ind> "true"; NOTE 5: no list of users and no criteria (and the group not in
+     * <mcptt-request-uri>, step 7 d) being for the other calls). In the emergency state the alert set it is an emergency
+     * ad hoc group call (10), §6.2.8.1.21).
+     */
+    @Test fun adhocCallFollowingAnAlertOverTheSession() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-emergency-adhoc-group-call"))
+        lab.service.groupStore.applyEmergencyState(true)
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(emptyList(), alertGroup = adhocGroup) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        assertEquals(sessionUri, refer.uri)
+        assertEquals("multiple-refer", refer.headers["Require"])
+        assertEquals("mcpttp.15", refer.headers["Resource-Priority"])
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        val list = parts.single { it.mediaType == ResourceLists.CONTENT_TYPE }
+        assertTrue(list.headers.contains("Content-ID" to "<$cid>"))
+        assertTrue(list.text, Regex("<list>\\s*<entry [^>]*/>\\s*</list>").containsMatchIn(list.text))
+        val entry = ResourceLists.parse(list.text).single()
+        assertEquals(adhocGroup, entry.substringBefore('?'))
+        assertEquals(2, Regex("Accept-Contact=").findAll(entry).count())
+        val info = McpttInfo.parse(parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }.text)
+        assertEquals("adhoc", info.sessionType)
+        assertEquals(true, info.adhocEmergencyAlertGroup)
+        assertEquals(true, info.adhocEmergency)
+        assertNull(info.requestUri)
+        assertNull(info.participantCriteria)
+        assertTrue(lab.core.requests.none { it.method == "INVITE" && !it.uri.endsWith(";mcptt-pre-established") })
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        assertEquals(McpcReasonCode.ACCEPTED, receiveControl().reasonCode)
+        val c = call.await()
+        assertEquals("established", c.state)
+        assertTrue(c.preEstablished)
+        assertEquals(adhocGroup, c.groupId)
+        assertEquals("emergency", c.priority)
+        lab.service.hangup(c)
+        assertEquals("<$callIdentity;method=BYE>", lastRefer(lab).headers["Refer-To"])
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * TS 24.380 §9.2.2.3.2 2. with §13.3.3 1. B), D) (13.3.2 6.): on a protected lab a Connect on the session while no
+     * call is over it (the user in an on-demand call) is read under the session's own CSK protection and acknowledged
+     * 'Busy' under it; one in the clear is dropped, not acknowledged.
+     */
+    @Test fun aProtectedConnectOnAnIdleSessionIsBusy() = runBlocking {
+        val lab = start()
+        protect(lab)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        onDemandCallFromBob(lab)
+        val offer = connect(McpcSessionType.PREARRANGED, group = group, from = carol).copy(ssrc = function.ssrc).encode()
+        function.sendRaw(offer)
+        function.send(offer)
+        val ack = generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) }
+        assertEquals(McpcReasonCode.BUSY, McpcMessage.decode(ack)!!.reasonCode)
+        assertEquals(bob, lab.service.calls.value.single().peer)
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    private fun ackOf(function: Function) =
+        McpcMessage.decode(generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) })!!.reasonCode
+
+    @Suppress("UNCHECKED_CAST")
+    private fun groupKeysOf(lab: Lab) =
+        McpttService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.service) as GroupKeys
+
+    /**
+     * TS 24.380 §9.2.2.3.2 with TS 33.180 §7.3 (as the Linux client): with protected media, the session is offered RTP/SAVP
+     * (TS 24.379 §8.2.1, §6.2.1), and a group call offered by Connect is accepted and keyed with the group's GMK: its
+     * speech under the GMK, its floor control under the CSK; a group whose GMK is not held is 'Not Accepted'.
+     */
+    @Test fun aProtectedGroupCallOfferedByConnectIsKeyedWithTheGmk() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        val gmk = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000021, Mikey.nowNtp() - 100)
+        groupKeysOf(lab).add(group, gmk)
+        lab.service.preSession.establish()
+        assertTrue(String(preInvite(lab).body).contains("RTP/SAVP"))
+        val function = Function(lab)
+        function.send(connect(McpcSessionType.PREARRANGED, group = "sip:unkeyed@mcx.test", from = bob).copy(ssrc = function.ssrc).encode())
+        assertEquals(McpcReasonCode.NOT_ACCEPTED, ackOf(function))
+        assertTrue(lab.service.calls.value.isEmpty())
+        function.send(connect(McpcSessionType.PREARRANGED, group = group, from = bob).copy(ssrc = function.ssrc).encode())
+        assertEquals(McpcReasonCode.ACCEPTED, ackOf(function))
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertTrue(c.preEstablished)
+        val protection = c.media!!.protection as CallProtection.Group
+        assertEquals(gmk.csbId, protection.gmkId)
+        assertTrue(protection.protectsControl)
+        assertTrue(c.media!!.local.protected)
+        function.talk(c)
+        // The server's ICE connectivity checks (STUN, RFC 8489) on the session's ports are no packets failing authentication.
+        val stun = byteArrayOf(0, 1, 0, 0, 0x21, 0x12, 0xa4.toByte(), 0x42) + ByteArray(12) { it.toByte() }
+        function.sendRaw(stun)
+        val audio = McpttSdp.remote(String(preInvite(lab).body)).audioPort
+        serverAudio.send(DatagramPacket(stun, stun.size, InetSocketAddress("127.0.0.1", audio)))
+        Thread.sleep(300)
+        assertEquals(0, protection.failures)
+        function.send(McpcMessage(McpcType.DISCONNECT, function.ssrc, ackRequired = true, sessionIdentity = callIdentity).encode())
+        waitFor("released") { lab.service.preSession.usable && lab.service.calls.value.isEmpty() }
+    }
+
+    /**
+     * TS 24.380 §9.2.2.3.2 with §8.3.3.10 and TS 24.379 §11.1.1.2.1.2 step 4 (as the Linux client): a protected private
+     * call offered by Connect is keyed with the caller's PCK of its PCK I_MESSAGE field, authenticated as from the
+     * inviting user; one without it, or that fails authentication, is acknowledged 'MIKEY-SAKKE authentication failed'.
+     */
+    @Test fun aProtectedPrivateCallOfferedByConnectIsKeyedWithItsPck() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        val pck = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x10000021, Mikey.nowNtp())
+        val iMessage = byteArrayOf(1, 2, 3, 4, 5)
+        val opened = CopyOnWriteArrayList<Pair<String, String>>()
+        lab.service.pckAcceptor = { caller, encoded ->
+            opened += caller to encoded
+            if (encoded != java.util.Base64.getEncoder().encodeToString(iMessage)) throw IllegalStateException("not authentic")
+            pck
+        }
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
+        assertEquals(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, ackOf(function))
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc, pckIMessage = byteArrayOf(9)).encode())
+        assertEquals(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, ackOf(function))
+        assertTrue(lab.service.calls.value.isEmpty())
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc, pckIMessage = iMessage).encode())
+        assertEquals(McpcReasonCode.ACCEPTED, ackOf(function))
+        assertEquals(bob, opened.last().first)
+        waitFor("call") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        assertEquals(pck to null, c.keys)
+        val protection = c.media!!.protection!!
+        assertTrue(protection !is CallProtection.Group && protection.protectsMedia && protection.protectsControl)
+        // The caller (the PCK's initiator) sends on CS-ID 0, which this client opens.
+        val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
+        val caller = CallProtection.privateCall(null, pck, localInitiator = true, mcvideo = false)
+        assertTrue(rtp.contentEquals(protection.unprotectRtp(caller.protectRtp(rtp)!!)))
+        function.talk(c)
+    }
+
+    /**
+     * TS 33.180 §5.7.1, §5.7.2 (TS 24.380 §13.3.3 1. A)): a new GMK of the group notified during a protected group call
+     * re-keys it (as the Linux client's group_key_notify): the call holds both GMKs and sends under the one with the
+     * most recent Activation time reached; a GMK of another group leaves it as it is; floor control stays under the CSK.
+     */
+    @Test fun aNewGmkDuringAGroupCallRekeysIt() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        val keys = McpttService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.service) as GroupKeys
+        val first = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000011, Mikey.nowNtp() - 100)
+        keys.add(group, first)
+        onDemand(lab, null, McpttInfo(sessionType = "prearranged", callingGroupId = group, callingUserId = bob, requestUri = alice),
+            floorControl = true) { it.replace("RTP/AVP", "RTP/SAVP") }
+        while (true) { val r = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!; if (r.status >= 200) { assertEquals(200, r.status); break } }
+        waitFor("established") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        val protection = c.media!!.protection as CallProtection.Group
+        assertEquals(first.csbId, protection.gmkId)
+        assertTrue(protection.protectsControl)
+        // Another group's GMK: not this call's.
+        val other = KeyMessage(ByteArray(16) { 5 }, ByteArray(16) { 6 }, 0x00000013, Mikey.nowNtp())
+        keys.add("sip:other@mcx.test", other)
+        lab.service.rekeyCalls("sip:other@mcx.test", other)
+        assertEquals(listOf(first.csbId), protection.gmkIds)
+        // The group's new GMK, active now (Activation time 0: the I_MESSAGE's timestamp).
+        val second = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x00000012, Mikey.nowNtp())
+        keys.add(group, second)
+        lab.service.rekeyCalls(group, second)
+        assertEquals(listOf(first.csbId, second.csbId), protection.gmkIds)
+        assertEquals(second.csbId, protection.gmkId)
+        assertTrue(c.media!!.protection === protection)
+        assertEquals("established", c.state)
     }
 }

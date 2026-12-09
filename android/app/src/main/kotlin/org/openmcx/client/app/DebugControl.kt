@@ -1137,6 +1137,7 @@ class DebugControl(private val context: Context) {
             .put("protected", call.media?.local?.protected == true).put("pck_id", call.pckId)
             .put("control_protected", call.media?.protection?.protectsControl == true)
             .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId)
+            .put("gmk_ids", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkIds?.let { JSONArray(it) })
             .put("protection_failures", call.media?.protection?.failures)
             .put("security_group", call.securityGroup)
             .put("ambient_type", call.ambientType).put("ambient_role", call.ambientRole).put("may_release", call.mayRelease)
@@ -1248,7 +1249,10 @@ class DebugControl(private val context: Context) {
                 .put("non_acknowledged_users", JSONArray(call.nonAcknowledgedUsers)).put("notices", call.acknowledgementNotices))
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
+        .put("pck_id", call.offeredPckId ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)
+        // TS 33.180 §5.7.1: the GMKs the call holds (several after a key change during it).
+        .put("gmk_ids", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkIds?.let { JSONArray(it) } ?: JSONObject.NULL)
         .put("protection_failures", call.media?.protection?.failures ?: JSONObject.NULL)
         .put("bursts", JSONArray(call.media?.bursts?.map { b ->
             JSONObject().put("direction", b.direction).put("ssrc", b.ssrc).put("frames", b.payloadHashes.size)

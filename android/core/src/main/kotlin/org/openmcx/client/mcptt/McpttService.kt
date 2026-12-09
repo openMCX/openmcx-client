@@ -135,6 +135,8 @@ class Call internal constructor(
     @Volatile var adhocParticipants: List<String> = emptyList()
     /** A protected incoming call's keys, opened before it is answered: its PCK (private) or GMK (group). */
     internal var keys: Pair<org.openmcx.client.security.KeyMessage?, org.openmcx.client.security.KeyMessage?> = null to null
+    /** The CSB-ID of the PCK an offered private call is keyed with (TS 33.180 §7.2.1), if any. */
+    val offeredPckId: Long? get() = keys.first?.csbId
     /** A first-to-answer invitee's PCK I_MESSAGE for its answer's a=key-mgmt (§11.1.1.2.1.2 step 5). */
     internal var answerKeyMgmt: String? = null
     /** An ambient listening call (§11.1.6): its type, `remote-init` or `local-init`, and our role, `listening` or `listened-to`. */
@@ -475,8 +477,28 @@ class McpttService(
             val key = keys.openGroupMessage(gms, group, KmsDocuments.parseGktpXcapDiff(String(request.body), group, root))
             groupKeys.add(group, key)
             event("group key for $group: GMK %08x".format(key.csbId) + (if (groupKeys.active(group)?.csbId != key.csbId) ", not active yet" else ""))
+            rekeyCalls(group, key)
         } catch (e: Exception) {
             event("group key for $group refused: ${e.message}")
+        }
+    }
+
+    /**
+     * A new GMK of [group] received during calls keyed with it (TS 33.180 §5.7.1, §5.7.2; TS 24.380 §13.3.3 1. A), 2. A)):
+     * each such call (a group call on [group], or one whose speech [group]'s GMK keys: a regroup, a constituent of a
+     * temporary group, an ad hoc call's preconfigured group) holds it too, sends under it from its Activation time and
+     * opens media under it at once ([CallProtection.Group.addGroupKey]), as the Linux client's group_key_notify.
+     */
+    internal fun rekeyCalls(group: String, key: KeyMessage) {
+        for (call in _calls.value) {
+            if (call.state == "released") continue
+            val keys = call.media?.protection as? CallProtection.Group ?: continue
+            if ((call.securityGroup ?: call.groupId) != group) continue
+            try {
+                if (keys.addGroupKey(key)) event("call ${call.id}: re-keyed with the GMK %08x of $group".format(key.csbId))
+            } catch (e: Exception) {
+                event("call ${call.id}: GMK %08x of $group not taken: ${e.message}".format(key.csbId))
+            }
         }
     }
 
@@ -505,6 +527,46 @@ class McpttService(
 
     /** The packet keys of a call whose speech is in the clear: floor control under the CSK when it is protected. */
     internal fun clearSpeech(call: Call): CallProtection? = protection(null, localInitiator = false, gmk = null, call = call)
+
+    /** The packet keys of a call offered to this client (its [Call.keys]: the caller's PCK, or the group's GMK). */
+    internal fun offeredProtection(call: Call): CallProtection? =
+        protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call)
+
+    /** Opens a caller's PCK I_MESSAGE (base64), authenticated as from the caller (TS 33.180 §7.2.1); replaced in tests. */
+    internal var pckAcceptor: suspend (caller: String, encoded: String) -> KeyMessage = { caller, encoded ->
+        (client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")).acceptPck(caller, encoded)
+    }
+
+    /** What a Connect offering a protected call over the pre-established session is answered ([connectKeys]). */
+    internal sealed class ConnectKeying {
+        class Keyed(val pck: KeyMessage?, val gmk: KeyMessage?, val keyGroup: String?) : ConnectKeying()
+        class Refused(val reasonCode: Int, val why: String) : ConnectKeying()
+    }
+
+    /**
+     * The end-to-end keys of a call offered over the pre-established session by [connect] while media is protected
+     * (TS 24.380 §9.2.2.3.2 1. or 2. a), as the Linux client's pre_session_message):
+     *  - a private call: the caller's PCK in the PCK I_MESSAGE field (TS 24.380 §8.3.3.10, §9.3.2.3.3 1 c iv; TS 24.379
+     *    §11.1.1.2.1.2 step 4: authenticated as from the inviting MCPTT user, TS 33.180 §7.2.1), else 'MIKEY-SAKKE
+     *    authentication failed' (TS 24.380 table 8.3.3.6-1);
+     *  - a group call: the GMK of the group whose key the call takes (TS 33.180 §7.3, TS 24.380 §13.3.3 1. A), 2. A):
+     *    the group's own, a regroup's preconfigured group's, a temporary group's), held now; without it 'Not Accepted'.
+     */
+    internal suspend fun connectKeys(connect: McpcMessage): ConnectKeying {
+        if (connect.sessionType == McpcSessionType.PRIVATE) {
+            val message = connect.pckIMessage ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no PCK I_MESSAGE")
+            val caller = connect.invitingUser ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no inviting user")
+            return try {
+                ConnectKeying.Keyed(pckAcceptor(caller, java.util.Base64.getEncoder().encodeToString(message)), null, null)
+            } catch (e: Exception) {
+                ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "PCK of $caller refused: ${e.message}")
+            }
+        }
+        val group = connect.groupIdentity ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no group identity")
+        val keyGroup = callKeyGroupOf(group)
+        val gmk = groupKeys.active(keyGroup) ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no GMK of $keyGroup")
+        return ConnectKeying.Keyed(null, gmk, keyGroup)
+    }
 
     /**
      * The call's packet keys (MCPTT CS-IDs, TS 33.180 annex E): floor control under the CSK (9.4), a private call's
@@ -681,8 +743,9 @@ class McpttService(
      * the alert's participants (§17.4.2.2 step 12 d)), or joins the user to the ongoing session of that group (step 7B).
      * Step 15: the MCPTT emergency state the alert set (§12.1A.1.1 6), G.20 "AH-MEA 2", "AH-MEA 3") makes it an emergency
      * ad hoc group call (§6.2.8.1.21: <adhoc-emergency-ind>, Resource-Priority, "MEAGC 2", "MEAG 4"), when authorised.
-     * This is the alert's emergency group call of annex G.20 (see docs/CONFORMANCE.md). On demand only: the REFER of
-     * §17.2.2.2.1 step 9 over the pre-established session is not made.
+     * This is the alert's emergency group call of annex G.20 (see docs/CONFORMANCE.md). Over a pre-established session
+     * when one is usable (§17.2.2.2.1, as the Linux client): the REFER's resource list has the alert's ad hoc group as
+     * its single entry (step 9 a)-c)), and the MCPTT-Info <adhoc-grp-emg-alert-grp-ind> "true" (9 d)).
      */
     private suspend fun alertGroupCall(group: String, priority: String): Call {
         requireAdhocSupport()
@@ -834,7 +897,7 @@ class McpttService(
         // §11.1.8.2.2 5); the announcing call, §11.1.8.2.3 2) a)) and one that replaces a call (§11.1.1.2.2.1 8) b1))
         // go over it too when the other call does not hold it, as the Linux client.
         // An emergency private call with its alert carries the alert's location body: on demand.
-        val overPre = preSession.usable && !privateAlert && !alertGroup && if (type == CallType.ADHOC) true
+        val overPre = preSession.usable && !privateAlert && if (type == CallType.ADHOC) true
             else requestUriOverride == null && pck == null && gmk == null && !protectedMedia && !toAlias
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
@@ -946,7 +1009,11 @@ class McpttService(
             // §11.1.1.2.1.1 14C) d): the cache is the lists of this request (none for a call that is not forwarded).
             if (type == CallType.PRIVATE && !firstToAnswer && ambientType == null) forwardingLists = extra?.forwardingLists ?: ForwardingLists()
             if (overPre && type == CallType.ADHOC) {
-                adhocOverPre(call, targets, criteria != null, requestUriOverride, info, offered.takeIf { implicitRequest },
+                // §17.2.2.2.1 9) a)-c): a call following an ad hoc group emergency alert names the alert's ad hoc group
+                // as the single entry of the REFER's resource list, not in <mcptt-request-uri> (7) d) "may" is for the
+                // other calls; NOTE 5: no list of users and no criteria), as the Linux client.
+                adhocOverPre(call, if (alertGroup) listOfNotNull(group) else targets, criteria != null, requestUriOverride,
+                    if (alertGroup) info.copy(requestUri = null) else info, offered.takeIf { implicitRequest },
                     resource, adhocProtected, media)
                 if (implicitRequest) call.implicitFloorRequest = "accepted"
                 return call

@@ -53,10 +53,12 @@ import java.net.InetSocketAddress
 // Lifecycle: as the MCData session (mcdata/PreEstablished.kt): the refresh on the wall clock (Doze), the dialog kept
 // across a lost flow and refreshed with the new Contact, or made anew, on the next MCPTT authorisation.
 //
-// Not implemented: ICE connectivity checks; protected calls over the session (the PCK I_MESSAGE of a Connect, the key
-// re-INVITE of a first-to-answer call: such calls are refused 'Not Accepted' and go on demand; a protected ad hoc
-// group call offered by re-INVITE, §17.2.2.2.2, is refused 488); the ad hoc REFER following an emergency alert
-// (§17.2.2.2.1 9)); the location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
+// Protected calls offered by Connect are keyed (the PCK I_MESSAGE of a private call's Connect, the group's GMK).
+//
+// Not implemented: ICE connectivity checks; other protected calls over the session (those this client originates go
+// on demand; the key re-INVITE of a first-to-answer call; a protected call offered by re-INVITE, manual commencement,
+// and a protected ad hoc group call offered so, §17.2.2.2.2, are refused 488); the location of the REFER
+// (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 5368, RFC 3891, RFC 8445, RFC 8839, RFC 4028.
@@ -130,8 +132,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     /**
      * An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it. Not for a
-     * protected call (the PCK of TS 24.380 §8.3.3.10 is not handled), but for a protected ad hoc one (its GMK named by
-     * the REFER's 2xx, TS 24.379 §17.2.2.2.1 2xx 2)).
+     * protected call this client originates (its PCK or GMK is not offered in the REFER), but for a protected ad hoc
+     * one (its GMK named by the REFER's 2xx, TS 24.379 §17.2.2.2.1 2xx 2)); protected calls offered by Connect are
+     * keyed ([McpttService.connectKeys]).
      */
     val usable: Boolean get() = phase == "established" && call == null && remote != null && ports != null &&
         control.state == PreSessionControlState.NOT_IN_USE
@@ -169,8 +172,10 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         bound.audio.soTimeout = SOCKET_TIMEOUT_MS
         bound.floor.soTimeout = SOCKET_TIMEOUT_MS
         ports = bound
+        // TS 24.379 §8.2.1 step 4 with §6.2.1: with protected media the speech is offered RTP/SAVP (TS 33.180 §7.5), the
+        // calls over the session being keyed end to end (as the Linux client's session offer).
         local = LocalMedia(address, bound.audioPort, bound.floorPort, McpttSdp.newFloorSsrc(), queueing = svc.client.mcpttFloorQueue,
-            implicitRequest = implicit)
+            implicitRequest = implicit, protected = svc.protectedMedia)
         publish()
         val request = svc.ua.newRequest("INVITE", preUri, NameAddr(preUri))
         svc.commonHeaders(request, initialInvite = true)
@@ -526,6 +531,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 val packet = DatagramPacket(buffer, buffer.size)
                 try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { break }
                 val raw = buffer.copyOf(packet.length)
+                // An ICE connectivity check (not answered: ICE is not implemented), never a control message.
+                if (org.openmcx.client.mcvideo.CallProtection.isStun(raw)) continue
                 val media = call?.media
                 // TS 24.380 §13.3.3: protected, a packet that does not authenticate is dropped, never read in the clear.
                 val clear = if (!svc.protectedFloor) raw else controlKeys()?.unprotectControl(raw)
@@ -559,16 +566,22 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         when (message.type) {
             McpcType.CONNECT -> {
                 val own = call != null && pending != null
+                var keyed: McpttService.ConnectKeying.Keyed? = null
                 val answer = when {
                     own -> McpcReasonCode.ACCEPTED
                     call != null || svc.active != null -> McpcReasonCode.BUSY
-                    message.pckIMessage != null || svc.protectedMedia -> McpcReasonCode.NOT_ACCEPTED
-                    else -> McpcReasonCode.ACCEPTED
+                    // A PCK this client would not use (its media not protected).
+                    !svc.protectedMedia -> if (message.pckIMessage != null) McpcReasonCode.NOT_ACCEPTED else McpcReasonCode.ACCEPTED
+                    // Protected media (TS 24.380 §9.2.2.3.2): keyed as the Linux client, else refused with its reason.
+                    else -> when (val k = svc.connectKeys(message)) {
+                        is McpttService.ConnectKeying.Keyed -> { keyed = k; McpcReasonCode.ACCEPTED }
+                        is McpttService.ConnectKeying.Refused -> { event("protected call offered by Connect refused: ${k.why}"); k.reasonCode }
+                    }
                 }
                 val outcome = control.connect(message, answer)
                 outcome.acknowledge?.let { send(it) }
                 if (own) { val w = pending; pending = null; w?.complete(message) }
-                else if (outcome.callStarted && answer == McpcReasonCode.ACCEPTED) offeredByConnect(message)
+                else if (outcome.callStarted && answer == McpcReasonCode.ACCEPTED) offeredByConnect(message, keyed)
             }
             McpcType.DISCONNECT -> {
                 val outcome = control.disconnect(message)
@@ -591,7 +604,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     }
 
     /** TS 24.380 §9.2.2.3.2 1 b-d with TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement): the call takes the session's media. */
-    private suspend fun offeredByConnect(connect: McpcMessage) {
+    private suspend fun offeredByConnect(connect: McpcMessage, keyed: McpttService.ConnectKeying.Keyed? = null) {
         val type = when (connect.sessionType) { McpcSessionType.PRIVATE -> CallType.PRIVATE; McpcSessionType.CHAT -> CallType.CHAT; else -> CallType.PREARRANGED }
         val noControl = connect.controlChannel == 0
         val c = Call(svc.ids.incrementAndGet(), type, false, connect.invitingUser, connect.groupIdentity?.takeIf { type != CallType.PRIVATE })
@@ -599,6 +612,11 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         c.preEstablished = true
         c.dialog = dialog
         c.sessionUri = connect.sessionIdentity
+        // TS 33.180 §7.3, §7.4: a protected call's speech under the PCK of the Connect or the group's GMK.
+        if (keyed != null) {
+            c.keys = keyed.pck to keyed.gmk
+            if (keyed.keyGroup != null && keyed.keyGroup != c.groupId) c.securityGroup = keyed.keyGroup
+        }
         call = c
         calls++
         svc._calls.value = svc._calls.value + c
@@ -613,7 +631,11 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val (sessionPorts, sessionLocal) = media()
         val noControl = connect.controlChannel == 0 || !c.floorControl
         val callLocal = if (noControl) sessionLocal.copy(floorControl = hasControl, noFloorControl = hasControl, audioSsrc = McpttSdp.newFloorSsrc()) else sessionLocal
-        val m = media ?: svc.newMedia(c, sessionPorts, callLocal).also { it.protection = continued(svc.clearSpeech(c)) }
+        val keyed = c.keys.first != null || c.keys.second != null
+        val m = media ?: svc.newMedia(c, sessionPorts, if (keyed) callLocal.copy(protected = true) else callLocal)
+            .also { it.protection = continued(if (keyed) svc.offeredProtection(c) else svc.clearSpeech(c)) }
+        if (media == null && keyed) svc.event("call ${c.id}: speech under the " +
+            (c.keys.first?.let { "PCK %08x".format(it.csbId) } ?: "GMK %08x".format(c.keys.second!!.csbId)))
         m.keepPorts = true
         m.externalFloor = true
         c.media = m

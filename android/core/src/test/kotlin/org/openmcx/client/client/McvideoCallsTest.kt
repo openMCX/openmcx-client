@@ -15,7 +15,11 @@ import org.openmcx.client.client.McvideoLab.Companion.ALICE
 import org.openmcx.client.client.McvideoLab.Companion.BOB
 import org.openmcx.client.client.McvideoLab.Companion.CAROL
 import org.openmcx.client.client.McvideoLab.Companion.A
+import org.openmcx.client.mcvideo.CallProtection
 import org.openmcx.client.mcvideo.McvideoAuthorisation
+import org.openmcx.client.security.GroupKeys
+import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.Mikey
 import org.openmcx.client.mcvideo.McvideoInfo
 import org.openmcx.client.mcvideo.McvideoSdp
 import org.openmcx.client.mcvideo.McvideoService
@@ -176,5 +180,35 @@ class McvideoCallsTest {
     private fun sdpDirection(response: org.openmcx.client.sip.SipResponse): String {
         val sdp = org.openmcx.client.body.Multipart.parse(response.contentType, response.body).first { it.mediaType == "application/sdp" }.text
         return McvideoSdp.remote(sdp).direction
+    }
+
+    /**
+     * TS 33.180 §5.7.1, §5.7.2 with TS 24.581 §13.3.3 (as the Linux client's mcvideo/service.cpp): a new GMK of the group
+     * during a protected MCVideo group call re-keys it: the call holds both GMKs and sends under the newest active one;
+     * a GMK of another group leaves it as it is.
+     */
+    @Test fun aNewGmkDuringAGroupCallRekeysIt() = runBlocking {
+        val lab = lab()
+        val security = ClientConfig.parse("""{"name": "a", "domain": "mcx.test", "client_id": "urn:uuid:1",
+                "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s", "proxy": "p", "proxy_port": 5061, "transport": "TLS"},
+                "idms": {"issuer": "https://idms", "client_id": "c", "redirect_uri": "http://127.0.0.1/cb"}, "cms": "https://cms", "gms": "https://gms",
+                "media": {"port_range": [22000, 22400], "amr_wb_mode": 2},
+                "security": {"kms_uri": "https://kms", "key_parameter_profile": {}}}""").security!!.copy(protectMedia = true, protectFloor = false)
+        ClientConfig::class.java.getDeclaredField("security").apply { isAccessible = true }.set(lab.client.config, security)
+        val keys = McvideoService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.video) as GroupKeys
+        val first = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000031, Mikey.nowNtp() - 100)
+        keys.add(A, first)
+        val call = lab.video.groupCall(A)
+        val protection = call.media!!.protection as CallProtection.Group
+        assertEquals(first.csbId, protection.gmkId)
+        val other = KeyMessage(ByteArray(16) { 5 }, ByteArray(16) { 6 }, 0x00000033, Mikey.nowNtp())
+        lab.video.rekeyCalls("sip:video-b@mcx.test", other)
+        assertEquals(listOf(first.csbId), protection.gmkIds)
+        val second = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x00000032, Mikey.nowNtp())
+        keys.add(A, second)
+        lab.video.rekeyCalls(A, second)
+        assertEquals(listOf(first.csbId, second.csbId), protection.gmkIds)
+        assertEquals(second.csbId, protection.gmkId)
+        assertTrue(call.media!!.protection === protection)
     }
 }

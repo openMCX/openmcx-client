@@ -8,6 +8,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.openmcx.client.security.KeyMessage
@@ -216,5 +217,77 @@ class CallProtectionTest {
         val sender = CallProtection.Group(null, gmk, alice, mcvideo = false) { emptyList() }
         val receiver = CallProtection.Group(null, gmk, "sip:bob@mcx.test", mcvideo = false) { listOf(alice) }
         assertArrayEquals(rtp, receiver.unprotectRtp(sender.protectRtp(rtp)!!))
+    }
+
+    // A new GMK during a group call (TS 33.180 §5.7.1, §5.7.2, §7.4.2, E.6.4).
+
+    private fun gmkAt(id: Long, seed: Int, activation: Long) = KeyMessage(ByteArray(16) { (seed + it).toByte() },
+        ByteArray(16) { (seed + 16 + it).toByte() }, id, 0, KeyProperties(0, 1, activation, 0))
+    private fun seq(n: Int) = rtp.copyOf().also { it[2] = (n shr 8).toByte(); it[3] = n.toByte() }
+    private fun mkiGmk(wire: ByteArray) = java.nio.ByteBuffer.wrap(wire).getInt(wire.size - 12).toLong() and 0xffffffffL
+
+    /**
+     * The GMK with the most recent Activation time reached is sent under (§5.7.1, E.6.4: active "for transmission" from
+     * then), at every packet; one received ahead of its time waits. Received speech is opened under the GMK its MKI
+     * names (§7.4.2): packets still under the old GMK and those already under the new one alike.
+     */
+    @Test fun aNewGmkRekeysTheCallAtItsActivationTime() {
+        var now = 1_000L
+        val alice = "sip:alice@mcx.test"
+        val old = gmkAt(0x01000001, 64, 500)
+        val next = gmkAt(0x01000002, 96, 1_100)
+        val sender = CallProtection.Group(null, old, alice, { now }, mcvideo = false) { emptyList() }
+        val receiver = CallProtection.Group(null, old, "sip:bob@mcx.test", { now }, mcvideo = false) { listOf(alice) }
+        val beforeChange = sender.protectRtp(seq(1))!!
+        assertEquals(old.csbId, mkiGmk(beforeChange))
+        assertTrue(sender.addGroupKey(next))
+        assertTrue(receiver.addGroupKey(next))
+        assertFalse(sender.addGroupKey(next)) // a re-delivery
+        assertEquals(listOf(old.csbId, next.csbId), sender.gmkIds)
+        // Not active yet: still the old GMK.
+        val stillOld = sender.protectRtp(seq(2))!!
+        assertEquals(old.csbId, mkiGmk(stillOld))
+        assertEquals(old.csbId, sender.gmkId)
+        now = 1_100
+        val renewed = sender.protectRtp(seq(3))!!
+        assertEquals(next.csbId, mkiGmk(renewed))
+        assertEquals(next.csbId, sender.gmkId)
+        // The receiver opens each under its own GMK, in any order: the late packet under the old key too.
+        assertArrayEquals(seq(3), receiver.unprotectRtp(renewed))
+        assertArrayEquals(seq(1), receiver.unprotectRtp(beforeChange))
+        assertArrayEquals(seq(2), receiver.unprotectRtp(stillOld))
+        assertNull(receiver.unprotectRtp(renewed)) // replay
+        // A receiver without the new GMK cannot open it.
+        val unaware = CallProtection.Group(null, old, "sip:bob@mcx.test", { now }, mcvideo = false) { listOf(alice) }
+        assertNull(unaware.unprotectRtp(sender.protectRtp(seq(4))!!))
+        assertEquals(1, unaware.failures)
+        assertEquals(1, receiver.failures) // the replay only
+    }
+
+    /** A sender whose clock is ahead is understood: a GMK held but not yet active for this client opens received media. */
+    @Test fun mediaUnderAHeldGmkNotYetActiveHereIsOpened() {
+        val alice = "sip:alice@mcx.test"
+        val old = gmkAt(0x01000001, 64, 500)
+        val next = gmkAt(0x01000002, 96, 1_100)
+        val ahead = CallProtection.Group(null, old, alice, { 1_100L }, mcvideo = false) { emptyList() }.also { it.addGroupKey(next) }
+        val behind = CallProtection.Group(null, old, "sip:bob@mcx.test", { 1_099L }, mcvideo = false) { listOf(alice) }.also { it.addGroupKey(next) }
+        assertArrayEquals(rtp, behind.unprotectRtp(ahead.protectRtp(rtp)!!))
+        assertEquals(old.csbId, behind.gmkId)
+    }
+
+    /** The same GMK-ID with other key material is refused; a revoked or expired GMK is no longer sent under. */
+    @Test fun gmkChangesAreChecked() {
+        var now = 1_000L
+        val old = gmkAt(0x01000001, 64, 500)
+        val sender = CallProtection.Group(null, old, "sip:alice@mcx.test", { now }, mcvideo = false) { emptyList() }
+        assertThrows(org.openmcx.client.security.SrtpError::class.java) { sender.addGroupKey(gmkAt(0x01000001, 1, 500)) }
+        assertThrows(org.openmcx.client.security.SrtpError::class.java) { sender.addGroupKey(gmkAt(0x20000001, 1, 500)) }
+        val next = gmkAt(0x01000002, 96, 900)
+        sender.addGroupKey(next)
+        assertEquals(next.csbId, sender.gmkId)
+        // The new GMK revoked by a re-delivery: the old one, still in use, is sent under again.
+        sender.addGroupKey(KeyMessage(next.key, next.random, next.csbId, 0, KeyProperties(0, 0, 900, 0)))
+        assertEquals(old.csbId, sender.gmkId)
+        assertEquals(old.csbId, mkiGmk(sender.protectRtp(rtp)!!))
     }
 }
