@@ -115,8 +115,9 @@ UNITS = [
          also=["S1", "S6"]),
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
     # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103
-    # are skipped unless the fixture grants client-a the MCData ad hoc alert, "adhoc_alert" and "adhoc_alert_cancel").
-    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85, (100, 104)),
+    # are skipped unless the fixture grants client-a the MCData ad hoc alert, "adhoc_alert" and "adhoc_alert_cancel"); the
+    # MCPTT ad hoc call following an ad hoc group emergency alert within the session (S105).
+    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85, (100, 105)),
          also=["S1"]),
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
@@ -147,9 +148,9 @@ UNITS = [
     unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority", "--pre-established"],
          keys("S", 1, (32, 39), 86, 87, 90, 91), also=["S1"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
-    # the clear scenarios run again under protection.
+    # the clear scenarios run again under protection; a new GMK during a group call re-keys it (S106).
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
-         keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84),
+         keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84, 106),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or

@@ -3801,6 +3801,107 @@ class Lab:
             self.check(f"{c} refused no received XML content", self.mcptt_csk(c)["refused"] == refused[c],
                        before=refused[c], now=self.mcptt_csk(c)["refused"])
 
+    def s105_pre_adhoc_after_alert(self) -> None:
+        """TS 24.379 §17.2.2.2.1 9) on a lab made with --pre-established and --priority (alice has the fixture's ad hoc
+        priority and alert rights): alice's ad hoc group emergency alert (§12.1A.1.1), then her call that follows it,
+        over her pre-established session: a REFER whose resource list has the alert's ad hoc group as its single entry
+        (9) a)-c)) and whose MCPTT-Info has <adhoc-grp-emg-alert-grp-ind> "true" (9) d)), no list of users and no
+        criteria (NOTE 5); an emergency ad hoc group call in the emergency state the alert set (10), §6.2.8.1.21). The
+        server invites the alert's participants (§17.4.2.2 12) d)); the call ends by REFER "BYE" and the session stays."""
+        if not self.needs("priority", "S105") or not self.needs("pre_established", "S105"):
+            return
+        self.cmd(A, "location-position", "48.8566", "2.3522")
+        try:
+            r = self.cmd(A, "adhoc-alert", f"affiliated:{GROUP}", "mcptt")
+            self.check("alice's ad hoc alert is sent", r["result"].startswith("Ad hoc alert sent"), result=r["result"])
+            self.wait("alice's ad hoc alert initiated (AH-MEA 3)",
+                      lambda: self.alerts(A).get("adhoc_alert_state") == "AH-MEA 3: adhoc-emergency-alert-initiated" or None, timeout=10)
+            self.wait("bob receives the ad hoc alert", lambda: (x := self.alert_from(B, "alice")) and x["adhoc"] and x)
+            alert_group = ((self.alerts(A).get("adhoc") or {}).get("mcptt") or {}).get("group") or ""
+            p = self.mcptt_pre_establish(A)
+            call = self.cmd(A, "adhoc", "alert-group", timeout=30)
+            refer = self.last_sent(A, "REFER ", "adhoc-grp-emg-alert-grp-ind") or ""
+            self.check("alice's call following her alert goes over her pre-established session",
+                       call["state"] == "established" and call["pre_established"] and call.get("group") == alert_group
+                       and alert_group.startswith("sip:"), call=call, group=alert_group)
+            entries = re.findall(r'<entry\s+uri="([^"?]*)', refer)
+            self.check("its REFER names the alert's ad hoc group as the single resource-list entry, <adhoc-grp-emg-alert-grp-ind> "
+                       "true (§17.2.2.2.1 9))", entries == [alert_group] and self.mcptt_bool(refer, "adhoc-grp-emg-alert-grp-ind") is True
+                       and "Refer-To: <cid:" in refer and "multiple-refer" in refer, entries=entries, refer=refer[-1500:])
+            self.check("no criteria, an emergency ad hoc group call (10))", "call-participants-criteria" not in refer
+                       and self.mcptt_bool(refer, "adhoc-emergency-ind") is True and call["priority"] == "emergency", call=call)
+            self.check("no INVITE on demand for it", self.last_sent(A, "INVITE ", "adhoc-grp-emg-alert-grp-ind") is None)
+            for c in (B, C):
+                try:
+                    got = self.established(c)
+                except Failed:
+                    got = self.call(c) or {}
+                self.check(f"{c}, a participant of the alert, is invited (§17.4.2.2 12) d))",
+                           got.get("type") == "adhoc" and got.get("group") == alert_group, call=got)
+            self.talk_and_verify(A, [B, C], seconds=2)
+            self.talk_and_verify(B, [A, C], seconds=2)
+            self.cmd(A, "adhoc-release")
+            self.idle_everywhere([A, B, C])
+            q = self.mcptt_pre_free(A, "alice's session free after the call")
+            self.check("the session stays after the call", q["call_id"] == p["call_id"], pre=q)
+            self.cmd(A, "pre-session-release")
+            self.cmd(A, "adhoc-alert", "cancel")
+            self.wait("alice's ad hoc alert ended (AH-MEA 1)",
+                      lambda: self.alerts(A).get("adhoc_alert_state") == "AH-MEA 1: no-adhoc-alert" or None, timeout=15)
+        finally:
+            self.cmd(A, "location-position", "clear", ok=False)
+
+    def gms_rekey(self, group: str) -> bool:
+        """The lab's GMS starts a new GMK epoch for [group] (TS 33.180 §5.7.2): it keeps the current epoch of each group in
+        its data directory (group-key-<SHA-256 of the group ID>.json) and makes a new one, activation time now, at its
+        next GKTP request once that is gone; the MCPTT server polls it and NOTIFYs the subscribers (TS 24.481
+        §6.3.13.3.3), as the conformance suite's gmk_rekey."""
+        import hashlib
+        container = f"{meta(self.name)['project']}-gms-1"
+        name = "group-key-" + hashlib.sha256(group.encode()).hexdigest() + ".json"
+        out = subprocess.run(["docker", "exec", container, "rm", f"/data/{name}"], capture_output=True, text=True, timeout=60)
+        return out.returncode == 0
+
+    def s106_gmk_rekey_in_call(self) -> None:
+        """TS 33.180 §5.7.1, §5.7.2, §7.4.2 and TS 24.380 §13.3.3 1. A) on a lab made with --protected: a new GMK of the
+        group (the GMS's new epoch, notified by GKTP NOTIFY) during a protected group call re-keys it at every member:
+        the call holds both GMKs and sends under the new one from its Activation time; the speech and floor control go
+        on across the change; received speech under either GMK is opened (no growing protection failures)."""
+        if not self.needs("protected", "S106"):
+            return
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call is established", call["state"] == "established" and call.get("protected") is True, call=call)
+        for c in (B, C):
+            self.established(c)
+        self.talk_and_verify(A, [B, C], seconds=2)
+        before = {c: self.call(c) for c in (A, B, C)}
+        old = {c: before[c].get("gmk_id") for c in (A, B, C)}
+        self.check("every member keys the call with the group's GMK", None not in old.values() and len(set(old.values())) == 1, gmk=old)
+        self.check("the lab's GMS starts a new GMK epoch for the group", self.gms_rekey(GROUP))
+        for c in (A, B, C):
+            got = self.wait(f"{c}'s call is re-keyed with the new GMK", lambda c=c: (x := self.call(c)) and len(x.get("gmk_ids") or []) >= 2
+                            and x.get("gmk_id") not in (None, old[c]) and x, timeout=30)
+            self.check(f"{c} holds both GMKs and sends under the new one", got["gmk_ids"][0] == old[c] and got["gmk_id"] == got["gmk_ids"][-1],
+                       gmk_ids=got.get("gmk_ids"), gmk_id=got.get("gmk_id"))
+        new = {c: self.call(c).get("gmk_id") for c in (A, B, C)}
+        self.check("the members agree on the new GMK", len(set(new.values())) == 1, gmk=new)
+        self.check("the call is still established at every member", all(self.call(c)["state"] == "established" for c in (A, B, C)))
+        failures = {c: self.call(c).get("protection_failures") or 0 for c in (A, B, C)}
+        self.talk_and_verify(B, [A, C], seconds=2)
+        self.talk_and_verify(A, [B, C], seconds=2)
+        self.talk_and_verify(C, [A, B], seconds=2)
+        after = {c: self.call(c).get("protection_failures") or 0 for c in (A, B, C)}
+        self.check("no speech packet failed to open after the change", after == failures, before=failures, after=after)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        # The next call is keyed with the new GMK from the start (TS 33.180 §5.7.1).
+        call = self.cmd(A, "group", GROUP)
+        self.check("the next call uses the new GMK", call.get("gmk_id") == new[A], call={k: call.get(k) for k in ("gmk_id", "gmk_ids")})
+        self.established(B)
+        self.talk_and_verify(A, [B], seconds=2)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+
     SCENARIOS = {"S1": s1_startup, "S2": s2_private_automatic, "S3": s3_private_manual, "S4": s4_group, "S5": s5_adhoc, "S6": s6_sds,
                  "S7": s7_refresh_and_recovery, "S8": s8_lifecycle, "S9": s9_impaired, "S10": s10_latency,
                  "S11": s11_product, "S12": s12_private_no_floor, "S13": s13_location,
@@ -3830,7 +3931,8 @@ class Lab:
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal, "S93": s93_register_authorisation}
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation,
+                 "S105": s105_pre_adhoc_after_alert, "S106": s106_gmk_rekey_in_call}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.

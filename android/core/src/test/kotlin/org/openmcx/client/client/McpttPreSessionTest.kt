@@ -1208,4 +1208,118 @@ class McpttPreSessionTest {
         assertTrue(application.contains("30002 typ host"))
         assertTrue(out.indexOf("a=ice-ufrag:uf") < out.indexOf("m=audio"))
     }
+
+    /**
+     * TS 24.379 §17.2.2.2.1 9): the ad hoc group call following an ad hoc group emergency alert goes over the session (as
+     * the Linux client): a) the Refer-To a cid URL naming the resource list, b) its single <entry> in a <list> the alert's
+     * ad hoc group, with the two Accept-Contact in the headers portion of its URI, c) the Content-ID; d) the MCPTT-Info
+     * <adhoc-grp-emg-alert-grp-ind> "true"; NOTE 5: no list of users and no criteria (and the group not in
+     * <mcptt-request-uri>, step 7 d) being for the other calls). In the emergency state the alert set it is an emergency
+     * ad hoc group call (10), §6.2.8.1.21).
+     */
+    @Test fun adhocCallFollowingAnAlertOverTheSession() = runBlocking {
+        val lab = adhocLab(rights = listOf("allow-emergency-adhoc-group-call"))
+        lab.service.groupStore.applyEmergencyState(true)
+        val call = async(Dispatchers.Default) { lab.service.adhocCall(emptyList(), alertGroup = adhocGroup) }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        val refer = lastRefer(lab)
+        assertEquals(sessionUri, refer.uri)
+        assertEquals("multiple-refer", refer.headers["Require"])
+        assertEquals("mcpttp.15", refer.headers["Resource-Priority"])
+        val cid = refer.headers["Refer-To"]!!.removePrefix("<cid:").removeSuffix(">")
+        val parts = Multipart.parse(refer.contentType, refer.body)
+        val list = parts.single { it.mediaType == ResourceLists.CONTENT_TYPE }
+        assertTrue(list.headers.contains("Content-ID" to "<$cid>"))
+        assertTrue(list.text, Regex("<list>\\s*<entry [^>]*/>\\s*</list>").containsMatchIn(list.text))
+        val entry = ResourceLists.parse(list.text).single()
+        assertEquals(adhocGroup, entry.substringBefore('?'))
+        assertEquals(2, Regex("Accept-Contact=").findAll(entry).count())
+        val info = McpttInfo.parse(parts.single { it.mediaType == McpttInfo.CONTENT_TYPE }.text)
+        assertEquals("adhoc", info.sessionType)
+        assertEquals(true, info.adhocEmergencyAlertGroup)
+        assertEquals(true, info.adhocEmergency)
+        assertNull(info.requestUri)
+        assertNull(info.participantCriteria)
+        assertTrue(lab.core.requests.none { it.method == "INVITE" && !it.uri.endsWith(";mcptt-pre-established") })
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = adhocGroup))
+        assertEquals(McpcReasonCode.ACCEPTED, receiveControl().reasonCode)
+        val c = call.await()
+        assertEquals("established", c.state)
+        assertTrue(c.preEstablished)
+        assertEquals(adhocGroup, c.groupId)
+        assertEquals("emergency", c.priority)
+        lab.service.hangup(c)
+        assertEquals("<$callIdentity;method=BYE>", lastRefer(lab).headers["Refer-To"])
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * TS 24.380 §9.2.2.3.2 2. with §13.3.3 1. B), D) (13.3.2 6.): on a protected lab a Connect on the session while no
+     * call is over it (the user in an on-demand call) is read under the session's own CSK protection and acknowledged
+     * 'Busy' under it; one in the clear is dropped, not acknowledged.
+     */
+    @Test fun aProtectedConnectOnAnIdleSessionIsBusy() = runBlocking {
+        val lab = start()
+        protect(lab)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        onDemandCallFromBob(lab)
+        val offer = connect(McpcSessionType.PREARRANGED, group = group, from = carol).copy(ssrc = function.ssrc).encode()
+        function.sendRaw(offer)
+        function.send(offer)
+        val ack = generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) }
+        assertEquals(McpcReasonCode.BUSY, McpcMessage.decode(ack)!!.reasonCode)
+        assertEquals(bob, lab.service.calls.value.single().peer)
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * The same with protected media (TS 24.380 §9.2.2.3.2 2.): a call offered by Connect that this client would have to
+     * key end to end is acknowledged 'Not Accepted', under the CSK.
+     */
+    @Test fun aProtectedConnectNeedingEndToEndKeysIsNotAccepted() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        lab.service.preSession.establish()
+        val function = Function(lab)
+        function.send(connect(McpcSessionType.PRIVATE, from = bob).copy(ssrc = function.ssrc).encode())
+        val ack = generateSequence { function.receive() }.first { McpcMessage.isMcpc(it, it.size) }
+        assertEquals(McpcReasonCode.NOT_ACCEPTED, McpcMessage.decode(ack)!!.reasonCode)
+        assertTrue(lab.service.calls.value.isEmpty())
+        assertTrue(lab.service.preSession.usable)
+    }
+
+    /**
+     * TS 33.180 §5.7.1, §5.7.2 (TS 24.380 §13.3.3 1. A)): a new GMK of the group notified during a protected group call
+     * re-keys it (as the Linux client's group_key_notify): the call holds both GMKs and sends under the one with the
+     * most recent Activation time reached; a GMK of another group leaves it as it is; floor control stays under the CSK.
+     */
+    @Test fun aNewGmkDuringAGroupCallRekeysIt() = runBlocking {
+        val lab = start()
+        protect(lab, media = true)
+        val keys = McpttService::class.java.getDeclaredField("groupKeys").apply { isAccessible = true }.get(lab.service) as GroupKeys
+        val first = KeyMessage(ByteArray(16) { 1 }, ByteArray(16) { 2 }, 0x00000011, Mikey.nowNtp() - 100)
+        keys.add(group, first)
+        onDemand(lab, null, McpttInfo(sessionType = "prearranged", callingGroupId = group, callingUserId = bob, requestUri = alice),
+            floorControl = true) { it.replace("RTP/AVP", "RTP/SAVP") }
+        while (true) { val r = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!; if (r.status >= 200) { assertEquals(200, r.status); break } }
+        waitFor("established") { lab.service.calls.value.singleOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        val protection = c.media!!.protection as CallProtection.Group
+        assertEquals(first.csbId, protection.gmkId)
+        assertTrue(protection.protectsControl)
+        // Another group's GMK: not this call's.
+        val other = KeyMessage(ByteArray(16) { 5 }, ByteArray(16) { 6 }, 0x00000013, Mikey.nowNtp())
+        keys.add("sip:other@mcx.test", other)
+        lab.service.rekeyCalls("sip:other@mcx.test", other)
+        assertEquals(listOf(first.csbId), protection.gmkIds)
+        // The group's new GMK, active now (Activation time 0: the I_MESSAGE's timestamp).
+        val second = KeyMessage(ByteArray(16) { 3 }, ByteArray(16) { 4 }, 0x00000012, Mikey.nowNtp())
+        keys.add(group, second)
+        lab.service.rekeyCalls(group, second)
+        assertEquals(listOf(first.csbId, second.csbId), protection.gmkIds)
+        assertEquals(second.csbId, protection.gmkId)
+        assertTrue(c.media!!.protection === protection)
+        assertEquals("established", c.state)
+    }
 }
