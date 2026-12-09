@@ -46,12 +46,13 @@ data class MsrpMedia(
 
     companion object {
         /**
-         * This client's own media: it never listens (RFC 6135 §4, the outbound-only client), so the port is 9 (RFC 4145
-         * §4: discard, for an endpoint that does not accept) and the path names the session only.
+         * This client's own media: [port] the port of its listening endpoint (RFC 4975 §8.1, RFC 4145 §4: "actpass" and
+         * "passive" accept a connection), or 9 (RFC 4145 §4: discard) for "active", which does not; the path names the
+         * session, msrps when [secure] (RFC 4975 §14, "TCP/TLS/MSRP").
          */
         fun local(address: String, session: String, setup: String, direction: String, acceptTypes: List<String> =
-            listOf(McdataService.SIGNALLING, McdataService.PAYLOAD)) =
-            MsrpMedia(address, 9, MsrpUri(address, 9, session).text(), setup, direction, acceptTypes)
+            listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), port: Int = 9, secure: Boolean = false) =
+            MsrpMedia(address, port, MsrpUri(address, port, session, secure = secure).text(), setup, direction, acceptTypes, secure)
 
         /** The first "m=message" section of [sdp] with TCP/MSRP or TCP/TLS/MSRP, or an [McdataCodecError]. */
         fun parse(sdp: String): MsrpMedia {

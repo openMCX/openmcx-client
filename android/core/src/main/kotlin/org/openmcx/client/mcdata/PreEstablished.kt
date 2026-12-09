@@ -31,13 +31,13 @@ import org.openmcx.client.sip.SipResponse
 // (§9.2.5.4.1.1, §9.2.5.4.1.2); ad hoc group SDS and FD communications (§24.2.2.2.1, left or released §24.2.3.2.1,
 // §24.2.4.2.1, rejoined §24.2.5.2.1). The media plane is TS 24.582 §12.1 with §6.1.
 //
-// Outbound only. The session's offer is "a=setup:actpass" with the phone's one host candidate, TCP active on port 9
-// (RFC 6544 §4.5: an active candidate's port is 9; RFC 4145 §4): the phone never listens. The OpenMCX participating
-// function answers "passive" and keeps listening on the session's MSRP URI for the session's lifetime
-// (openmcx-server src/mcdata/pre_established.cpp, pre_session_invite: an offer that would listen gets 488), so this
-// client connects anew to it for each communication and closes the connection when the communication ends (TS 24.582
-// §12.1), exactly as on demand. A participating function answering "active" would need a listener: the session is then
-// kept but not used, the communications going on demand (as the Linux client does).
+// The session's offer is "a=setup:actpass" (RFC 4145 §4: either side may connect), so the phone listens for the
+// session's lifetime on the port of its MSRP URI ([listening]); its host candidates are TCP active (port 9, RFC 6544
+// §4.5) and TCP passive on that port. The OpenMCX participating function answers "passive" and keeps listening on the
+// session's MSRP URI for the session's lifetime (openmcx-server src/mcdata/pre_established.cpp, pre_session_invite), so
+// this client connects anew to it for each communication and closes the connection when the communication ends
+// (TS 24.582 §12.1), exactly as on demand. A participating function that answers "active" connects to the phone's
+// listener instead, once per communication (TS 24.582 §6.1.1.2.1 2.b), and the communication waits for its binding SEND.
 //
 // Lifecycle: the session's refresh (RFC 4028, this client the refresher unless the 2xx names the UAS) is timed on the
 // wall clock, so a refresh that Doze delayed is sent at the next wake-up; on a lost flow the dialog is kept, and once
@@ -90,6 +90,8 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     @Volatile private var uri: String? = null
     @Volatile internal var local: MsrpMedia? = null
     @Volatile internal var remote: MsrpMedia? = null
+    /** The listening endpoint of the session's MSRP URI (RFC 6135 §4), while the session lasts. */
+    @Volatile internal var listening: org.openmcx.client.msrp.MsrpListening? = null
     @Volatile private var phase = "idle"
     @Volatile internal var current: MediaCommunication? = null
     @Volatile private var communication: String? = null
@@ -111,8 +113,12 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             established, terminated, remote?.setup, sessionExpires, refreshes, resumed, reestablished, error, releaseReason)
     }
 
-    /** Whether a communication can start over the session: established, free, and answered "passive" (this client connects). */
-    val usable: Boolean get() = phase == "established" && current == null && dialog != null && uri != null && remote?.setup == "passive"
+    /**
+     * Whether a communication can start over the session: established, free, and answered "passive" (this client
+     * connects) or "active" (the participating function connects to [listening]).
+     */
+    val usable: Boolean get() = phase == "established" && current == null && dialog != null && uri != null &&
+        (remote?.setup == "passive" || (remote?.setup == "active" && listening != null))
 
     private fun sdp(media: MsrpMedia) = Part("application/sdp", media.encode(s.clock()).toByteArray())
 
@@ -123,7 +129,7 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     // Establishment (TS 24.282 §18.3.2.1).
 
     /**
-     * TS 24.282 §18.3.2.1: step 1, the one host candidate (TCP active, port 9: the phone does not listen); step 2, an
+     * TS 24.282 §18.3.2.1: step 1, the host candidates (TCP active, port 9; TCP passive on the session's listening port); step 2, an
      * initial INVITE to the participating function's PSI (1)), the SDS feature tag in Contact (3)), the two
      * Accept-Contact (4), 6)), the SDS ICSI in P-Preferred-Service (5)), Supported "timer" (7)), Session-Expires
      * without a refresher (8)), the MCData-Info with <pre-established-session-ind> "true" (9)), the SDP offer of
@@ -140,14 +146,19 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     private suspend fun establishLocked() {
         phase = "establishing"; error = null; releaseReason = null; communication = null; current = null
         val address = peer.localAddress()
-        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv").copy(ice = iceAttributes(address))
+        listening?.close()
+        listening = s.listen()
+        val port = listening?.port
+        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv", port = port ?: 9)
+            .copy(ice = iceAttributes(address, passivePort = port))
         local = media; remote = null; uri = null; dialog = null
         publish()
         val info = McdataInfo(preEstablishedSession = true)
         val headers = s.headers("sds") + ("Session-Expires" to "$SESSION_EXPIRES")
         val (response, d) = try { peer.invite(listOf(sdp(media), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())), headers) }
-            catch (e: Exception) { phase = "failed"; error = e.message; publish(); throw SdsError("pre-established session: ${e.message}") }
+            catch (e: Exception) { phase = "failed"; error = e.message; closeListening(); publish(); throw SdsError("pre-established session: ${e.message}") }
         if (d == null) {
+            closeListening()
             phase = "failed"; error = "${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " ($it)" } ?: "")
             publish()
             s.event("pre-established session refused: $error")
@@ -215,12 +226,15 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         _status.value!!
     }
 
+    private fun closeListening() { listening?.close(); listening = null }
+
     private fun ended(why: String) {
         refresher?.cancel(); refresher = null
         current?.let { s.released(it, "pre-established session ended: $why") }
         outcome?.complete(null)
         current = null; communication = null; communicationUri = null; dialog = null
         phase = "released"; releaseReason = why
+        closeListening()
         publish()
         s.event("pre-established session released: $why")
     }
@@ -563,13 +577,18 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
 
         /**
          * TS 24.282 §18.3.2.1 step 1 and §18.3.1.1 with RFC 8839 §5.1, §5.4 and RFC 6544 §4.5: the ICE attributes: the
-         * client's credentials and its one host candidate, TCP active on port 9 (the phone does not listen).
+         * client's credentials and its host candidates: TCP active on port 9, and, when it listens ([passivePort]), TCP
+         * passive on that port, the m= line's default candidate.
          * RFC 8445 §5.1.2.1: priority = 2^24 * 126 (host) + 2^8 * local preference + (256 - component 1); RFC 6544
          * §4.2: the local preference of an active TCP host candidate, 2^13 * 6 (direction preference) + 8191.
          */
-        fun iceAttributes(address: String, ufrag: String = newId().take(8), password: String = newId() + newId().take(8)): String {
+        fun iceAttributes(address: String, ufrag: String = newId().take(8), password: String = newId() + newId().take(8),
+                          passivePort: Int? = null): String {
             val priority = (126L shl 24) or ((((6L shl 13) or 8191L)) shl 8) or 255L
-            return "a=ice-ufrag:$ufrag\r\na=ice-pwd:$password\r\na=candidate:1 1 TCP $priority $address 9 typ host tcptype active\r\n"
+            val active = "a=ice-ufrag:$ufrag\r\na=ice-pwd:$password\r\na=candidate:1 1 TCP $priority $address 9 typ host tcptype active\r\n"
+            // RFC 6544 §4.2: the passive host candidate, direction preference 4, on the listening port (the m= line's).
+            val passive = (126L shl 24) or ((((4L shl 13) or 8191L)) shl 8) or 255L
+            return if (passivePort == null) active else active + "a=candidate:2 1 TCP $passive $address $passivePort typ host tcptype passive\r\n"
         }
 
         /** RFC 3261 §19.1.1, §25.1: an hname or hvalue escaped, all but unreserved and hnv-unreserved characters as %HH. */

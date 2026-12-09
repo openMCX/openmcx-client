@@ -10,7 +10,11 @@ import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/** A passive endpoint (the MCData server's role): records what arrives, answers SENDs 200 unless [refuse]. */
+/**
+ * A passive endpoint (the MCData server's role): records what arrives, answers SENDs 200 unless [refuse]. [connect]
+ * makes it the active endpoint instead (the server's "a=setup:active", RFC 6135): it connects to the client's listening
+ * endpoint and binds the connection with an empty SEND.
+ */
 internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : AutoCloseable {
     val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
     val uri = MsrpUri("127.0.0.1", server.localPort, "srv")
@@ -25,6 +29,25 @@ internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : A
         val s = runCatching { server.accept() }.getOrNull() ?: return false
         socket = s
         accepted++
+        serve(s)
+        return true
+    }
+
+    /**
+     * The active endpoint: connect to [client] (its port on loopback), bind with an empty SEND whose To-Path is [toPath]
+     * (the client's session unless a test names another) unless [bind] is false, then serve the connection.
+     */
+    fun connect(client: MsrpUri, toPath: MsrpUri = client, bind: Boolean = true): Socket {
+        val s = Socket(InetAddress.getLoopbackAddress(), client.port)
+        socket = s
+        clientUri = client
+        if (bind) send(MsrpMessage(MsrpMessage.newIdent(), method = "SEND", toPath = listOf(toPath), fromPath = listOf(uri),
+            messageId = MsrpMessage.newIdent()))
+        Thread { serve(s) }.also { it.isDaemon = true; it.start() }
+        return s
+    }
+
+    private fun serve(s: Socket) {
         val decoder = MsrpDecoder()
         val buffer = ByteArray(8192)
         while (true) {
@@ -39,7 +62,6 @@ internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : A
                 }
             }
         }
-        return true
     }
 
     @Synchronized fun send(m: MsrpMessage) { socket!!.getOutputStream().apply { write(m.encode()); flush() } }

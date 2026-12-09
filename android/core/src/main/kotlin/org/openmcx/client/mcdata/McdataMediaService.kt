@@ -19,7 +19,10 @@ import org.openmcx.client.client.Icsi
 import org.openmcx.client.client.McxClient
 import org.openmcx.client.client.ServiceHandler
 import org.openmcx.client.mcvideo.KmsRedirect
+import org.openmcx.client.msrp.MsrpAcceptor
 import org.openmcx.client.msrp.MsrpConnector
+import org.openmcx.client.msrp.MsrpListening
+import org.openmcx.client.msrp.SocketMsrpAcceptor
 import org.openmcx.client.msrp.MsrpListener
 import org.openmcx.client.msrp.MsrpMessage
 import org.openmcx.client.msrp.MsrpSession
@@ -38,10 +41,13 @@ import java.util.concurrent.atomic.AtomicInteger
 // SDS sessions (TS 24.282 §9.2.4, TS 24.582 §6.1.2), FD (TS 24.282 §10.2.5, TS 24.582 §7), their emergency and
 // imminent peril priority (TS 24.282 §6.2.8) and their release (TS 24.282 §13.2).
 //
-// The client never listens (README: one outbound flow). Its offer is "a=setup:actpass" (TS 24.282 §9.2.3.2.1 1g); the
-// MCData server answers "passive" and this client connects (TS 24.582 §6.1.1.2.1 step 2a). Offered a stream, it
-// answers "active" (TS 24.282 §9.2.3.2.2, RFC 4145) and connects. A peer that answers "active", or offers it, would
-// need this client to listen, which it does not: the communication fails (offered: 488).
+// Connection setup (RFC 6135 §4, RFC 4145 §4): the offer is "a=setup:actpass" (TS 24.282 §9.2.3.2.1 1g), so this client
+// listens for it, on its own endpoint with the real port in the SDP ([MsrpAcceptor]). The MCData server answers
+// "passive" and this client connects (TS 24.582 §6.1.1.2.1 2.a), or "active" and the server connects to it: this client
+// is then the passive endpoint (2.b) and takes the server's first SEND naming this session as the binding. Offered a
+// stream, it answers "active" (RFC 6135 §4.1: the answerer of "actpass"; port 9) and connects, or, to an offer that is
+// "active", "passive" and listens (TS 24.582 §6.1.1.3.1 2.). msrps: this client is the TLS server of a connection it
+// accepts. The listening endpoint of a communication is closed once its connection is bound, or with it.
 
 /** What the media plane needs from the SIP side of the client. */
 interface McdataMediaPeer {
@@ -280,6 +286,9 @@ class MediaCommunication(
     val keyId: Long? get() = key?.csbId
     internal var offeredSdp: String? = null
     internal var localMedia: MsrpMedia? = null
+    /** The MSRP endpoint this client is once the connection is bound (RFC 6135 §4): "active" or "passive"; null before. */
+    val msrpRole: String? get() = localMedia?.setup?.takeIf { msrp?.isConnected == true || msrp?.closed?.isCompleted == true }
+        ?.takeIf { it == "active" || it == "passive" }
     /** An invited session has the conversation of the first message received in it. */
     @Volatile internal var conversationKnown = false
     internal var file: FdMediaOffer? = null
@@ -311,7 +320,13 @@ class McdataMediaService(
     private val sds: McdataService,
     private val connector: MsrpConnector,
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
+    /** The listening endpoints of the offers and of "passive" answers (RFC 6135 §4). */
+    private val acceptor: MsrpAcceptor = SocketMsrpAcceptor(),
+    /** How long the passive endpoint waits for the peer's connection and binding SEND. */
+    private val acceptTimeoutMs: Long = 15_000,
 ) : ServiceHandler {
+    /** The listening endpoints of offers not answered yet, by the session-id of their MSRP URI. */
+    private val listeners = java.util.concurrent.ConcurrentHashMap<String, MsrpListening>()
     private val ids = AtomicInteger()
     private val _communications = MutableStateFlow<List<MediaCommunication>>(emptyList())
     val communications: StateFlow<List<MediaCommunication>> = _communications
@@ -359,9 +374,35 @@ class McdataMediaService(
         }
     }
 
+    /**
+     * This client's media of an offer or answer. "active" does not listen (port 9). "actpass" and "passive" do (RFC 4145
+     * §4): on [listening], or on a new endpoint kept until the answer comes ([connect]); "actpass" without an endpoint
+     * (none could be opened) offers port 9 and can then only connect.
+     */
     private fun localMedia(direction: String, setup: String = "actpass", acceptTypes: List<String> =
-        listOf(McdataService.SIGNALLING, McdataService.PAYLOAD)) =
-        MsrpMedia.local(peer.localAddress(), MsrpMessage.newIdent(), setup, direction, acceptTypes)
+        listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), secure: Boolean = false, listening: MsrpListening? = null): MsrpMedia {
+        val address = peer.localAddress()
+        val session = MsrpMessage.newIdent()
+        if (setup == "active") return MsrpMedia.local(address, session, setup, direction, acceptTypes, secure = secure)
+        val l = listening ?: listen(secure)?.also { l ->
+            listeners[session] = l
+            // An offer that never gets as far as its answer (refused before the INVITE) does not keep the port.
+            scope.launch { kotlinx.coroutines.delay(LISTEN_LIMIT_MS); listeners.remove(session)?.close() }
+        }
+        if (l == null && setup == "passive") throw SdsError("no MSRP listening endpoint for a=setup:passive")
+        return MsrpMedia.local(address, session, setup, direction, acceptTypes, port = l?.port ?: 9, secure = secure)
+    }
+
+    /** A new listening endpoint (msrps when [secure]); null when it cannot be opened. */
+    private fun listen(secure: Boolean): MsrpListening? =
+        try { acceptor.listen(secure) } catch (e: Exception) { event("MSRP listening endpoint not opened: ${e.message}"); null }
+
+    /** The listening endpoint of [c]'s offer, if it still has one, closed. */
+    private fun dropListener(c: MediaCommunication) { c.localMedia?.let { listeners.remove(it.uri.session)?.close() } }
+
+    /** The media of a re-offer in an established communication: the role it took ("passive" stays, else "active"). */
+    private fun established(c: MediaCommunication): MsrpMedia =
+        c.localMedia?.let { if (it.setup == "passive") it else it.copy(setup = "active") } ?: localMedia("sendrecv", "active")
 
     private fun sdpPart(media: MsrpMedia) = Part("application/sdp", media.encode(clock()).toByteArray())
 
@@ -438,20 +479,37 @@ class McdataMediaService(
 
     private fun failure(response: SipResponse) = "${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " ($it)" } ?: "")
 
-    /** TS 24.582 §6.1.1.2.1 steps 1-4: the MSRP connection the answer describes, this client the active endpoint. */
-    private suspend fun connect(c: MediaCommunication, local: MsrpMedia, remote: MsrpMedia) {
-        if (remote.setup == "active") throw SdsError("the answer is a=setup:active: this client does not listen (RFC 6135)")
-        val session = MsrpSession(scope, connector, local.uri, listener(c), trace = { event("communication ${c.id} $it") })
-        c.msrp = session
-        // "inviting" (originating); an answered one is "connecting" already, or released meanwhile.
-        c.advance("inviting", "connecting"); changed(c)
-        session.connect(remote.uri)
-        c.security = session.security
-        scope.launch {
-            val cause = session.closed.await()
-            if (c.state in setOf("open", "connecting", "receiving")) {
-                event("communication ${c.id}: MSRP connection ended${cause?.let { ": ${it.message}" } ?: ""}")
+    /**
+     * TS 24.582 §6.1.1.2.1 steps 1-4, §6.1.1.3.1, §7.1.2.1 2): the MSRP connection the SDP exchange describes. [remote]
+     * "passive" (or "actpass", answering an offer): this client connects and binds it (2.a). [remote] "active": the peer
+     * connects (2.b), to [listening] or to the endpoint of [local]'s offer; this client waits for it and its binding SEND.
+     * The endpoint is closed afterwards unless [keep] (the pre-established session's).
+     */
+    private suspend fun connect(c: MediaCommunication, local: MsrpMedia, remote: MsrpMedia, listening: MsrpListening? = null, keep: Boolean = false) {
+        val l = listening ?: listeners.remove(local.uri.session)
+        try {
+            val passive = remote.setup == "active"
+            if (passive && l == null) throw SdsError("the answer is a=setup:active but this client has no MSRP listening endpoint")
+            if (!keep) l?.takeIf { !passive }?.close()
+            val session = MsrpSession(scope, connector, local.uri, listener(c), trace = { event("communication ${c.id} $it") })
+            c.msrp = session
+            // "inviting" (originating); an answered one is "connecting" already, or released meanwhile.
+            c.advance("inviting", "connecting"); changed(c)
+            if (passive) {
+                event("communication ${c.id}: a=setup:active: waiting for the connection from ${remote.uri.text()} on port ${l!!.port}")
+                session.accept(l, remote.uri, acceptTimeoutMs)
+            } else session.connect(remote.uri)
+            c.localMedia = (c.localMedia ?: local).copy(setup = if (passive) "passive" else "active")
+            c.security = session.security
+            event("communication ${c.id}: MSRP connection bound, this client the ${if (passive) "passive" else "active"} endpoint")
+            scope.launch {
+                val cause = session.closed.await()
+                if (c.state in setOf("open", "connecting", "receiving")) {
+                    event("communication ${c.id}: MSRP connection ended${cause?.let { ": ${it.message}" } ?: ""}")
+                }
             }
+        } finally {
+            if (!keep) l?.close()
         }
     }
 
@@ -565,7 +623,12 @@ class McdataMediaService(
      * send it to instead of the PSI.
      */
     private suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, offer: MsrpMedia,
-                                  rejoin: String? = null, rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
+                                  rejoin: String? = null, rekeyed: (MsrpMedia) -> MsrpMedia = { it }) =
+        // The offer's listening endpoint does not outlive the establishment, whatever its outcome.
+        try { establishing(c, parts, headers, offer, rejoin, rekeyed) } finally { listeners.remove(offer.uri.session)?.close() }
+
+    private suspend fun establishing(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, offer: MsrpMedia,
+                                     rejoin: String?, rekeyed: (MsrpMedia) -> MsrpMedia) {
         var local = offer
         c.localMedia = local
         var parts = parts
@@ -678,6 +741,7 @@ class McdataMediaService(
     private fun fail(c: MediaCommunication, why: String, state: String = "failed") {
         c.error = why; c.state = state
         c.msrp?.close()
+        dropListener(c)
         event("communication ${c.id} ${c.kind}: $state: $why")
         changed(c)
     }
@@ -750,7 +814,7 @@ class McdataMediaService(
         // §24.2.2.2.1 with §24.2.2.1.1 (2xx step 3): the 2xx names the ad hoc group's preconfigured group.
         if (adhoc != null) adhocAnswered(c, granted.preconfiguredGroup)?.let { why -> fail(c, why); preSession.leave(c); throw SdsError(why) }
         try {
-            connect(c, local.copy(keyMgmt = null), preSession.remote ?: throw SdsError("no MSRP media for the session"))
+            connect(c, local.copy(keyMgmt = null), preSession.remote ?: throw SdsError("no MSRP media for the session"), preSession.listening, keep = true)
         } catch (e: Exception) {
             fail(c, e.message ?: "media plane failed")
             preSession.leave(c)
@@ -926,6 +990,7 @@ class McdataMediaService(
         val pending = s.pendingInvite.takeIf { !s.preEstablished && s.dialog == null }
         s.state = "released"; changed(s)
         s.msrp?.close()
+        dropListener(s)
         priorityReleased(s)
         if (pending != null) {
             peer.cancel(pending)
@@ -971,7 +1036,7 @@ class McdataMediaService(
             clientId = peer.clientId, emergency = if (emergency) enable else null, imminentPeril = if (!emergency) enable else null,
             alert = change.alert, originatedBy = change.originatedBy)
         // §6.2.8.4.3 5), §6.2.8.4.4 4) (NOTE): within the pre-established session the offer is the session's media as negotiated.
-        val local = if (s.preEstablished) preSession.media("actpass") else (s.localMedia ?: localMedia("sendrecv")).copy(setup = "active")
+        val local = if (s.preEstablished) preSession.media("actpass") else established(s)
         // §6.2.8.1.2, §6.2.8.1.12: the priority asked for, a group cancellation the normal one; §6.2.8.3.3: a one-to-one
         // communication carries the emergency one while its condition is requested or granted (as the Linux client).
         val level = if (!group) "emergency" else if (!enable) "normal" else if (emergency) "emergency" else "imminent_peril"
@@ -1046,8 +1111,6 @@ class McdataMediaService(
         if (sdp == null || info == null) { tx.respond(488); return true }
         // IP connectivity has its own media (TS 24.282 §20.2.2), not MSRP: not this service's.
         val offer = try { MsrpMedia.parse(sdp) } catch (e: McdataCodecError) { tx.respond(488); event("offer refused: ${e.message}"); return true }
-        // This client does not listen: an offer that would make it the passive endpoint is refused.
-        if (offer.setup == "active") { tx.respond(488); event("offer with a=setup:active refused: this client does not listen"); return true }
         if (info.callingUserId.isNullOrEmpty()) { tx.respond(403); return true }
         // TS 24.282 §24.4.2.1.1 step 10: an ad hoc group request type covers a standalone SDS and a session, which the
         // offer tells apart ("a=sendrecv" for a session).
@@ -1093,7 +1156,6 @@ class McdataMediaService(
      */
     private suspend fun offeredOverSession(tx: MediaInvite, parts: List<Part>, info: McdataInfo, sdp: String, pre: McdataPreSession): MediaCommunication? {
         val offer = try { MsrpMedia.parse(sdp) } catch (e: McdataCodecError) { tx.respond(488); return null }
-        if (offer.setup == "active") { tx.respond(488); event("offer with a=setup:active refused: this client does not listen"); return null }
         if (info.callingUserId.isNullOrEmpty()) { tx.respond(403); return null }
         val kind = if (info.requestType?.endsWith("-sds-session") == true) "session" else "sds"
         val c = MediaCommunication(ids.incrementAndGet(), kind, false, info.callingUserId, info.callingGroupId)
@@ -1184,15 +1246,26 @@ class McdataMediaService(
     }
 
     /**
-     * TS 24.282 §9.2.3.2.2, §9.2.4.2.2, §10.2.5.2.2: the answer, "active" (RFC 4145; port 9: this endpoint does not
-     * accept), "a=sendrecv" for a session else "a=recvonly", then the connection to the offered stream; the 200 (OK) has
-     * "timer" in Require and the service's feature tag and ICSI in Contact (§9.2.3.2.4 steps 5, 7, 8).
+     * TS 24.282 §9.2.3.2.2, §9.2.4.2.2, §10.2.5.2.2: the answer, "TCP/TLS/MSRP" when the offer is (1)b)), a=setup by
+     * RFC 6135 (1)g)): "active" (port 9: this endpoint does not accept) to "actpass" or "passive", "passive" with this
+     * client's listening endpoint to "active" (TS 24.582 §6.1.1.3.1 2.); "a=sendrecv" for a session else "a=recvonly";
+     * then the connection to or from the offered stream; the 200 (OK) has "timer" in Require and the service's feature
+     * tag and ICSI in Contact (§9.2.3.2.4 steps 5, 7, 8).
      */
     private suspend fun answer(c: MediaCommunication, tx: MediaInvite, offer: MsrpMedia, pre: McdataPreSession? = null) {
         val file = c.file
         val direction = if (c.kind == "session") "sendrecv" else "recvonly"
-        var local = pre?.media("active", direction) ?: localMedia(direction, setup = "active",
-            acceptTypes = if (file != null) listOf(McdataService.SIGNALLING) else listOf(McdataService.SIGNALLING, McdataService.PAYLOAD))
+        val setup = if (offer.setup == "active") "passive" else "active"
+        val listening = if (setup == "passive") pre?.listening ?: (if (pre == null) listen(offer.secure) else null) else null
+        if (setup == "passive" && listening == null) {
+            tx.respond(488); fail(c, "offer with a=setup:active refused: no MSRP listening endpoint", "refused"); return
+        }
+        val keep = pre != null
+        var local = try {
+            pre?.media(setup, direction) ?: localMedia(direction, setup = setup,
+                acceptTypes = if (file != null) listOf(McdataService.SIGNALLING) else listOf(McdataService.SIGNALLING, McdataService.PAYLOAD),
+                secure = offer.secure, listening = listening)
+        } catch (e: Exception) { if (!keep) listening?.close(); throw e }
         if (file != null) local = local.copy(fileSelector = offer.fileSelector, fileTransferId = offer.fileTransferId)
         c.localMedia = local
         val request = tx.request
@@ -1200,6 +1273,7 @@ class McdataMediaService(
         // TS 24.282 §24.2.5: an ad hoc group session this user may rejoin once it left it.
         if (c.adhoc && c.kind == "session" && pre == null) { c.sessionIdentity = c.dialog?.remoteTarget; lastAdhoc = c }
         val expires = request.headers["Session-Expires"]?.substringBefore(';')?.trim()
+        if (!keep) listening?.let { l -> scope.launch { kotlinx.coroutines.delay(LISTEN_LIMIT_MS); l.close() } }
         tx.respond(200, local.encode(clock()).toByteArray(), "application/sdp", listOfNotNull(
             "Contact" to peer.contact(if (file != null) "fd" else "sds"), "Require" to "timer", "Supported" to "timer",
             // Within the pre-established session the session's own timer goes on as the request has it (RFC 4028 §9).
@@ -1208,7 +1282,7 @@ class McdataMediaService(
         event("communication ${c.id}: ${c.kind} from ${c.peer}${c.group?.let { " on $it" } ?: ""} answered")
         scope.launch {
             try {
-                connect(c, local, offer)
+                connect(c, local, offer, listening, keep)
                 // The message or file may have come, or the communication ended, before this coroutine goes on.
                 if (c.advance("connecting", if (c.kind == "session") "open" else "receiving")) changed(c)
                 else if (c.state == "released" || c.state == "failed") c.msrp?.close()
@@ -1225,7 +1299,7 @@ class McdataMediaService(
         val info = parts.firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { runCatching { McdataInfo.parse(it.text) }.getOrNull() }
         val contact = if (info != null) priorityFromServer(c, info) else peer.contact("sds")
         // §6.2.7.4 9), §6.2.8.4.2 4): an SDP answer with the media as established.
-        val local = (c.localMedia ?: localMedia("sendrecv", "active")).copy(setup = "active")
+        val local = established(c)
         tx.respond(200, local.encode(clock()).toByteArray(), "application/sdp", listOf("Contact" to contact))
     }
 
@@ -1244,6 +1318,7 @@ class McdataMediaService(
         priorityReleased(c)
         c.state = if (c.kind == "fd" && !c.outgoing && c.filePath != null) "received" else "released"
         c.msrp?.close()
+        dropListener(c)
         event("communication ${c.id}: $why")
         changed(c)
     }
@@ -1327,6 +1402,7 @@ class McdataMediaService(
         fun fail(c: MediaCommunication, why: String, state: String = "failed") = this@McdataMediaService.fail(c, why, state)
         suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean) = this@McdataMediaService.protect(c, media, target, group)
         fun localMedia(direction: String, setup: String = "actpass", acceptTypes: List<String>) = this@McdataMediaService.localMedia(direction, setup, acceptTypes)
+        fun listen(secure: Boolean = false) = this@McdataMediaService.listen(secure)
         fun headers(feature: String, level: String? = null) = this@McdataMediaService.headers(feature, level)
         fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false, alert: Boolean? = null) =
             this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent, alert)
@@ -1356,6 +1432,7 @@ class McdataMediaService(
     override suspend fun logOff() {
         _communications.value.filter { !it.ended && !it.preEstablished }.forEach { runCatching { close(it) } }
         preSession.logOff()
+        listeners.keys.toList().forEach { listeners.remove(it)?.close() }
     }
 
     companion object {
@@ -1365,5 +1442,7 @@ class McdataMediaService(
         const val TRANSMISSION_FAILED = "SIP;cause=480;text=\"transmission failed\""
         /** TS 24.582 §7.1.2.1: the content type of a file in an MSRP SEND. */
         const val FILE = "application/vnd.3gpp.mcdata-file"
+        /** The longest an offer's or answer's listening endpoint waits for its connection (a file offer waits for the user). */
+        const val LISTEN_LIMIT_MS = 10 * 60_000L
     }
 }
