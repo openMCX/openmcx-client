@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import time
 
+from androidlab import meta
+
 A, B, C = "client-a", "client-b", "client-c"
 MCDATA = {A: "sip:alice.mcdata@mcx.test", B: "sip:bob.mcdata@mcx.test", C: "sip:client-c.mcdata@mcx.test"}
 GROUP = "sip:operations@mcx.test"
@@ -436,6 +438,144 @@ def s104_group_dynamic_data(lab) -> None:
     lab.check("the subscription ends", r["status"] == 200 and not (lab.cmd(A, "mcdata-gdd").get(GROUP) or {}).get("subscribed"), result=r)
 
 
+SECURITY = "sip:adhoc-security@mcx.test"  # the fixture's --mcdata-adhoc-security group
+
+
+def linux(lab, command: str) -> str:
+    """One mcx-client command on the Linux reference client client-d."""
+    from androidlab import compose
+    return compose(lab.name, "exec", "-T", "client-d", "mcx-client", "--config", "/config/client-d.json", "--command", command,
+                   capture=True).stdout
+
+
+def linux_status(lab) -> dict:
+    import json
+    from androidlab import RUNS
+    try:
+        return json.loads((RUNS / lab.name / "fixture" / "artifacts" / "client-d" / "status.json").read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def linux_id(lab) -> str:
+    import json
+    from androidlab import RUNS
+    return json.loads((RUNS / lab.name / "fixture" / "generated" / "client-d.json").read_text())["mcdata"]["user_id"]
+
+
+def linux_text(lab, key: str, text: str):
+    return lab.wait(f"client-d receives '{text[:30]}'", lambda: next((m for m in linux_status(lab).get(key) or []
+                    if any(p.get("text") == text for p in m.get("payloads") or [])), None), timeout=25)
+
+
+def s105_adhoc_security_and_alias(lab) -> None:
+    """TS 24.282 clause 24.1, 24.2.2.1.1, 24.2.2.1.2, 24.2.7.2 and 9.2.2.2.1 3A), TS 33.180 clause 8.4 (a lab made with
+    --protected --fixture-arg=--mcdata-adhoc-security --reference-client client-d): the payloads of MCData ad hoc group
+    communications protected end to end under the GMK of the preconfigured group the server names, between the
+    phones and the Linux reference client both ways: signalling-plane SDS, media-plane SDS and FD over the media plane.
+    Then TS 24.282 clause 9.2.2.2.1 2)c) with the 300 of 9.2.2.4.2 5)b)ii) and 9.2.3.4.4: one-to-one SDS to a functional
+    alias, protected with a PCK for the user the server selects, from a phone and from the Linux client."""
+    refs = meta(lab.name).get("reference_clients") or []
+    if not lab.protected or "client-d" not in refs or C not in lab.devices:
+        print("  [SKIP] S105 needs --protected, --reference-client client-d and client-c"); lab.skipped.append("S105"); return
+    stamp = time.strftime("%H%M%S")
+    D = linux_id(lab)
+    keys = {c: lab.wait(f"{c} holds the GMK of {SECURITY}", lambda c=c: (lab.cmd(c, "keys")["mcdata_protection"].get("adhoc_key_ids") or {}).get(SECURITY),
+                        timeout=60) for c in (A, B, C)}
+    keys["client-d"] = lab.wait("client-d holds it", lambda: (linux_status(lab).get("mcdata_adhoc_key_ids") or {}).get(SECURITY), timeout=60)
+    lab.check("every client holds the GMK of the configured preconfigured group, the same one", len(set(keys.values())) == 1, keys=keys)
+    gmk = keys[A]
+    who = f"{MCDATA[B]},{D}"
+    # Android to Linux: the signalling plane, after the ad hoc group determination (clause 24.2.7.2).
+    text = f"protected adhoc {stamp}"
+    sent = lab.cmd(A, "sds-adhoc", who, text, timeout=40)
+    lab.check("alice's ad hoc group SDS goes under the GMK of the preconfigured group", sent["status"] in (200, 202)
+              and sent.get("key_group") == SECURITY and sent.get("dppk_id") == gmk and (sent.get("group") or "").startswith("sip:adhoc-"), sent=sent)
+    m = inbox(lab, B, text)
+    lab.check("bob opens it, told the preconfigured group", m["protected"] and m["key_group"] == SECURITY and m["group"] == sent["group"], got=m)
+    d = linux_text(lab, "mcdata_inbox", text)
+    lab.check("client-d (Linux) opens it, told the preconfigured group", d.get("protected") is True and d.get("key_group") == SECURITY
+              and d.get("dppk_id") == gmk and d.get("group") == sent["group"], got=d)
+    # Android to Linux: the media plane, a standalone SDS and a file.
+    text = f"protected adhoc media {stamp} " + "m" * 1100
+    lab.cmd(A, "sds-media", f"adhoc={who}", text, timeout=60)
+    out = lab.wait("alice's ad hoc media SDS", lambda: next((x for x in reversed(lab.status(A)["media"]) if x["kind"] == "sds" and x["adhoc"]), None))
+    lab.check("alice's ad hoc media-plane SDS is delivered under the GMK of the preconfigured group",
+              out["state"] == "delivered" and out["key_group"] == SECURITY and out["dppk_id"] == gmk, communication=out)
+    m = inbox(lab, B, text)
+    lab.check("bob opens it over the media plane", m["plane"] == "media" and m["protected"] and m["key_group"] == SECURITY,
+              got={k: m.get(k) for k in ("plane", "protected", "key_group")})
+    d = linux_text(lab, "mcdata_media_received", text)
+    lab.check("client-d (Linux) opens it over the media plane", d.get("protected") is True and d.get("key_group") == SECURITY and d.get("dppk_id") == gmk,
+              got={k: d.get(k) for k in ("protected", "key_group", "dppk_id", "group")})
+    import tempfile, pathlib
+    local = pathlib.Path(tempfile.gettempdir()) / f"sec-adhoc-{stamp}.bin"
+    local.write_bytes(bytes(range(256)) * 4)
+    remote = f"/data/local/tmp/{local.name}"
+    lab.devices[A].adb("push", str(local), remote)
+    lab.devices[A].adb("shell", "chmod", "644", remote)
+    name = f"sec-{stamp}.bin"
+    f = lab.cmd(A, "fd-media", f"adhoc={who}", remote, f"name={name}", "mandatory", timeout=60)
+    lab.check("alice's ad hoc group file goes under the GMK", f["state"] == "delivered" and f["key_group"] == SECURITY and f["dppk_id"] == gmk, file=f)
+    got = lab.wait("bob receives the file", lambda: next((x for x in lab.status(B)["media"] if x["kind"] == "fd" and x["file"] == name
+                   and x["state"] in ("received", "corrupt", "undecryptable")), None), timeout=30)
+    lab.check("bob opens the ad hoc group file whole", got["state"] == "received" and got["size"] == 1024 and got["key_group"] == SECURITY, got=got)
+    d = lab.wait("client-d receives the file", lambda: next((x for x in linux_status(lab).get("mcdata_media_files") or []
+                 if x.get("name") == name and x.get("state") not in (None, "offered", "accepted")), None), timeout=30)
+    from androidlab import RUNS
+    stored = RUNS / lab.name / "fixture" / "artifacts" / "client-d" / "media-files" / name
+    # The file itself: TS 33.180 table 8.5.4.1-1 NOTE 2 defines no length field in the series (an Android client that
+    # framed it with 8 octets left the Linux client a file 8 octets too long, its transfer hash verified all the same).
+    lab.check("client-d (Linux) opens the ad hoc group file whole", d.get("state") == "received" and d.get("protected") is True
+              and d.get("hash_verified") is True and stored.exists() and stored.read_bytes() == local.read_bytes(), file=d)
+    # Linux to Android: the signalling plane, the media plane and a file (to alice and client-c: bob takes MCData from
+    # alice only).
+    text = f"from linux adhoc {stamp}"
+    linux(lab, f"sds-adhoc {MCDATA[A]},{MCDATA[C]} {text}")
+    for c in (A, C):
+        m = inbox(lab, c, text)
+        lab.check(f"{c} opens client-d's ad hoc group SDS under the GMK of the named group",
+                  m["protected"] and m["dppk_id"] == gmk and m["key_group"] == SECURITY and m["sender"] == D, got=m)
+    text = f"from linux adhoc media {stamp} " + "l" * 1100
+    linux(lab, f"sds-media adhoc={MCDATA[A]},{MCDATA[C]} {text}")
+    for c in (A, C):
+        m = inbox(lab, c, text)
+        lab.check(f"{c} opens client-d's ad hoc media-plane SDS", m["plane"] == "media" and m["protected"] and m["key_group"] == SECURITY,
+                  got={k: m.get(k) for k in ("plane", "protected", "key_group", "dppk_id")})
+    from androidlab import compose
+    lname = f"linux-{stamp}.bin"
+    compose(lab.name, "exec", "-T", "client-d", "sh", "-c", f"head -c 1500 /dev/urandom > /tmp/{lname}", capture=True)
+    linux(lab, f"fd-media mandatory adhoc={MCDATA[A]},{MCDATA[C]} /tmp/{lname}")
+    for c in (A, C):
+        got = lab.wait(f"{c} receives client-d's file", lambda c=c: next((x for x in lab.status(c)["media"] if x["kind"] == "fd" and x["file"] == lname
+                       and x["state"] in ("received", "corrupt", "undecryptable", "failed")), None), timeout=40)
+        lab.check(f"{c} opens client-d's ad hoc group file whole", got["state"] == "received" and got["size"] == 1500 and got["key_group"] == SECURITY, got=got)
+    # A functional alias under protection: client-c activates patrol-car-12; the 300 names her.
+    lab.cmd(C, "mcdata-fa", "activate", PATROL, ok=False)
+    lab.wait("client-c's alias active", lambda: PATROL in lab.status(C)["mcdata_functional_aliases"]["active"], timeout=20)
+    text = f"protected to the alias {stamp}"
+    # From bob: the server checks alice's MCData target list against the alias URI itself on the
+    # signalling plane (403 warning 229), before resolving it.
+    sent = lab.cmd(B, "sds-fa", PATROL, text, timeout=40)
+    m = inbox(lab, C, text)
+    lab.check("bob's SDS to the alias reaches client-c protected with a PCK", m["protected"] and m["sender"] == MCDATA[B]
+              and m["dppk_id"] == sent.get("dppk_id") and (m["dppk_id"] or 0) >> 28 == 1, sent=sent, got=m)
+    text = f"protected media to the alias {stamp} " + "p" * 1100
+    lab.cmd(A, "sds-media", f"fa={PATROL}", text, ok=False, timeout=60)
+    one = lab.wait("alice's alias communication ends", lambda: next((x for x in reversed(lab.status(A)["media"]) if x["kind"] == "sds"
+                   and not x["adhoc"] and x.get("called_alias") == PATROL), None))
+    lab.check("alice's media-plane SDS to the alias goes to client-c under a PCK", one["state"] == "delivered" and one.get("peer") == MCDATA[C]
+              and (one.get("dppk_id") or 0) >> 28 == 1, communication=one)
+    m = inbox(lab, C, text)
+    lab.check("client-c opens it", m["plane"] == "media" and m["protected"] and m["dppk_id"] == one["dppk_id"], got=m)
+    text = f"linux to the alias {stamp}"
+    linux(lab, f"sds-fa {PATROL} {text}")
+    m = inbox(lab, C, text)
+    lab.check("client-d's (Linux) SDS to the alias reaches client-c protected with a PCK", m["protected"] and m["sender"] == D
+              and (m["dppk_id"] or 0) >> 28 == 1, got=m)
+    lab.cmd(C, "mcdata-fa", "deactivate", PATROL, ok=False)
+
+
 SCENARIOS = {"S100": s100_adhoc_over_session, "S101": s101_adhoc_rejoin, "S102": s102_mcdata_adhoc_alert,
              "S103": s103_on_the_alerts_group, "S104": s104_group_dynamic_data, "S80": s80_ip_connectivity, "S81": s81_enhanced_status, "S82": s82_message_store, "S83": s83_protected_msrp,
-             "S84": s84_adhoc_and_alias_media}
+             "S84": s84_adhoc_and_alias_media, "S105": s105_adhoc_security_and_alias}

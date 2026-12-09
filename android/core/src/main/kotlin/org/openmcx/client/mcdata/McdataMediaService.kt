@@ -266,8 +266,18 @@ class MediaCommunication(
     internal var dialog: Dialog? = null
     internal var msrp: MsrpSession? = null
     internal var key: org.openmcx.client.security.KeyMessage? = null
-    /** Without end-to-end protection by decision (an ad hoc group, a functional alias): the only case sent in the clear. */
+    /**
+     * Without end-to-end protection by decision: an ad hoc group without a preconfigured group for its security, or a
+     * functional alias until the server names the user it stands for: the only cases sent in the clear.
+     */
     @Volatile internal var unprotected = false
+    /**
+     * TS 24.282 §24.1: the preconfigured group whose GMK protects an end-to-end protected ad hoc group communication
+     * (what this client expects the 2xx to name, or what the invitation named); null otherwise.
+     */
+    @Volatile var securityGroup: String? = null
+    /** The DPPK-ID (PCK-ID or GMK-ID) of what is sent and received in it; null in the clear. */
+    val keyId: Long? get() = key?.csbId
     internal var offeredSdp: String? = null
     internal var localMedia: MsrpMedia? = null
     /** An invited session has the conversation of the first message received in it. */
@@ -357,12 +367,22 @@ class McdataMediaService(
 
     /**
      * TS 24.282 §9.2.3.2.1 step 2 and TS 33.180 §8.4: a one-to-one offer carries a new PCK (a=key-mgmt) when there is
-     * no security context with the peer; a group communication uses the group's GMK.
+     * no security context with the peer; a group communication uses the group's GMK. §24.2.2.1.1 with §24.1: an ad hoc
+     * group communication uses the GMK of the preconfigured group this client expects for it
+     * ([McdataProtection.adhocKeyGroup]; the INVITE then asks for <end-to-end-security>, and the 2xx must name that group),
+     * in the clear when there is none. A functional alias: the user it stands for is not known until the 300 names them,
+     * when the offer gets its PCK ([establish]).
      */
     private suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean): MsrpMedia {
         val protection = peer.protection?.takeIf { it.protectsPayload } ?: return media
-        // An ad hoc group has no group key, and the user an alias stands for is not known yet: in the clear (Linux).
-        if (c.adhoc || AliasTarget.of(target) != null) { c.unprotected = true; return media }
+        if (c.adhoc) {
+            val keyGroup = AdhocTarget.of(target)?.let(protection::adhocKeyGroup) ?: run { c.unprotected = true; return media }
+            c.key = try { protection.adhocGmk(keyGroup) } catch (e: org.openmcx.client.security.KeyError) { throw SdsError("payload protection: ${e.message}") }
+            c.securityGroup = keyGroup
+            event("communication ${c.id}: ad hoc group protected under the GMK of $keyGroup")
+            return media
+        }
+        if (AliasTarget.of(target) != null) { c.unprotected = true; return media }
         return try {
             if (group) { c.key = protection.gmkFor(target); media }
             else { val (key, message) = protection.pckFor(target); c.key = key; if (message != null) media.copy(keyMgmt = message) else media }
@@ -376,7 +396,14 @@ class McdataMediaService(
      */
     private fun selectKey(c: MediaCommunication, offered: org.openmcx.client.security.KeyMessage? = null) {
         val protection = peer.protection?.takeIf { it.protectsPayload } ?: return
-        if (c.adhoc) { c.unprotected = true; return }
+        if (c.adhoc) {
+            // §24.2.2.1.2 step 6: the GMK of the preconfigured group the invitation named; in the clear without one.
+            val keyGroup = c.securityGroup ?: run { c.unprotected = true; return }
+            c.key = try { protection.gmkFor(keyGroup) } catch (e: org.openmcx.client.security.KeyError) {
+                event("communication ${c.id}: no key of the ad hoc group's preconfigured group: ${e.message}"); null
+            }
+            return
+        }
         val group = c.group
         c.key = if (group != null) try { protection.gmkFor(group) } catch (e: org.openmcx.client.security.KeyError) {
             event("communication ${c.id}: no key: ${e.message}"); null
@@ -517,8 +544,15 @@ class McdataMediaService(
         return base
     }
 
-    private fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia): MutableList<Part> {
-        val parts = mutableListOf(sdpPart(media), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()))
+    /**
+     * TS 24.282 §24.2.2.1.1 steps 5 e) ii) C), 6 e) ii) C) and 7 c) iii): "if end-to-end security needs to be established
+     * for the MCData adhoc group" communication, <end-to-end-security> "true": when [protect] keyed it.
+     */
+    private fun secured(c: MediaCommunication, info: McdataInfo): McdataInfo =
+        if (c.adhoc && c.securityGroup != null) info.copy(endToEndSecurity = true) else info
+
+    private fun targetParts(c: MediaCommunication, target: String, group: Boolean, info: McdataInfo, media: MsrpMedia): MutableList<Part> {
+        val parts = mutableListOf(sdpPart(media), Part(McdataInfo.CONTENT_TYPE, secured(c, info).encode().toByteArray()))
         val adhoc = AdhocTarget.of(target)
         if (adhoc != null) parts += adhoc.resourceLists()
         else if (!group) parts += Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(listOf(AliasTarget.of(target) ?: target)).toByteArray())
@@ -534,6 +568,7 @@ class McdataMediaService(
                                   rejoin: String? = null, rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
         var local = offer
         c.localMedia = local
+        var parts = parts
         var (response, dialog) = try { invite(c, rejoin, parts, headers) } catch (e: Exception) { if (c.ended) throw releasedMeanwhile(c, null); fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
         if (c.ended) throw releasedMeanwhile(c, dialog)
         val alias = c.peer?.let(AliasTarget::of)
@@ -542,7 +577,20 @@ class McdataMediaService(
             val selected = AliasTarget.selected(response) ?: run { fail(c, "300 without a selected user", "refused"); throw SdsError("300 without a selected user", 300) }
             event("communication ${c.id}: functional alias $alias: inviting $selected")
             c.peer = selected; c.calledAlias = alias
-            val again = try { invite(c, null, AliasTarget.redirected(parts, selected, alias), headers) }
+            // §9.2.2.2.1 (300) with §9.2.3.2.1 step 2: the new INVITE "with the clarifications given in this clause": a PCK
+            // for the MCData ID the server selected, now that the user is known (TS 33.180 §8.3); never in the clear.
+            val protection = peer.protection?.takeIf { it.protectsPayload }
+            if (protection != null && c.unprotected) {
+                val (key, message) = try { protection.pckFor(selected) } catch (e: org.openmcx.client.security.KeyError) {
+                    fail(c, "payload protection: ${e.message}"); throw SdsError("payload protection: ${e.message}")
+                }
+                c.key = key; c.unprotected = false
+                local = rekeyed(if (message != null) local.copy(keyMgmt = message) else local)
+                c.localMedia = local
+                event("communication ${c.id}: protected for $selected under the PCK %08x".format(key.csbId))
+            }
+            parts = AliasTarget.redirected(parts, selected, alias).map { if (it.mediaType == "application/sdp") sdpPart(local) else it }
+            val again = try { invite(c, null, parts, headers) }
                 catch (e: Exception) { if (c.ended) throw releasedMeanwhile(c, null); fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
             response = again.first; dialog = again.second
             if (c.ended) throw releasedMeanwhile(c, dialog)
@@ -560,6 +608,10 @@ class McdataMediaService(
         if (dialog == null && local.keyMgmt != null) c.peer?.let { peer.protection?.forget(it) }
         // §24.2.2.1.1, on the 2xx, step 4: the ad hoc group the server created.
         if (dialog != null && c.adhoc) AdhocTarget.groupOf(response)?.let { c.group = it; event("communication ${c.id}: ad hoc group $it") }
+        // Step 3: the security of the preconfigured group the 2xx names; what was prepared must agree with it.
+        if (dialog != null && c.adhoc) adhocAnswered(c, AdhocTarget.preconfiguredOf(response))?.let { why ->
+            peer.bye(dialog); fail(c, why); throw SdsError(why)
+        }
         c.status = response.status
         c.warning = response.headers["Warning"]
         if (dialog == null) { fail(c, failure(response), "refused"); throw SdsError(failure(response), response.status) }
@@ -574,6 +626,22 @@ class McdataMediaService(
             fail(c, e.message ?: "media plane failed")
             throw (e as? SdsError) ?: SdsError(e.message ?: "media plane failed")
         }
+    }
+
+    /**
+     * TS 24.282 §24.2.2.1.1, on the 2xx, step 3 ("if the <preconfigured-group-id> element received [...], shall use the
+     * security related information from the group configuration associated with the received preconfigured group
+     * identity"): the group kept for the ad hoc group ([McdataProtection.adhocLearned]); the payload or file is protected
+     * before the INVITE, so a 2xx that names another group, or none for a protected one, or one for a clear one, ends the
+     * communication with nothing sent ([McdataAdhocSecurity.agreed]). Null when they agree, else why not.
+     */
+    private suspend fun adhocAnswered(c: MediaCommunication, answered: String?): String? {
+        peer.protection?.adhocLearned(c.group, answered)
+        if (McdataAdhocSecurity.agreed(c.securityGroup, answered)) return null
+        event("communication ${c.id}: ad hoc group security: expected ${c.securityGroup ?: "none"}, answered ${answered ?: "none"}")
+        return if (answered == null) "the ad hoc group is not end-to-end protected: no <preconfigured-group-id>"
+            else if (c.securityGroup == null) "the ad hoc group is end-to-end protected under $answered: nothing was prepared for it"
+            else "the ad hoc group is end-to-end protected under another preconfigured group: $answered"
     }
 
     /** An initial INVITE of [c] (to [uri], else the PSI), kept as [MediaCommunication.pendingInvite] until its final response. */
@@ -666,7 +734,7 @@ class McdataMediaService(
         val local = offer ?: protect(c, preSession.media("actpass", direction), target, group)
         c.localMedia = local
         val adhoc = AdhocTarget.of(target)
-        val granted = try { if (adhoc != null) preSession.originateAdhoc(c, adhoc, info, local, file, rejoin) else preSession.originate(c, target, info, local, extraParts, extraHeaders, priority) }
+        val granted = try { if (adhoc != null) preSession.originateAdhoc(c, adhoc, secured(c, info), local, file, rejoin) else preSession.originate(c, target, info, local, extraParts, extraHeaders, priority) }
             catch (e: SdsError) {
                 // A communication the user left meanwhile has had its release (§6.2.8.1.17, §6.2.8.1.18) already.
                 if (c.ended) throw e
@@ -679,6 +747,8 @@ class McdataMediaService(
                 }
                 fail(c, e.message ?: "refused", if (e.status != null) "refused" else "failed"); throw e
             }
+        // §24.2.2.2.1 with §24.2.2.1.1 (2xx step 3): the 2xx names the ad hoc group's preconfigured group.
+        if (adhoc != null) adhocAnswered(c, granted.preconfiguredGroup)?.let { why -> fail(c, why); preSession.leave(c); throw SdsError(why) }
         try {
             connect(c, local.copy(keyMgmt = null), preSession.remote ?: throw SdsError("no MSRP media for the session"))
         } catch (e: Exception) {
@@ -708,7 +778,7 @@ class McdataMediaService(
         event("communication ${c.id}: standalone SDS of ${text.length} characters to $target over the media plane")
         // TS 24.282 §9.2.5.2.1.1 and §9.2.5.3.1.1: within the pre-established session when there is one to use.
         if (goesOverSession(target)) establishOverSession(c, target, group, info, "sendonly")
-        else { val local = protect(c, localMedia("sendonly"), target, group); establish(c, targetParts(target, group, info, local), headers("sds"), local) }
+        else { val local = protect(c, localMedia("sendonly"), target, group); establish(c, targetParts(c, target, group, info, local), headers("sds"), local) }
         // TS 24.282 §6.2.2.1 5), 7), TS 24.582 §6.1.1.2.2 1.e, 1.f: as on the signalling plane.
         val signalling = SdsSignalling(clock(), conversationId, UUID.randomUUID(), inReplyTo, applicationId, disposition, extendedApplicationId)
         c.messageId = signalling.messageId
@@ -783,7 +853,7 @@ class McdataMediaService(
             granted(c, group, granted)
         } else {
             val local = protect(c, localMedia("sendrecv"), target, group)
-            val parts = targetParts(target, group, info, local)
+            val parts = targetParts(c, target, group, info, local)
             location?.let { parts += it }
             try { establish(c, parts, headers("sds", level), local, rejoin?.sessionIdentity) }
             catch (e: SdsError) { if ((emergency || imminent) && c.state != "released") this.priority.answered(e.status ?: 500, null); throw e }
@@ -986,6 +1056,7 @@ class McdataMediaService(
         val kind = if (fd) "fd" else if (session) "session" else "sds"
         val c = MediaCommunication(ids.incrementAndGet(), kind, false, info.callingUserId, info.callingGroupId)
         c.adhoc = adhoc
+        if (adhoc) adhocInvited(c, info)
         c.senderAlias = info.functionalAlias
         c.calledAlias = info.calledFunctionalAlias
         c.emergency = info.emergency == true
@@ -1031,6 +1102,7 @@ class McdataMediaService(
         c.offeredSdp = sdp
         c.preEstablished = true
         c.adhoc = info.requestType?.startsWith("adhoc-") == true
+        if (c.adhoc) adhocInvited(c, info)
         priorityReceived(c, info)
         var pck: org.openmcx.client.security.KeyMessage? = null
         offer.keyMgmt?.let { key ->
@@ -1047,6 +1119,20 @@ class McdataMediaService(
         add(c)
         answer(c, tx, offer, pre)
         return c
+    }
+
+    /**
+     * TS 24.282 §24.2.2.1.2 step 6: "if the <preconfigured-group-id> element received [...], shall use the security related
+     * information from the group configuration associated with the received preconfigured group identity": the GMK of
+     * that group (TS 33.180 §8.4), fetched when not held, and the group kept for the ad hoc group; without the element the
+     * ad hoc group is in the clear.
+     */
+    private suspend fun adhocInvited(c: MediaCommunication, info: McdataInfo) {
+        val protection = peer.protection ?: return
+        c.securityGroup = protection.adhocLearned(info.callingGroupId, info.preconfiguredGroup)
+        val keyGroup = c.securityGroup ?: return
+        if (protection.protectsPayload) runCatching { protection.adhocGmk(keyGroup) }
+            .onFailure { event("communication ${c.id}: no GMK of $keyGroup for the ad hoc group ${info.callingGroupId}: ${it.message}") }
     }
 
     /**
@@ -1182,14 +1268,16 @@ class McdataMediaService(
                 val info = McdataInfo(callingUserId = decoded.sender ?: c.peer, callingGroupId = c.group,
                     functionalAlias = c.senderAlias, calledFunctionalAlias = c.calledAlias)
                 val payload = parts.firstOrNull { it.mediaType == McdataService.PAYLOAD }?.content ?: ByteArray(0)
-                val opened = sds.openPayload(emptyList(), info, payload)
+                // §24.2.2.1.2 step 6: on a protected ad hoc group the GMK of its preconfigured group, and nothing in the clear.
+                val keyGroup = c.securityGroup?.takeIf { c.adhoc }
+                val opened = sds.openPayload(emptyList(), info, payload, keyGroup)
                 if (opened.data == null) { event("communication ${c.id}: payload refused"); return }
                 val data = DataPayload.decode(opened.data)
                 // TS 24.282 §9.2.1.2 7)b), 8)b): a message for an application is not shown.
                 if (decoded.applicationId == null && decoded.extendedApplicationId == null) c.messages += "in ${info.callingUserId}: " + data.payloads.filter { it.type == PayloadType.TEXT }.joinToString("\n") { it.text }
                 changed(c)
                 sds.received(info, decoded, data, opened.dppkId, opened.authenticated, plane = if (c.kind == "session") "session" else "media",
-                    inBand = if (c.kind == "session") { n -> sendNotification(c, n) } else null)
+                    inBand = if (c.kind == "session") { n -> sendNotification(c, n) } else null, keyGroup = keyGroup)
             }
             else -> event("communication ${c.id}: ignored message type ${MessageType.of(signalling.content)}")
         }
@@ -1243,7 +1331,7 @@ class McdataMediaService(
         fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false, alert: Boolean? = null) =
             this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent, alert)
         suspend fun alertIndication(target: String, group: Boolean) = this@McdataMediaService.alertIndication(target, group, false)
-        fun targetParts(target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(target, group, info, media)
+        fun targetParts(c: MediaCommunication, target: String, group: Boolean, info: McdataInfo, media: MsrpMedia) = this@McdataMediaService.targetParts(c, target, group, info, media)
         suspend fun establish(c: MediaCommunication, parts: List<Part>, headers: List<Pair<String, String>>, local: MsrpMedia,
                               rekeyed: (MsrpMedia) -> MsrpMedia = { it }) = this@McdataMediaService.establish(c, parts, headers, local, null, rekeyed)
         fun goesOverSession(target: String) = this@McdataMediaService.goesOverSession(target)

@@ -370,15 +370,16 @@ object Mikey {
 
     /**
      * TS 33.180 table 8.5.4.1-1 NOTE 2: data longer than one Protected Payload message holds (65535 octets) as a series
-     * of messages with one random Payload ID and consecutive Payload sequence numbers; at most 256 messages. The series
-     * starts with the length of the data (8 octets), so that a series missing its last messages is refused (the format
-     * has no last-message indication), as the shared core writes it.
+     * of messages with one random Payload ID and consecutive Payload sequence numbers; at most 256 messages. The messages
+     * carry the data alone: the NOTE defines no length field, and the shared core (the Linux client, the servers) writes
+     * none. A series missing its last messages is found by the size and hash of the file offered (RFC 5547), which
+     * describe the series transferred.
      */
     fun sealSeries(plain: ByteArray, type: Int, dppk: ByteArray, dppkId: Long, profile: WireProfile, chunk: Int = 60000,
                    unixSeconds: Long = System.currentTimeMillis() / 1000): ByteArray {
-        check(chunk in 9..(65535 - 16) && plain.size.toLong() + 8 <= chunk.toLong() * 256, "data too large for 256 protected payloads")
+        check(chunk in 1..(65535 - 16) && plain.size.toLong() <= chunk.toLong() * 256, "data too large for 256 protected payloads")
         val id = random.nextInt().toLong() and 0xffffffffL
-        val framed = ByteArrayOutputStream().apply { int(plain.size.toLong(), 8); bytes(plain) }.toByteArray()
+        val framed = plain.copyOf()
         val out = ByteArrayOutputStream()
         var offset = 0
         var sequence = 0
@@ -415,12 +416,7 @@ object Mikey {
             plain.bytes(opened.plain)
             offset += length
         }
-        val all = plain.toByteArray()
-        check(all.size >= 8, "protected series without its length")
-        var declared = 0L
-        for (index in 0 until 8) declared = (declared shl 8) or (all[index].toLong() and 0xff)
-        check(declared == (all.size - 8).toLong(), "protected series is incomplete")
-        return all.copyOfRange(8, all.size)
+        return plain.toByteArray()
     }
 
     // Authenticated Payloads (TS 33.180 clause 8.5.5).

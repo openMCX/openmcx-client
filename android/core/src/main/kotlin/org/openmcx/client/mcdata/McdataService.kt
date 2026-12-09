@@ -40,6 +40,8 @@ data class SentSds(
     /** "signalling", "media" (standalone over MSRP) or "session" (TS 24.282 §9.2.3, §9.2.4). */
     val plane: String = "signalling",
     val inReplyTo: UUID? = null,
+    /** TS 24.282 §24.1: the preconfigured group whose GMK protected the payload of an ad hoc group SDS; null otherwise. */
+    val keyGroup: String? = null,
     /** Notifier MCData ID to the latest notification type from them. */
     val notifications: MutableMap<String, DispositionNotification> = ConcurrentHashMap(),
 )
@@ -66,6 +68,8 @@ data class ReceivedSds(
     /** §9.2.1.2 7), 8): the application the message is for; neither: the user. */
     val applicationId: Int? = null,
     val extendedApplicationId: ExtendedApplicationId? = null,
+    /** TS 24.282 §24.1: the preconfigured group of the end-to-end protected ad hoc group it came on; null otherwise. */
+    val keyGroup: String? = null,
 ) {
     val forApplication get() = applicationId != null || extendedApplicationId != null
     /** Its place in the conversation (§9.2.1.2 3), 4)). */
@@ -132,6 +136,22 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         request.headers.add("Content-Type", type)
         return SipRequest(request.method, request.uri, request.headers, body)
     }
+
+    /**
+     * TS 24.282 §24.2.7.2: the SIP MESSAGE request for ad hoc group determination, built as §6.2.4.1 with the MCData ICSI
+     * (as the Linux client).
+     */
+    internal fun determinationMessage(parts: List<Part>): SipRequest {
+        val request = ua.newRequest("MESSAGE", config.psi, NameAddr(config.psi))
+        request.headers.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCDATA)}\";require;explicit")
+            .add("P-Preferred-Service", Icsi.MCDATA)
+        val (type, body) = Multipart.encode(parts)
+        request.headers.add("Content-Type", type)
+        return SipRequest(request.method, request.uri, request.headers, body)
+    }
+
+    /** The last ad hoc group determination's outcome (TS 24.282 §24.2.7.2), for the status. */
+    @Volatile var lastDetermination: AdhocDetermination? = null
 
     /**
      * Send a standalone SDS (§9.2.2.2.1) to an MCData user, or to a group when [group] is
@@ -226,11 +246,13 @@ class McdataService(private val client: McxClient) : ServiceHandler {
      * TS 24.282 §6.6.3.2 and §9.2.2.2.1 step 2c: with `protect_payload`, the DATA PAYLOAD of a one-to-one SDS protected
      * with a PCK (its I_MESSAGE sent with it as an application/mikey part, step 2c viii, unless an unexpired context
      * with the peer exists) and of a group SDS with the group's GMK; the DPPK-ID and the protected payload, null when
-     * unprotected (an SDS to a functional alias, whose recipient is not known yet, goes in the clear, as the Linux
-     * client). A required key that cannot be had stops the message: it is not sent in the clear.
+     * unprotected. An SDS to a functional alias, whose recipient is not known until the server's 300 names them, is
+     * protected for that user when it is sent again to them; the request to the alias carries its payload withheld
+     * ([McdataProtection.withheld]), never in the clear (the Linux client sends it in the clear). A required key that
+     * cannot be had stops the message: it is not sent in the clear.
      */
     private suspend fun protect(target: String, group: Boolean, toAlias: Boolean, parts: MutableList<Part>,
-                                payload: ByteArray): Pair<Long, ByteArray>? {
+                                payload: ByteArray): Pair<Long?, ByteArray>? {
         val protection = protection?.takeIf { it.protectsPayload } ?: return null
         return try {
             if (group) {
@@ -240,7 +262,10 @@ class McdataService(private val client: McxClient) : ServiceHandler {
                 val (key, message) = protection.pckFor(target)
                 if (message != null) parts += Part(McdataProtection.MIKEY, message.toByteArray())
                 key.csbId to protection.seal(payload, key)
-            } else null
+            } else {
+                event("SDS to functional alias $target: payload withheld until the server names the user (300)")
+                null to protection.withheld(payload)
+            }
         } catch (e: org.openmcx.client.security.KeyError) {
             throw SdsError("payload protection: ${e.message}")
         }
@@ -260,10 +285,13 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             when (MessageType.of(signalling.first().content)) {
                 MessageType.SDS_SIGNALLING_PAYLOAD -> {
                     val payload = parts.firstOrNull { it.mediaType == PAYLOAD } ?: run { tx.respond(400, "Bad Request"); return true }
-                    val opened = openPayload(parts, info, payload.content)
+                    // TS 24.282 §9.2.2.2.1 3A) a) iv) A) at the recipient (§24.1): the preconfigured group of the ad hoc
+                    // group, kept for what this client sends to it (a reply), and whose GMK the payload is under.
+                    val keyGroup = if (info.requestType == "ad-hoc-group-sds") protection?.adhocLearned(info.callingGroupId, info.preconfiguredGroup) else null
+                    val opened = openPayload(parts, info, payload.content, keyGroup)
                     if (opened.failure != null) { tx.respond(606, extra = opened.failure); return true }
                     received(info, SdsSignalling.decode(signalling.first().content), DataPayload.decode(opened.data!!),
-                        opened.dppkId, opened.authenticated)
+                        opened.dppkId, opened.authenticated, keyGroup = keyGroup)
                 }
                 MessageType.SDS_NOTIFICATION -> signalling.forEach { notification(info, SdsNotification.decode(it.content)) }
                 else -> { tx.respond(400, "Bad Request"); return true }
@@ -283,9 +311,11 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     /**
      * TS 24.282 §9.2.2.2.2 step 3 and §6.6.3.2: accept the PCK sent with the message, verify a signed DATA PAYLOAD
      * (bit 8, TS 33.180 §8.5.5) and decrypt a protected one (bit 7) end to end; a failure is answered 606, with warning
-     * 136 for a refused I_MESSAGE (as the Linux client).
+     * 136 for a refused I_MESSAGE (as the Linux client). [adhocKeyGroup]: the preconfigured group of the end-to-end
+     * protected ad hoc group the message came on (TS 24.282 §24.1, §24.2.2.1.2 step 6), whose GMK opens it; a payload in
+     * the clear on such a group is not delivered.
      */
-    internal suspend fun openPayload(parts: List<Part>, info: McdataInfo, payload: ByteArray): Opened {
+    internal suspend fun openPayload(parts: List<Part>, info: McdataInfo, payload: ByteArray, adhocKeyGroup: String? = null): Opened {
         val sender = info.callingUserId ?: ""
         val protection = protection
         for (part in parts.filter { it.mediaType == McdataProtection.MIKEY }) {
@@ -315,12 +345,17 @@ class McdataService(private val client: McxClient) : ServiceHandler {
             try {
                 protection ?: throw org.openmcx.client.security.KeyError("no key material for a protected payload")
                 dppk = protection.keyId(data)
-                data = protection.open(data, info.callingUserId, info.callingGroupId)
+                adhocKeyGroup?.let { runCatching { protection.adhocGmk(it) } }
+                data = protection.open(data, info.callingUserId, info.callingGroupId, adhocKeyGroup)
             } catch (e: Exception) {
                 protection?.failures?.incrementAndGet()
                 event("protected payload from $sender${info.callingGroupId?.let { " on $it" } ?: ""} undecryptable: ${e.message}")
                 return Opened(null, failure = emptyList())
             }
+        } else if (McdataAdhocSecurity.clearRefused(protection?.protectsPayload == true, adhocKeyGroup, false)) {
+            protection?.failures?.incrementAndGet()
+            event("payload in the clear from $sender on the end-to-end protected ad hoc group ${info.callingGroupId} ($adhocKeyGroup) not delivered")
+            return Opened(null, failure = emptyList())
         }
         return Opened(data, dppk, authenticated)
     }
@@ -332,7 +367,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
     }
 
     internal suspend fun received(info: McdataInfo, signalling: SdsSignalling, data: DataPayload, dppkId: Long? = null, authenticated: Boolean = false,
-                          plane: String = "signalling", inBand: (suspend (SdsNotification) -> Boolean)? = null) {
+                          plane: String = "signalling", inBand: (suspend (SdsNotification) -> Boolean)? = null, keyGroup: String? = null) {
         // A re-delivery after an UNDELIVERED report carries the same message ID: answer, but once.
         if (_inbox.value.any { it.messageId == signalling.messageId }) { event("duplicate SDS ${signalling.messageId}"); return }
         val sender = info.callingUserId ?: signalling.sender ?: "unknown"
@@ -344,7 +379,7 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         val message = ReceivedSds(signalling.messageId, signalling.conversationId, sender, info.callingGroupId,
             data.payloads, signalling.disposition, signalling.inReplyTo, senderAlias = info.functionalAlias, calledAlias = info.calledFunctionalAlias,
             dppkId = dppkId, authenticated = authenticated, plane = plane,
-            applicationId = signalling.applicationId, extendedApplicationId = signalling.extendedApplicationId)
+            applicationId = signalling.applicationId, extendedApplicationId = signalling.extendedApplicationId, keyGroup = keyGroup)
         message.inBand = inBand
         if (accept?.invoke(message) == false) { event("SDS ${message.messageId} from $sender not delivered"); return }
         // §9.2.1.2 3), 4): its place in the conversation.

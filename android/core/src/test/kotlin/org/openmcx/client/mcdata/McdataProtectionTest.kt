@@ -119,9 +119,18 @@ class McdataProtectionTest {
         val sealed = alice.sealFile(file, pck)
         assertEquals(McdataProtection.PROTECTED_FILE_TYPE, sealed[0].toInt() and 0xff)
         assertArrayEquals(file, bob.openFile(sealed, aliceId, null))
-        // A series missing its last message, or empty, is refused.
+        // TS 33.180 table 8.5.4.1-1 NOTE 2 defines no length field: the messages carry the file alone (60000 octets
+        // each, the shared core's chunk), so a series of the Linux client opens, and the Linux client opens ours.
         val first = 35 + (((sealed[33].toInt() and 0xff) shl 8) or (sealed[34].toInt() and 0xff))
-        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(0, first), aliceId, null) }.isFailure)
+        assertArrayEquals(file.copyOfRange(0, 60_000), bob.openFile(sealed.copyOfRange(0, first), aliceId, null))
+        val unix = System.currentTimeMillis() / 1000
+        val linux = Mikey.sealPayload(McdataProtection.PROTECTED_FILE_TYPE, unix, 7, 0, pck.key, pck.csbId, file.copyOfRange(0, 1000), profile) +
+            Mikey.sealPayload(McdataProtection.PROTECTED_FILE_TYPE, unix, 7, 1, pck.key, pck.csbId, file.copyOfRange(1000, 1500), profile)
+        assertArrayEquals(file.copyOfRange(0, 1500), bob.openFile(linux, aliceId, null))
+        // Out of order, or empty, is refused.
+        val swapped = linux.copyOfRange(linux.size - (35 + 500 + 16), linux.size) + linux.copyOfRange(0, linux.size - (35 + 500 + 16))
+        assertTrue(runCatching { bob.openFile(swapped, aliceId, null) }.isFailure)
+        assertTrue(runCatching { bob.openFile(ByteArray(0), aliceId, null) }.isFailure)
         assertArrayEquals(ByteArray(0), bob.openFile(alice.sealFile(ByteArray(0), pck), aliceId, null))
     }
 

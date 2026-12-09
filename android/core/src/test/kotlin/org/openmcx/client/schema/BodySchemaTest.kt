@@ -89,6 +89,8 @@ class BodySchemaTest {
         McdataInfo(storeAllPrivate = true, storeAllGroup = false, storeSpecificPrivate = "enable", storeSpecificGroup = "disable"),
         McdataInfo(requestType = "ad-hoc-group-sds", participantCriteria = "a,b"),
         McdataInfo(adhocAlert = true, adhocAlertReceived = false, adhocInformation = "a < b", adhocAlertGroup = true),
+        // TS 24.282 clause 24.1, annex D.1 <anyExt>: the end-to-end security of an ad hoc group.
+        McdataInfo(requestType = "adhoc-group-sds-session", endToEndSecurity = true, preconfiguredGroup = group),
     )
 
     @Test fun mcdataInfo() {

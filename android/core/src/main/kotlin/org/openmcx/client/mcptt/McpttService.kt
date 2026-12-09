@@ -335,7 +335,7 @@ class McpttService(
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
 
     // TS 33.180 clause 8.4: the GMK of a group also protects MCData payloads for its MC group IDs (as the Linux client).
-    init { client.mcpttGroupKeys = groupKeys }
+    init { client.mcpttGroupKeys = groupKeys; client.mcpttGroupKeyFetch = { group -> adhocGroupKey(group) } }
     private val keySubscriptions = GroupKeySubscriptions()
 
     /** The group whose GMK keys a call on [group] (TS 24.380 §13.3.3, TS 33.180 §7.3.11, §7.3.12). */
@@ -359,7 +359,9 @@ class McpttService(
         val token = client.tokens?.accessToken ?: return
         val gms = config.gmsSubscriptionPsi ?: run { event("group key subscription: no GMS-URI configured"); return }
         // §17.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
-        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups)) subscribeGroupKey(gms, group, token)
+        // TS 24.282 §24.1: and those of MCData ad hoc groups, whose payloads they protect (`mcdata.adhoc_security_groups`).
+        val mcdataAdhoc = client.config.mcdata?.takeIf { it.protectPayload }?.adhocSecurityGroups.orEmpty()
+        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups + mcdataAdhoc)) subscribeGroupKey(gms, group, token)
         config.groups.flatMap { client.groupDocuments[it]?.regroupedInto.orEmpty() }.distinct().forEach { obtainGroupKey(it) }
     }
 

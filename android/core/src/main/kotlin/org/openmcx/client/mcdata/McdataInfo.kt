@@ -71,6 +71,14 @@ data class McdataInfo(
     val adhocAlertReceived: Boolean? = null,
     val adhocInformation: String? = null,
     val adhocAlertGroup: Boolean? = null,
+    /**
+     * In `<anyExt>` (annex D.1), the end-to-end security of an ad hoc group (§24.1): <end-to-end-security> "true", the
+     * originator's request for it (§24.2.2.1.1 steps 5 e) ii) C), 6 e) ii) C), 7 c) iii)), and the preconfigured group whose
+     * security related information protects it, written <preconfigured-group-id> (the annex D.1 element; the procedures,
+     * §9.2.2.2.1 3A) a) iv) A) and §24.2.7.2, name it <preconfigured-group>, also read).
+     */
+    val endToEndSecurity: Boolean? = null,
+    val preconfiguredGroup: String? = null,
 ) {
     fun encode(): String = Xml.document("mcdatainfo", NAMESPACE) {
         element("mcdata-Params") {
@@ -89,7 +97,7 @@ data class McdataInfo(
                 calledFunctionalAlias != null || preEstablishedSession != null || communicationState != null ||
                 storeAllPrivate != null || storeAllGroup != null || storeSpecificPrivate != null ||
                 storeSpecificGroup != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null ||
-                adhocInformation != null || adhocAlertGroup != null) element("anyExt") {
+                adhocInformation != null || adhocAlertGroup != null || endToEndSecurity != null || preconfiguredGroup != null) element("anyExt") {
                 leaf("emergency-ind", emergency?.toString())
                 leaf("imminentperil-ind", imminentPeril?.toString())
                 leaf("alert-ind-rcvd", alertReceived?.toString())
@@ -108,6 +116,8 @@ data class McdataInfo(
                 leaf("adhoc-additional-information", adhocInformation)
                 leaf("adhoc-alert-ind", adhocAlert?.toString())
                 leaf("adhoc-alert-ind-rcvd", adhocAlertReceived?.toString())
+                leaf("end-to-end-security", endToEndSecurity?.toString())
+                leaf("preconfigured-group-id", preconfiguredGroup)
                 leaf("store-all-private-comms-in-msgstore", storeAllPrivate?.toString())
                 leaf("store-all-group-comms-in-msgstore", storeAllGroup?.toString())
                 leaf("store-specific-private-comms-in-msgstore", storeSpecificPrivate)
@@ -170,6 +180,8 @@ data class McdataInfo(
                 adhocAlertReceived = flag("adhoc-alert-ind-rcvd"),
                 adhocInformation = ext("adhoc-additional-information"),
                 adhocAlertGroup = flag("adhoc-grp-emg-alert-grp-ind"),
+                endToEndSecurity = flag("end-to-end-security"),
+                preconfiguredGroup = (ext("preconfigured-group-id") ?: ext("preconfigured-group"))?.ifEmpty { null },
             )
         }
     }

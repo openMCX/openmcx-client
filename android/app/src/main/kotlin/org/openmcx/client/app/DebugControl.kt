@@ -686,6 +686,11 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("enabled", p.protectsPayload).put("authenticate_payload", p.authenticates)
             .put("pck_contexts", p.pckContexts).put("sealed", p.sealed.get()).put("opened", p.opened.get())
             .put("signed", p.signed.get()).put("verified", p.verified.get()).put("failures", p.failures.get())
+            // TS 24.282 §24.1: each ad hoc group's preconfigured group, and the GMK-ID held of each such group (null: none yet).
+            .put("adhoc_security", JSONObject(p.adhocSecurity.mapValues { it.value ?: JSONObject.NULL }))
+            .put("adhoc_key_ids", JSONObject(p.adhocKeyIds.mapValues { it.value ?: JSONObject.NULL }))
+            .put("adhoc_determined", Engine.mcdata?.lastDetermination?.let { d -> JSONObject().put("status", d.status)
+                .put("group", d.group).put("preconfigured_group", d.preconfiguredGroup).put("criteria", d.criteria) } ?: JSONObject.NULL)
     }
 
     /** Open a flow to the SIP core with the provisioned TLS identity and send one unauthenticated REGISTER. */
@@ -1018,6 +1023,7 @@ class DebugControl(private val context: Context) {
         .put("state", c.state).put("status", c.status).put("warning", c.warning).put("error", c.error)
         .put("emergency", c.emergency).put("imminent_peril", c.imminentPeril).put("message_id", c.messageId?.toString())
         .put("adhoc", c.adhoc).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
+        .put("key_group", c.securityGroup).put("dppk_id", c.keyId ?: JSONObject.NULL)
         .put("conversation_id", c.conversationId.toString()).put("security", c.security).put("release", c.release)
         .put("file", c.fileName).put("size", c.fileSize).put("sha256", c.sha256).put("path", c.filePath)
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
@@ -1315,7 +1321,7 @@ class DebugControl(private val context: Context) {
                     .put("sender_alias", m.senderAlias).put("called_alias", m.calledAlias)
                     .put("disposition", m.disposition?.name).put("displayed", m.displayed).put("notified", m.notified?.name)
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
-                    .put("plane", m.plane).put("length", m.text.length)
+                    .put("key_group", m.keyGroup).put("plane", m.plane).put("length", m.text.length)
                     .put("application_id", m.applicationId).put("extended_application_id", m.extendedApplicationId?.data)
                     .put("in_reply_to", m.inReplyTo?.toString())
                     .put("thread", m.thread?.let { JSONObject().put("new_conversation", it.newConversation).put("first", it.first.toString())
@@ -1335,7 +1341,7 @@ class DebugControl(private val context: Context) {
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
                     .put("text", m.text).put("status", m.status).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("plane", m.plane)
-                    .put("notifications", JSONObject(m.notifications.mapValues { it.value.name }))
+                    .put("key_group", m.keyGroup).put("notifications", JSONObject(m.notifications.mapValues { it.value.name }))
             } ?: emptyList<JSONObject>()))
     }
 
