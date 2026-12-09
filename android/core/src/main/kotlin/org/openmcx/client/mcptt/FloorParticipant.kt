@@ -155,16 +155,18 @@ class FloorParticipant(
     /**
      * The user pressed PTT; with [preemptive], to pre-empt whoever talks (a request with pre-emptive floor priority: the
      * negotiated "mc_priority", which every request carries): the Floor Taken of another then leaves it pending
-     * (§6.2.4.4.11 7.).
+     * (§6.2.4.4.11 7.). False when no Floor Request is sent: only 'U: has no permission' sends one (§6.2.4.3.4); with
+     * the permission, a request pending or queued there is nothing to request.
      */
-    suspend fun request(preemptive: Boolean = false) = lock.withLock {
-        if (_state.value != FloorState.NO_PERMISSION) return@withLock
+    suspend fun request(preemptive: Boolean = false): Boolean = lock.withLock {
+        if (_state.value != FloorState.NO_PERMISSION) return@withLock false
         this.preemptive = preemptive
         _state.value = FloorState.PENDING_REQUEST
         retransmit(FloorMessage.request(serverSsrc, priority, indicator()), t101Ms, c101) {
             // T101 expired C101 times (§6.2.4.4.4).
             if (_state.value == FloorState.PENDING_REQUEST) { _state.value = FloorState.NO_PERMISSION; listener.requestFailed() }
         }
+        true
     }
 
     /** The user released PTT (or cancelled a pending request, or left the queue). */

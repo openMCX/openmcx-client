@@ -356,7 +356,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
      * session identity (§4.1.2.2); a Disconnect instead is a refusal (§9.2.2.3.4).
      */
     internal suspend fun originate(c: Call, targets: List<String>, info: McpttInfo, offered: LocalMedia, entryHeaders: List<Pair<String, String>>,
-                                   resourcePriority: String?): McpcMessage {
+                                   resourcePriority: String?, accepted: (() -> Unit)? = null): McpcMessage {
         val d = dialog ?: throw CallError("no pre-established session")
         val session = uri ?: throw CallError("no pre-established session")
         val entryBody = svc.client.protection.mcpttBodies(listOf(
@@ -372,7 +372,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val (type, body) = Multipart.encode(listOf(Part(ResourceLists.CONTENT_TYPE, list.toByteArray(), listOf("Content-ID" to "<$contentId>"))))
         request.headers.add("Content-Type", type)
         event("call ${c.id}: REFER to ${targets.joinToString()} (${info.sessionType})")
-        val (connect, response) = refer(c, SipRequest("REFER", request.uri, request.headers, body))
+        val (connect, response) = refer(c, SipRequest("REFER", request.uri, request.headers, body), accepted)
         // TS 24.379 §11.1.8.2.3 2) b): the target's dialog, when the answer to a call announcing a transfer names it. Over
         // the session the client gets no 200 (OK) of the target's: only a <replaces-header-value> in the REFER's 2xx
         // counts; without one the announced transfer goes on by 2) d).
@@ -443,8 +443,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     /**
      * The REFER of a call over the session, [request]; its 2xx: 'U: Pre-established session in use' (TS 24.380
      * §9.2.2.3.5) and the Connect that follows (§4.1.2.2), returned with the 2xx; a refusal or no Connect: a CallError.
+     * [accepted]: told of the 2xx, before the Connect is awaited.
      */
-    private suspend fun refer(c: Call, request: SipRequest): Pair<McpcMessage, SipResponse> {
+    private suspend fun refer(c: Call, request: SipRequest, accepted: (() -> Unit)? = null): Pair<McpcMessage, SipResponse> {
         val d = dialog ?: throw CallError("no pre-established session")
         val waiting = CompletableDeferred<McpcMessage?>()
         mutex.withLock {
@@ -467,6 +468,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             throw CallError("REFER: ${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " (${it})" } ?: ""), response.status)
         }
         control.referAccepted()
+        accepted?.invoke()
         // TS 24.379 §11.1.6.2.2.3 step 1 b: an ambient listening call's release capability.
         if (c.ambientType != null) c.mayRelease = PrivateServiceRules.ambientReleaseAllowed(response.headers.values("Feature-Caps"))
         publish()

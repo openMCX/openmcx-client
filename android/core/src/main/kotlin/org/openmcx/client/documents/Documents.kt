@@ -54,6 +54,14 @@ data class UserProfile(
      */
     val locationRules: ProfileRules = ProfileRules(),
     val locationRulesError: String? = null,
+    /**
+     * TS 24.484 §8.3.2.3: the <entry> of <MCPTTGroupInitiation> of <EmergencyCall> of <MCPTT-group-call>, of the
+     * <ImminentPerilCall> of <MCPTT-group-call>, and of <MCPTTPrivateRecipient> of <EmergencyCall> of <PrivateCall>
+     * (TS 24.379 §6.2.8.1.8, §6.2.8.3.1.1); null when the profile has none.
+     */
+    val emergencyGroupEntry: ProfileEntry? = null,
+    val imminentGroupEntry: ProfileEntry? = null,
+    val emergencyPrivateEntry: ProfileEntry? = null,
 ) {
     fun allows(action: String) = action in actions
 
@@ -90,10 +98,21 @@ data class UserProfile(
                     ?.text()?.trim()?.toIntOrNull(),
                 emergencyAlertEntry = common.flatMap { it.kids("MCPTT-group-call") }.flatMap { it.kids("EmergencyAlert") }
                     .flatMap { it.kids("entry") }.firstOrNull()?.let { it.getAttribute("entry-info").trim() to it.uriEntry() },
+                emergencyGroupEntry = entryAt(common, "MCPTT-group-call", "EmergencyCall", "MCPTTGroupInitiation"),
+                imminentGroupEntry = entryAt(common, "MCPTT-group-call", "ImminentPerilCall", "MCPTTGroupInitiation"),
+                emergencyPrivateEntry = entryAt(common, "PrivateCall", "EmergencyCall", "MCPTTPrivateRecipient"),
             ).let { profile ->
                 runCatching { ProfileRules.parse(text) }
                     .fold({ profile.copy(locationRules = it) }, { profile.copy(locationRulesError = it.message) })
             }
+        }
+
+        /** The first <entry> of the element at [path] under [from] (EntryType: "entry-info" and <uri-entry>). */
+        private fun entryAt(from: List<Element>, vararg path: String): ProfileEntry? {
+            var level = from
+            for (name in path) level = level.flatMap { it.kids(name) }
+            return level.flatMap { it.kids("entry") }.firstOrNull()
+                ?.let { ProfileEntry(it.getAttribute("entry-info").trim(), listOfNotNull(it.uriEntry())) }
         }
 
         /**
@@ -116,6 +135,9 @@ data class UserProfile(
         }
     }
 }
+
+/** An <entry> of the user profile (TS 24.484 §8.3.2.3 EntryType): its "entry-info" and <uri-entry> values. */
+data class ProfileEntry(val entryInfo: String, val uris: List<String> = emptyList())
 
 /**
  * A group document (TS 24.481 §7.2), the parts this client uses. Phase 2: [type] "chat" for a chat group
