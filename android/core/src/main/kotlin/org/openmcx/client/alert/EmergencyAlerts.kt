@@ -51,6 +51,9 @@ typealias GroupPriorityState = org.openmcx.client.mcptt.GroupPriorityState
 /** This user's ad hoc group emergency alert: the group identity the server gave it, and its criteria. */
 data class OwnAdhocAlert(val group: String, val criteria: String)
 
+/** The <req-type> (TS 24.281 §12.1A.1.4) and <resp-type> (§12.1A.1.5) of an ad hoc group emergency alert's criteria modification. */
+internal const val ADHOC_CRITERIA_MODIFICATION = "ad-hoc-emergency-alert-participant-criteria-modification"
+
 /** The server's notice that this user entered or left an emergency alert area or a group's geographic area. */
 data class AreaNotice(val service: LocationService, val alertArea: Boolean, val entered: Boolean, val group: String?,
                       val alerted: String? = null, val at: Long = System.currentTimeMillis(),
@@ -208,7 +211,8 @@ class EmergencyAlerts(
         LocationService.MCVIDEO -> McvideoInfo.parse(text).let {
             Fields(it.requestUri, it.callingUserId, it.callingGroupId, it.clientId, adhocAlert = it.adhocAlert,
                 originatedBy = it.originatedBy, adhocAlertReceived = it.adhocAlertReceived, criteria = it.participantCriteria,
-                alertArea = it.emergencyAlertArea, groupArea = it.groupGeoArea, associatedGroup = it.associatedGroupId)
+                alertArea = it.emergencyAlertArea, groupArea = it.groupGeoArea, associatedGroup = it.associatedGroupId,
+                reqType = it.respType)
         }
     }
 
@@ -507,7 +511,7 @@ class EmergencyAlerts(
         val own = _adhoc.value ?: throw AlertError("no ad hoc alert to modify")
         if (locationMissing(location)) throw AlertError("an ad hoc emergency alert needs this phone's location")
         val response = message(Fields(requestUri = own.group, clientId = client.config.clientId, adhocAlert = true, criteria = criteria,
-            reqType = "ad-hoc-emergency-alert-participant-criteria-modification"), location, adhocNeedsLocation || location != null)
+            reqType = ADHOC_CRITERIA_MODIFICATION), location, adhocNeedsLocation || location != null)
         if (!response.isSuccess) throw failure("ad hoc alert ${own.group} modification", response)
         if (service != LocationService.MCDATA) _adhoc.value = OwnAdhocAlert(own.group, criteria)
         event("ad hoc alert ${own.group} criteria now $criteria: ${response.status}")
@@ -600,12 +604,16 @@ class EmergencyAlerts(
         // §12.1.1.3 steps 3 to 6: a notification of a group's emergency or imminent peril state, without an alert (an
         // imminent peril group call, another user in the emergency group call, or the state's cancellation).
         val callNotice = groupAlerts && (info.emergency != null || info.imminentPeril != null) && (info.callingGroup ?: info.requestUri) != null
-        // TS 24.282 §16.2A.1.5: the response to a criteria modification has <adhoc-alert-ind-rcvd> without <adhoc-alert-ind>.
-        val adhoc = info.adhocAlert != null || (service == LocationService.MCDATA && info.adhocAlertReceived == true)
+        // TS 24.282 §16.2A.1.5: the response to a criteria modification has <adhoc-alert-ind-rcvd> without <adhoc-alert-ind>;
+        // TS 24.281 §12.1A.1.5 (MCVideo): the same, with <resp-type> "ad-hoc-emergency-alert-participant-criteria-modification".
+        val criteriaResponse = info.adhocAlert == null && info.adhocAlertReceived == true &&
+            (service == LocationService.MCDATA || (service == LocationService.MCVIDEO && info.reqType == ADHOC_CRITERIA_MODIFICATION))
+        val adhoc = info.adhocAlert != null || criteriaResponse
         if (!group && !callNotice && !adhoc && info.alertArea == null && info.groupArea == null) return false
         val location = parts.firstOrNull { it.mediaType == service.mime }?.let { runCatching { EmergencyLocation.parse(it.text) }.getOrNull() }
-        // TS 24.281 §12.1A.1.2: an MCVideo receipt for another client of the user is refused, as the Linux client.
-        if (service == LocationService.MCVIDEO && info.adhocAlertReceived == true && info.clientId != null && info.clientId != client.config.clientId) {
+        // TS 24.281 §12.1A.1.2: an MCVideo receipt for another client of the user is refused, as the Linux client
+        // (§12.1A.1.5 makes no such check of the response to a criteria modification: answered 200 (OK), step 3).
+        if (service == LocationService.MCVIDEO && !criteriaResponse && info.adhocAlertReceived == true && info.clientId != null && info.clientId != client.config.clientId) {
             event("ad hoc alert receipt for client ${info.clientId} refused")
             tx.respond(403)
             return true
@@ -691,6 +699,15 @@ class EmergencyAlerts(
     private fun adhoc(info: Fields, location: EmergencyLocation?) {
         val on = info.adhocAlert ?: true
         val group = info.callingGroup ?: info.requestUri
+        if (service == LocationService.MCVIDEO && info.adhocAlert == null && info.adhocAlertReceived == true) {
+            // TS 24.281 §12.1A.1.5: the response to this user's criteria modification: the ad hoc group identity and the
+            // criteria stored (step 1) and shown (step 2); the 200 (OK) is sent ([handle], step 3).
+            val own = _adhoc.value
+            val stored = group ?: own?.group
+            if (stored != null) _adhoc.value = OwnAdhocAlert(stored, info.criteria ?: own?.criteria ?: "")
+            event("own ad hoc alert $stored: criteria now ${info.criteria} (§12.1A.1.5)")
+            return
+        }
         if (info.adhocAlertReceived == true) {
             // §12.1A.1.2: the receipt "with an <mcptt-client-id> matching the MCPTT client ID included in the sent SIP
             // MESSAGE request"; one for another client of the user is not this client's.

@@ -605,6 +605,8 @@ class DebugControl(private val context: Context) {
         // TS 24.581 §6.2.4.9.3 and §6.2.5.5.3: the queue position while queued; stop receiving the current transmission.
         "video-queue-position" -> JSONObject().put("sent", mcvideo().queuePosition()).put("position", mcvideo().active?.media?.control?.queuePosition)
         "video-reception-end" -> JSONObject().put("sent", mcvideo().endReception())
+        // TS 24.581 §6.2.5.3.3: the user asks to receive the current transmission (false: nothing to receive).
+        "video-receive" -> mcvideo().receive()
         "video-profile" -> JSONObject().put("priority", mcvideo().configuredPriority)
             .put("private_call_kms", JSONObject(mcvideo().readProfile()?.privateCallKms ?: emptyMap<String, String>()))
         "video-transmit" -> videoTransmit(args.getOrNull(0)?.toDouble() ?: 5.0)
@@ -631,6 +633,9 @@ class DebugControl(private val context: Context) {
             .put("sending", Engine.video?.sending).put("device_orientation", Engine.video?.deviceOrientation)
             .put("remote_size", Engine.video?.remoteSize?.value?.let { "${it.width}x${it.height}" })
             .put("error", Engine.video?.lastError).put("history", JSONArray(mcvideo().history.map(::videoJson)))
+            // TS 24.281 §22.2.7.1 1): the ad hoc group call redirections the user was told of.
+            .put("adhoc_redirections", JSONArray(mcvideo().redirections.value.map { r -> JSONObject().put("group", r.group)
+                .put("partner", r.partner).put("primary", r.primary).put("in_call", r.inCall) }))
         "video-hashes" -> (mcvideo().active ?: mcvideo().history.lastOrNull())?.media?.stats?.let {
             JSONObject().put("sent", JSONObject(it.sent.toMap())).put("received", JSONObject(it.received.toMap()))
         } ?: JSONObject()

@@ -311,7 +311,7 @@ object Engine {
             McdataExtras.start(c, scope, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy))
         }
         config.mcvideo?.let {
-            val devices = AndroidVideo(context.applicationContext).also { v -> video = v }
+            val devices = AndroidVideo(context.applicationContext, testPattern = BuildConfig.DEBUG).also { v -> video = v }
             val service = McvideoService(c, devices, MediaCodecAmrWb, audio)
             val settings = prefs ?: context.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p -> prefs = p }
             if (settings.getBoolean(RING_FIRST, false)) service.answerMode = "manual"

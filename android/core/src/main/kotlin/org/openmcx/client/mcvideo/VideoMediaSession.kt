@@ -113,6 +113,11 @@ class VideoMediaSession(
     @Volatile var protection: CallProtection? = null
     /** The call's transmission events (the UI and the service). */
     var events: TransmissionListener? = null
+    /**
+     * The Transmission Indicator of the call's requests (TS 24.581 §6.2.4.3.2 step 2b, §6.2.5.3.3 step 1b): the call's
+     * type when each request is made ([TxIndicator.of]). Set before [start].
+     */
+    @Volatile var indicator: () -> Int = { 0 }
     /** This user's MCVideo ID, which names its transmission (TS 24.581 §9.2.21). Set before [start]. */
     @Volatile var ownUser: String? = null
     /** The decoder of received video, from the first key picture on (the app shows its output). */
@@ -148,7 +153,7 @@ class VideoMediaSession(
         videoPt = ownVideoPayloadType
         control = TransmissionParticipant(scope, remote.controlSsrc ?: 0, ::sendControl, this, priority,
             timers = timers, receptionPriority = receptionPriority,
-            ownUser = ownUser, ownAudioSsrc = local.audioSsrc, ownVideoSsrc = local.videoSsrc)
+            ownUser = ownUser, ownAudioSsrc = local.audioSsrc, ownVideoSsrc = local.videoSsrc, indicator = { indicator() })
         jobs += scope.launch(Dispatchers.IO) { receiveVideo() }
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         jobs += scope.launch(Dispatchers.IO) {
@@ -305,7 +310,9 @@ class VideoMediaSession(
         val videoTarget = InetSocketAddress(r.address, r.videoPort)
         var origin: Long? = null
         var lastOffset = -1L
-        val cam = video.capture(format) { picture ->
+        // A camera that cannot start (none on the device, or taken) does not end the transmission: the permission is held
+        // and its audio sent all the same (TS 24.581 §6.2.4.4.6: the user may send media once granted), the failure said.
+        val cam = try { video.capture(format) { picture ->
             // RTP time from the pictures' own capture times (90 kHz), strictly increasing: each picture its own timestamp.
             val first = origin ?: picture.presentationUs.also { origin = it }
             val offset = maxOf((picture.presentationUs - first) * 90 / 1000, lastOffset + 1)
@@ -325,14 +332,18 @@ class VideoMediaSession(
             }
             stats.record(stats.sent, sendingVideoSsrc, timestamp, picture.nals)
             stats.picturesSent.incrementAndGet()
+        } } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            onEvent("camera failed: ${e.message ?: e.javaClass.simpleName}; audio only")
+            null
         }
         capture = cam
-        cam.requestKeyFrame()
+        cam?.requestKeyFrame()
         onEvent("transmitting: audio ssrc %08x, video ssrc %08x".format(audioSsrc, videoSsrc))
         if (!r.transmissionControl) {
             // Two-way video: nobody holds the transmission, so the server relays no audio (TS 24.281 §10.2
             // without transmission control); the camera runs until the call ends.
-            try { kotlinx.coroutines.awaitCancellation() } finally { cam.close(); capture = null }
+            try { kotlinx.coroutines.awaitCancellation() } finally { cam?.close(); capture = null }
         }
         val source = audio.source()
         // TS 26.179 §4.1.3: the configured mode within the peer's mode-set.
@@ -359,7 +370,7 @@ class VideoMediaSession(
             }
         } finally {
             source.close(); encoder.close()
-            cam.close(); capture = null
+            cam?.close(); capture = null
             // The next transmission goes on from here (a second after this one's last picture): RTP time keeps increasing
             // for the SSRC (RFC 3550 section 5.1), so a receiver does not see the next transmission start in the past.
             videoTsBase = (videoTsBase + maxOf(lastOffset, 0L) + 90_000) and 0xffffffffL

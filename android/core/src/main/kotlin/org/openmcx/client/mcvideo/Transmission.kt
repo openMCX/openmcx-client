@@ -58,6 +58,26 @@ object TxField {
     const val VIDEO_SSRC = 23
 }
 
+/**
+ * The Transmission Indicator field's bits (TS 24.581 §9.2.3.11, table 9.2.3.11-2): A normal call, B broadcast group
+ * call, C system call, D emergency call, E imminent peril call.
+ */
+object TxIndicator {
+    const val NORMAL = 0x8000
+    const val BROADCAST = 0x4000
+    const val SYSTEM = 0x2000
+    const val EMERGENCY = 0x1000
+    const val IMMINENT_PERIL = 0x0800
+
+    /**
+     * §6.2.4.3.2 step 2b and §6.2.5.3.3 step 1b: the indicator a Transmission Request or Receive Media Request of a
+     * broadcast group call, emergency call or imminent peril call carries ("indicating the relevant call types"), from the
+     * call's [priority] (`normal`, `emergency` or `imminent`) and [broadcast]; 0 (no field) for any other call.
+     */
+    fun of(priority: String, broadcast: Boolean = false): Int =
+        (if (broadcast) BROADCAST else 0) or when (priority) { "emergency" -> EMERGENCY; "imminent" -> IMMINENT_PERIL; else -> 0 }
+}
+
 /** One transmission control message (TS 24.581 §9.2): an RTCP APP packet. */
 data class TransmissionMessage(
     val type: TxType,
@@ -145,9 +165,15 @@ data class TransmissionMessage(
         /** An SSRC field: four octets of SSRC and two spare (§9.2.3.15, §9.2.3.24). */
         fun ssrcValue(ssrc: Long) = byteArrayOf((ssrc shr 24).toByte(), (ssrc shr 16).toByte(), (ssrc shr 8).toByte(), ssrc.toByte(), 0, 0)
 
-        /** Transmission Request (§9.2.4), optionally with a priority. */
-        fun request(ssrc: Long, priority: Int? = null) =
-            TransmissionMessage(TxType.REQUEST, ssrc, fields = listOfNotNull(priority?.let { TxField.PRIORITY to byteArrayOf(it.toByte(), 0) }))
+        /**
+         * Transmission Request (§9.2.4), optionally with a priority (§6.2.4.3.2 step 2a) and the Transmission Indicator
+         * [indicator] of a broadcast, emergency or imminent peril call (step 2b, [TxIndicator]; 0 leaves it out).
+         */
+        fun request(ssrc: Long, priority: Int? = null, indicator: Int = 0) =
+            TransmissionMessage(TxType.REQUEST, ssrc, fields = listOfNotNull(priority?.let { TxField.PRIORITY to byteArrayOf(it.toByte(), 0) },
+                indicatorField(indicator)))
+
+        private fun indicatorField(indicator: Int) = indicator.takeIf { it != 0 }?.let { TxField.INDICATOR to u16(it) }
 
         fun release(ssrc: Long) = TransmissionMessage(TxType.RELEASE, ssrc)
 
@@ -160,10 +186,11 @@ data class TransmissionMessage(
 
         /**
          * Receive Media Request (§9.2.14): accept a notified transmission; with a Reception Priority field (§9.2.3.19,
-         * the priority then a spare octet, as the Transmission Priority) when [receptionPriority] is given.
+         * the priority then a spare octet, as the Transmission Priority) when [receptionPriority] is given (§6.2.5.3.3 step
+         * 1a), and with the Transmission Indicator [indicator] of a broadcast, emergency or imminent peril call (step 1b).
          */
-        fun receiveMedia(ssrc: Long, receptionPriority: Int? = null) = TransmissionMessage(TxType.RECEIVE_MEDIA_REQUEST, ssrc,
-            fields = listOfNotNull(receptionPriority?.let { TxField.RECEPTION_PRIORITY to byteArrayOf(it.toByte(), 0) }))
+        fun receiveMedia(ssrc: Long, receptionPriority: Int? = null, indicator: Int = 0) = TransmissionMessage(TxType.RECEIVE_MEDIA_REQUEST, ssrc,
+            fields = listOfNotNull(receptionPriority?.let { TxField.RECEPTION_PRIORITY to byteArrayOf(it.toByte(), 0) }, indicatorField(indicator)))
 
         /**
          * Media reception end request or response (§9.2.26, §9.2.27) naming the stream received: the User ID of the

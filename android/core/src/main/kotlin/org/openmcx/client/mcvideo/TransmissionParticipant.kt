@@ -104,6 +104,12 @@ class TransmissionParticipant(
     private val ownUser: String? = null,
     private val ownAudioSsrc: Long? = null,
     private val ownVideoSsrc: Long? = null,
+    /**
+     * The Transmission Indicator of our Transmission Requests and Receive Media Requests (§6.2.4.3.2 step 2b, §6.2.5.3.3
+     * step 1b, [TxIndicator.of]): read when each request is made, since the call's type changes during the call (an
+     * upgrade to an emergency call, its cancellation); 0 leaves the field out.
+     */
+    private val indicator: () -> Int = { 0 },
 ) {
     private val lock = Mutex()
     private val _state = MutableStateFlow(TxState.START_STOP)
@@ -139,7 +145,7 @@ class TransmissionParticipant(
     /** The timeouts so far, oldest first (the counters' upper limits reached). */
     val timeouts: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
 
-    private fun requestMessage() = TransmissionMessage.request(serverSsrc, priority)
+    private fun requestMessage() = TransmissionMessage.request(serverSsrc, priority, indicator())
 
     /**
      * The call is established. With [implicit], this client asked for the transmission in the SDP (a push's sender, a
@@ -253,10 +259,26 @@ class TransmissionParticipant(
         }
     }
 
+    /**
+     * §6.2.5.3.3: the user asks to receive the current transmission ("Click video receive button" in 'U: reception
+     * controller'), e.g. again after the server ended its reception (§6.2.5.5.5): Receive Media Request with the Reception
+     * Priority and Transmission Indicator of the call (steps 1a, 1b), T103 and C103. True when it was asked for, or when the
+     * reception is already being asked for or held (the automatic acceptance did it); false when there is no transmission
+     * to receive or its reception is being released.
+     */
+    suspend fun requestToReceive(): Boolean = lock.withLock {
+        if (_state.value == TxState.START_STOP || transmitter == null) return@withLock false
+        when (_reception.value) {
+            RxState.PENDING_REQUEST, RxState.HAS_PERMISSION -> true
+            RxState.PENDING_RELEASE -> false
+            RxState.IDLE, RxState.TERMINATED -> { requestReception(); true }
+        }
+    }
+
     /** §6.2.5.3.3: accept the notified transmission: Receive Media Request, T103 started with C103 at 1. */
     private suspend fun requestReception() {
         _reception.value = RxState.PENDING_REQUEST
-        runReception(TransmissionMessage.receiveMedia(serverSsrc, receptionPriority), timers.t103Ms, timers.c103) {
+        runReception(TransmissionMessage.receiveMedia(serverSsrc, receptionPriority, indicator()), timers.t103Ms, timers.c103) {
             // §6.2.5.4.4: T103 expired N times: 'terminated'.
             if (_reception.value == RxState.PENDING_REQUEST) {
                 _reception.value = RxState.TERMINATED

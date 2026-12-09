@@ -76,6 +76,32 @@ class McvideoCallsTest {
         assertEquals(200, lab.core.answer().status)
     }
 
+    /**
+     * §9.2.1.2.1.2 7) b), 8) a) and §22.2.2.1.2 10) b): with the service setting manual, a group or ad hoc group call with
+     * Answer-Mode "Auto" is answered automatically (this client allows it), one with "Manual" rings; a private call with
+     * "Auto" rings by the setting (§10.2.2.2.2).
+     */
+    @Test fun groupAnswerModeDecides() {
+        val lab = lab()
+        lab.video.answerMode = "manual"
+        for ((n, type) in listOf("prearranged", "adhoc").withIndex()) {
+            lab.invite("auto$n", info(type), listOf("Answer-Mode" to "Auto"))
+            assertEquals(type, 200, lab.core.answer().status)
+            lab.waitFor("established") { lab.video.active?.state == "established" }
+            runBlocking { lab.video.hangup() }
+            lab.waitFor("released") { lab.video.active == null }
+        }
+        lab.core.answers.clear()
+        lab.invite("manual-group", info("prearranged"), listOf("Answer-Mode" to "Manual"))
+        assertEquals(180, lab.core.answer().status)
+        lab.waitFor("ringing") { lab.video.reject() }
+        assertEquals(480, lab.core.answer().status)
+        lab.waitFor("released") { lab.video.active == null }
+        lab.invite("auto-private", info("private"), listOf("Answer-Mode" to "Auto"))
+        assertEquals(180, lab.core.answer().status)
+        lab.stop()
+    }
+
     private fun refused(action: String, lab: McvideoLab, block: suspend () -> Unit) = runBlocking {
         val error = runCatching { block() }.exceptionOrNull()
         assertEquals(action, (error as? McvideoAuthorisation.NotAuthorised)?.action ?: "$error")

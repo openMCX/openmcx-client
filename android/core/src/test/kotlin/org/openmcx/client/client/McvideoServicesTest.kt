@@ -128,6 +128,42 @@ class McvideoServicesTest {
     }
 
     /**
+     * §9.2.1.2.1.1 and §9.2.2.2.1.1 (the first paragraph): a prearranged or chat group call on a group whose document has
+     * <preconfigured-group-use-only> "true" is refused to the user, and no INVITE is sent.
+     */
+    @Test
+    fun noCallOnAPreconfiguredGroup() = runBlocking {
+        val lab = McvideoLab(groupDocument = McvideoAuthorisationTest.groupDocument(A, listOf(ALICE), listOf(ALICE))
+            .replace("<cp:ruleset>", "<gi:preconfigured-group-use-only>true</gi:preconfigured-group-use-only><cp:ruleset>"))
+        for (call in listOf<suspend () -> Unit>({ lab.video.groupCall(A) }, { lab.video.joinChat(A) })) {
+            val e = runCatching { call() }.exceptionOrNull()
+            assertTrue("$e", e is CallError && e.message!!.contains("calls are not allowed on the preconfigured group"))
+        }
+        assertTrue(lab.sent("INVITE").isEmpty())
+        assertNull(lab.video.active)
+        lab.stop()
+    }
+
+    /**
+     * §22.2.7.1: the notification of an ad hoc group call redirection (<forwarding-reason> "migrated", §6.3.3.1.25) is
+     * answered 200 (OK) (step 2) and the user told of it (step 1).
+     */
+    @Test
+    fun adhocRedirectionNotified() = runBlocking {
+        val lab = McvideoLab()
+        lab.core.answers.clear()
+        assertEquals(200, lab.message(McvideoInfo(requestUri = ALICE, callingGroupId = "sip:adhoc-1@mcx.test",
+            partnerId = "sip:bob.mcvideo@partner.test", primaryId = BOB, forwardingReason = "migrated")))
+        lab.waitFor("redirection") { lab.video.redirections.value.isNotEmpty() }
+        val r = lab.video.redirections.value.single()
+        assertEquals("sip:adhoc-1@mcx.test", r.group)
+        assertEquals("sip:bob.mcvideo@partner.test", r.partner)
+        assertEquals(BOB, r.primary)
+        assertEquals(false, r.inCall)
+        lab.stop()
+    }
+
+    /**
      * §9.2.4.2.2: 1) with <affiliation-required> the affiliation first, 2) the group selected, 3) the response "success" to
      * the requester; the next group call goes to it. A group this client cannot select: "fail", the selected group kept.
      */

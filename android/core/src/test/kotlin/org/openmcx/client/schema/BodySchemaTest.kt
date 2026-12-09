@@ -68,6 +68,10 @@ class BodySchemaTest {
         McvideoInfo(requestUri = group, requestType = "group-selection-change-request", affiliationRequired = true),
         McvideoInfo(requestUri = group, responseType = "group-selection-change-response", groupChangeOutcome = "success"),
         McvideoInfo(responseType = "group-selection-change-response", groupChangeOutcome = "fail"),
+        // §12.1A.1.5 and §22.2.7.1: the server's criteria modification response and ad hoc call redirection (the test labs send them).
+        McvideoInfo(requestUri = user, callingGroupId = group, clientId = client, participantCriteria = "a,b", adhocAlertReceived = true,
+            respType = "ad-hoc-emergency-alert-participant-criteria-modification"),
+        McvideoInfo(requestUri = user, callingGroupId = group, partnerId = user, primaryId = user, forwardingReason = "migrated"),
     )
 
     @Test fun mcvideoInfo() {
