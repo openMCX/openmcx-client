@@ -3819,6 +3819,10 @@ class Lab:
             self.wait("bob receives the ad hoc alert", lambda: (x := self.alert_from(B, "alice")) and x["adhoc"] and x)
             alert_group = ((self.alerts(A).get("adhoc") or {}).get("mcptt") or {}).get("group") or ""
             p = self.mcptt_pre_establish(A)
+            # Alice's MCPTT INVITEs following an alert (S103's MCData ones on demand carry the indication too).
+            invites = lambda: sum(1 for b in self.sip_trace(A).split("----- ") if "\n" in b and b.split("\n", 1)[0].endswith(" send")
+                                  and b.split("\n", 1)[1].startswith("INVITE ") and "adhoc-grp-emg-alert-grp-ind" in b and "mcptt-info" in b)
+            before = invites()
             call = self.cmd(A, "adhoc", "alert-group", timeout=30)
             refer = self.last_sent(A, "REFER ", "adhoc-grp-emg-alert-grp-ind") or ""
             self.check("alice's call following her alert goes over her pre-established session",
@@ -3830,7 +3834,7 @@ class Lab:
                        and "Refer-To: <cid:" in refer and "multiple-refer" in refer, entries=entries, refer=refer[-1500:])
             self.check("no criteria, an emergency ad hoc group call (10))", "call-participants-criteria" not in refer
                        and self.mcptt_bool(refer, "adhoc-emergency-ind") is True and call["priority"] == "emergency", call=call)
-            self.check("no INVITE on demand for it", self.last_sent(A, "INVITE ", "adhoc-grp-emg-alert-grp-ind") is None)
+            self.check("no MCPTT INVITE on demand for it", invites() == before, before=before, after=invites())
             for c in (B, C):
                 try:
                     got = self.established(c)
