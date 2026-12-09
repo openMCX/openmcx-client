@@ -61,6 +61,15 @@ interface McdataMediaPeer {
     suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?>
     /** The same to [uri], the MCData session identity of an ad hoc group session rejoined (TS 24.282 §24.2.5.1.1). */
     suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> = invite(parts, headers)
+    /**
+     * [inviteTo] ([invite] when [uri] is null), [sent] given the INVITE as it goes out, so that it can be cancelled while
+     * it has no final response ([cancel]).
+     */
+    suspend fun inviteCancellable(uri: String?, parts: List<Part>, headers: List<Pair<String, String>>,
+                                  sent: (SipRequest) -> Unit): Pair<SipResponse, Dialog?> =
+        if (uri == null) invite(parts, headers) else inviteTo(uri, parts, headers)
+    /** RFC 3261 §9.1: CANCEL [invite], an INVITE of [inviteCancellable] still without a final response. */
+    suspend fun cancel(invite: SipRequest) {}
     suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse
     suspend fun bye(dialog: Dialog, headers: List<Pair<String, String>> = emptyList())
     suspend fun info(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse
@@ -112,7 +121,11 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
         ?.get(if (level == "imminent_peril") "imminent" else level)?.takeIf { it.isNotBlank() }
     override fun aliasInUse() = client.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>) = inviteTo(mcdata.psi, parts, headers)
-    override suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
+    override suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> =
+        inviteCancellable(uri, parts, headers) {}
+    override suspend fun inviteCancellable(uri: String?, parts: List<Part>, headers: List<Pair<String, String>>,
+                                           sent: (SipRequest) -> Unit): Pair<SipResponse, Dialog?> {
+        val uri = uri ?: mcdata.psi
         val request = ua.newRequest("INVITE", uri, NameAddr(uri))
         headers.forEach { (k, v) -> request.headers.add(k, v) }
         if (headers.none { it.first.equals("Accept", ignoreCase = true) })
@@ -120,6 +133,7 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
         val (type, body) = Multipart.encode(parts)
         request.headers.add("Content-Type", type)
         val invite = SipRequest(request.method, request.uri, request.headers, body)
+        sent(invite)
         val response = ua.send(invite)
         if (!response.isSuccess) return response to null
         val sent = ua.lastSent[invite.callId] ?: invite
@@ -127,6 +141,8 @@ class ClientMediaPeer(private val client: McxClient) : McdataMediaPeer {
         ua.ack(dialog, sent)
         return response to dialog
     }
+    // The INVITE as last sent (after a challenge, RFC 3261 §22.2, its own branch): the one to cancel.
+    override suspend fun cancel(invite: SipRequest) = ua.cancel(ua.lastSent[invite.callId] ?: invite)
     override suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>): SipResponse {
         val request = ua.inDialog(dialog, "INVITE")
         headers.forEach { (k, v) -> request.headers.add(k, v) }
@@ -225,6 +241,8 @@ class MediaCommunication(
     @Volatile var release: String? = null
     /** Over the pre-established session (TS 24.282 §9.2.5): left by a REFER "BYE", not a BYE. */
     @Volatile var preEstablished = false
+    /** The initial INVITE without a final response yet: CANCELled when the user releases the communication meanwhile. */
+    @Volatile var pendingInvite: SipRequest? = null
     /** The priority states before the invitation was processed, restored when it is cancelled unanswered (TS 24.282 §6.2.8.4.1 2)). */
     @Volatile var priorityBefore: McdataPriority.States? = null
     /** The Resource-Priority the communication was granted with (TS 24.282 §9.2.5.3.1.1 0)b)). */
@@ -308,6 +326,10 @@ class McdataMediaService(
 
     /** The open SDS session (the last one opened or received). */
     val session: MediaCommunication? get() = _communications.value.lastOrNull { it.kind == "session" && it.open }
+
+    /** The SDS session this client asked for and still being established (TS 24.282 §24.2.3.1.1 1), §6.2.8.1.17). */
+    val establishing: MediaCommunication? get() =
+        _communications.value.lastOrNull { it.kind == "session" && it.outgoing && it.state in setOf("inviting", "connecting") }
 
     private fun event(text: String) = peer.event(text)
     private fun changed(c: MediaCommunication) { listener?.changed(c) }
@@ -512,24 +534,27 @@ class McdataMediaService(
                                   rejoin: String? = null, rekeyed: (MsrpMedia) -> MsrpMedia = { it }) {
         var local = offer
         c.localMedia = local
-        var (response, dialog) = try { if (rejoin != null) peer.inviteTo(rejoin, parts, headers) else peer.invite(parts, headers) } catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+        var (response, dialog) = try { invite(c, rejoin, parts, headers) } catch (e: Exception) { if (c.ended) throw releasedMeanwhile(c, null); fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+        if (c.ended) throw releasedMeanwhile(c, dialog)
         val alias = c.peer?.let(AliasTarget::of)
         if (dialog == null && response.status == 300 && alias != null) {
             // §22 with §9.2.2.2.1: the MCData ID the server selected for the alias is invited, naming the alias called.
             val selected = AliasTarget.selected(response) ?: run { fail(c, "300 without a selected user", "refused"); throw SdsError("300 without a selected user", 300) }
             event("communication ${c.id}: functional alias $alias: inviting $selected")
             c.peer = selected; c.calledAlias = alias
-            val again = try { peer.invite(AliasTarget.redirected(parts, selected, alias), headers) }
-                catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+            val again = try { invite(c, null, AliasTarget.redirected(parts, selected, alias), headers) }
+                catch (e: Exception) { if (c.ended) throw releasedMeanwhile(c, null); fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
             response = again.first; dialog = again.second
+            if (c.ended) throw releasedMeanwhile(c, dialog)
         }
         redirected(c, response, local)?.let { (key, message) ->
             c.key = key
             local = rekeyed(local.copy(keyMgmt = message))
             c.localMedia = local
-            val again = try { peer.invite(parts.map { if (it.mediaType == "application/sdp") sdpPart(local) else it }, headers) }
-                catch (e: Exception) { fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
+            val again = try { invite(c, null, parts.map { if (it.mediaType == "application/sdp") sdpPart(local) else it }, headers) }
+                catch (e: Exception) { if (c.ended) throw releasedMeanwhile(c, null); fail(c, e.message ?: "INVITE failed"); throw SdsError(e.message ?: "INVITE failed") }
             response = again.first; dialog = again.second
+            if (c.ended) throw releasedMeanwhile(c, dialog)
         }
         // A PCK the callee did not get is not shared with it (TS 24.282 §9.2.3.2.1 2)): the next request brings one again.
         if (dialog == null && local.keyMgmt != null) c.peer?.let { peer.protection?.forget(it) }
@@ -549,6 +574,20 @@ class McdataMediaService(
             fail(c, e.message ?: "media plane failed")
             throw (e as? SdsError) ?: SdsError(e.message ?: "media plane failed")
         }
+    }
+
+    /** An initial INVITE of [c] (to [uri], else the PSI), kept as [MediaCommunication.pendingInvite] until its final response. */
+    private suspend fun invite(c: MediaCommunication, uri: String?, parts: List<Part>, headers: List<Pair<String, String>>) =
+        try { peer.inviteCancellable(uri, parts, headers) { c.pendingInvite = it } } finally { c.pendingInvite = null }
+
+    /**
+     * [c] was released by the user while its INVITE was pending (TS 24.282 §24.2.3.1.1 1), [close]): the INVITE was
+     * CANCELled; a 2xx that crossed the CANCEL is ACKed (by the invite) and its dialog ended with a BYE (RFC 3261 §15).
+     */
+    private suspend fun releasedMeanwhile(c: MediaCommunication, dialog: Dialog?): SdsError {
+        dialog?.let { runCatching { peer.bye(it) } }
+        event("communication ${c.id}: released while being established")
+        return SdsError("released while being established")
     }
 
     /**
@@ -747,7 +786,7 @@ class McdataMediaService(
             val parts = targetParts(target, group, info, local)
             location?.let { parts += it }
             try { establish(c, parts, headers("sds", level), local, rejoin?.sessionIdentity) }
-            catch (e: SdsError) { if (emergency || imminent) this.priority.answered(e.status ?: 500, null); throw e }
+            catch (e: SdsError) { if ((emergency || imminent) && c.state != "released") this.priority.answered(e.status ?: 500, null); throw e }
             // TS 24.282 §6.2.8.3.4, §6.2.8.1.4: the 2xx grants the request (an imminent peril one waits for the SIP INFO
             // of §6.2.8.1.13 when warned 149).
             if (emergency || imminent) settle(c, group, this.priority.answered(c.status ?: 200, c.warning))
@@ -806,12 +845,23 @@ class McdataMediaService(
         return true
     }
 
-    /** TS 24.282 §6.2.8.1.17: release the communication with a BYE; [reason] e.g. for an ad hoc release. */
-    suspend fun close(c: MediaCommunication? = session, reason: String? = null) {
+    /**
+     * TS 24.282 §6.2.8.1.17: release the communication with a BYE; [reason] e.g. for an ad hoc release. By default the
+     * open SDS session, else the one being established ([establishing]): with its INVITE pending, "if the session is in
+     * the process of being established, shall send a SIP CANCEL request" (§24.2.3.1.1 1), RFC 3261 §9.1), as the Linux
+     * client; over the pre-established session the REFER "BYE" (§9.2.5.4.1.1), also before the "establish-success".
+     */
+    suspend fun close(c: MediaCommunication? = session ?: establishing, reason: String? = null) {
         val s = c ?: throw SdsError("no media plane communication is open")
+        val pending = s.pendingInvite.takeIf { !s.preEstablished && s.dialog == null }
         s.state = "released"; changed(s)
         s.msrp?.close()
         priorityReleased(s)
+        if (pending != null) {
+            peer.cancel(pending)
+            event("communication ${s.id}: released while being established: CANCEL")
+            return
+        }
         hangUp(s, listOfNotNull(reason?.let { r -> "Reason" to r }))
         event("communication ${s.id}: released")
     }

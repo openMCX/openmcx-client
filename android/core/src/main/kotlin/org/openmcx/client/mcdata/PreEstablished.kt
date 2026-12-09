@@ -361,6 +361,8 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     /** The communication is over on this side; the session stays (TS 24.582 §12.1: the MSRP connection is closed). */
     private fun free(c: MediaCommunication) {
         if (current !== c) return
+        // A REFER still waiting for its outcome (the user left it while being established, §6.2.8.1.17): no grant.
+        outcome?.complete(null)
         current = null; communication = null; communicationUri = null; outcome = null
         c.msrp?.close()
         publish()

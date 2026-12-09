@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -296,6 +297,28 @@ class PreEstablishedTest {
         assertEquals("failed", media.communications.value.single().state)
         assertTrue(media.preSession.usable)
         assertEquals("establish-fail", media.preSession.status.value!!.lastState)
+    }
+
+    @Test fun aCommunicationLeftWhileBeingEstablishedFreesTheSession() = runBlocking {
+        // TS 24.282 §9.2.5.4.1.1 with §6.2.8.1.17: the REFER accepted, the "establish-success" held; the user leaves it.
+        val (function, services) = established()
+        function.outcome = null
+        val media = services.second
+        val open = scope.async { runCatching { media.openSession(group, group = true, priority = "emergency") } }
+        waitFor("REFER") { function.refers.size == 1 }
+        assertEquals("mcdatap.emergency", header(function.refers[0].third, "Resource-Priority"))
+        media.close()
+        // The REFER "BYE" naming the session (no MCData session identity known yet); its "terminated" frees the session.
+        waitFor("REFER BYE") { function.refers.size == 2 }
+        assertEquals("<$sessionUri;method=BYE>", header(function.refers[1].third, "Refer-To"))
+        waitFor("session free") { media.preSession.usable }
+        assertTrue(withTimeout(5000) { open.await() }.exceptionOrNull() is SdsError)
+        assertEquals("released", media.communications.value.single().state)
+        // MDEG 4 back to MDEG 1 (§6.2.8.1.17 1)b)): the next plain group session has no emergency Resource-Priority.
+        function.outcome = "establish-success"
+        media.openSession(group, group = true)
+        assertNull(header(function.refers[2].third, "Resource-Priority"))
+        assertFalse(info(entry(function.refers[2].second, function.refers[2].third).second).emergency == true)
     }
 
     @Test fun aRefusedReferIsTheCommunicationsRefusal() = runBlocking {
