@@ -20,6 +20,7 @@ import org.openmcx.client.mcptt.FunctionalAliasPidf
 import org.openmcx.client.mcvideo.McvideoAuthorisation
 import org.openmcx.client.mcvideo.McvideoAuthorisationTest
 import org.openmcx.client.mcvideo.McvideoInfo
+import org.openmcx.client.mcvideo.VideoRegroup
 
 /**
  * The MCVideo procedures by MESSAGE: the binding of a functional alias with groups (TS 24.281 §20.4.2.1) and the remote
@@ -160,6 +161,36 @@ class McvideoServicesTest {
         assertEquals("sip:bob.mcvideo@partner.test", r.partner)
         assertEquals(BOB, r.primary)
         assertEquals(false, r.inCall)
+        lab.stop()
+    }
+
+    /**
+     * TS 24.281 §21.2.1.3: the server's notice of a regroup using a preconfigured group is answered 200 (2)), the regroup
+     * stored with its groups (3)) and kept until §21.2.1.4's removal; a notice from anyone but the server is refused.
+     */
+    @Test
+    fun regroupNoticeStored() = runBlocking {
+        val lab = McvideoLab()
+        lab.core.answers.clear()
+        fun regroup(action: String, from: String = "sip:mcvideo@mcx.test"): Int {
+            val (type, body) = org.openmcx.client.body.Multipart.encode(listOf(
+                org.openmcx.client.body.Part(McvideoInfo.CONTENT_TYPE, McvideoInfo(requestUri = ALICE).encode().toByteArray()),
+                org.openmcx.client.body.Part(VideoRegroup.CONTENT_TYPE, ("<?xml version=\"1.0\"?><mcvideoregroup xmlns=\"${VideoRegroup.NAMESPACE}\">" +
+                    "<mcvideoregroup-Params><preconfig-group-id><preconfigured-group>sip:video-regroup@mcx.test</preconfigured-group></preconfig-group-id>" +
+                    "<mcvideo-regroup-uri><mcvideo-regroup-uri>sip:video-rg1@mcx.test</mcvideo-regroup-uri></mcvideo-regroup-uri>" +
+                    "<groups-for-regroup><group>$A</group><group>sip:b@mcx.test</group></groups-for-regroup>" +
+                    "<regroup-action>$action</regroup-action></mcvideoregroup-Params></mcvideoregroup>").toByteArray())))
+            lab.core.message(type, String(body), from = from)
+            return lab.core.answer().status
+        }
+        assertEquals(200, regroup("create"))
+        val stored = lab.video.regroups.regroups.value["sip:video-rg1@mcx.test"]!!
+        assertEquals("sip:video-regroup@mcx.test", stored.preconfigured)
+        assertEquals(listOf(A, "sip:b@mcx.test"), stored.groups)
+        assertEquals(403, regroup("remove", from = "sip:mallory@mcx.test"))
+        assertTrue(lab.video.regroups.regroups.value.isNotEmpty())
+        assertEquals(200, regroup("remove"))
+        assertTrue(lab.video.regroups.regroups.value.isEmpty())
         lab.stop()
     }
 

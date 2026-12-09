@@ -17,6 +17,7 @@ import org.openmcx.client.client.McvideoLab.Companion.CAROL
 import org.openmcx.client.client.McvideoLab.Companion.A
 import org.openmcx.client.mcvideo.McvideoAuthorisation
 import org.openmcx.client.mcvideo.McvideoInfo
+import org.openmcx.client.mcvideo.McvideoSdp
 import org.openmcx.client.mcvideo.McvideoService
 import org.openmcx.client.mcvideo.VideoCall
 import org.openmcx.client.mcvideo.VideoCallListener
@@ -145,7 +146,10 @@ class McvideoCallsTest {
         val told = CopyOnWriteArrayList<VideoCall>()
         lab.video.listener = object : VideoCallListener { override fun incoming(call: VideoCall) { told += call } }
         lab.invite("ambient1", info(McvideoService.AMBIENT), listOf("Priv-Answer-Mode" to "Auto"))
-        assertEquals(200, lab.core.answer().status)
+        // §15.2.1.2 step 7: the viewed-to user's answer sends only, to a "sendrecv" offer too (RFC 3264 §6.1).
+        val viewedTo = lab.core.answer()
+        assertEquals(200, viewedTo.status)
+        assertEquals("sendonly", sdpDirection(viewedTo))
         lab.waitFor("established") { lab.video.active?.state == "established" }
         val call = lab.video.active!!
         assertTrue(call.hidden && call.concealed && told.isEmpty())
@@ -155,7 +159,9 @@ class McvideoCallsTest {
         lab.video.hangup(own)
         val viewing = info(McvideoService.AMBIENT).copy(ambientViewingType = "local-init")
         lab.invite("ambient2", viewing, listOf("Priv-Answer-Mode" to "Auto"))
-        assertEquals(200, lab.core.answer().status)
+        val viewingAnswer = lab.core.answer()
+        assertEquals(200, viewingAnswer.status)
+        assertEquals("recvonly", sdpDirection(viewingAnswer))
         lab.waitFor("established") { lab.video.active?.state == "established" }
         assertEquals("shown to the viewing user", listOf("viewing"), told.map { it.ambientRole })
         lab.video.logOff()
@@ -165,5 +171,10 @@ class McvideoCallsTest {
         assertTrue(lab.video.active!!.hidden)
         assertFalse(lab.video.active!!.concealed)
         assertEquals(1, told.size)
+    }
+
+    private fun sdpDirection(response: org.openmcx.client.sip.SipResponse): String {
+        val sdp = org.openmcx.client.body.Multipart.parse(response.contentType, response.body).first { it.mediaType == "application/sdp" }.text
+        return McvideoSdp.remote(sdp).direction
     }
 }

@@ -636,6 +636,9 @@ class DebugControl(private val context: Context) {
             // TS 24.281 §22.2.7.1 1): the ad hoc group call redirections the user was told of.
             .put("adhoc_redirections", JSONArray(mcvideo().redirections.value.map { r -> JSONObject().put("group", r.group)
                 .put("partner", r.partner).put("primary", r.primary).put("in_call", r.inCall) }))
+            // TS 24.281 §21.2.1.3 1), 4): the regroups the user was told of, which this client is affiliated with.
+            .put("regroups", JSONArray(mcvideo().regroups.regroups.value.values.map { r -> JSONObject().put("uri", r.uri)
+                .put("preconfigured", r.preconfigured).put("groups", JSONArray(r.groups)).put("users", JSONArray(r.users)) }))
         "video-hashes" -> (mcvideo().active ?: mcvideo().history.lastOrNull())?.media?.stats?.let {
             JSONObject().put("sent", JSONObject(it.sent.toMap())).put("received", JSONObject(it.received.toMap()))
         } ?: JSONObject()

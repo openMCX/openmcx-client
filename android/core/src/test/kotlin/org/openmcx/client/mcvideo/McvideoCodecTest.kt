@@ -302,6 +302,10 @@ class McvideoSdpTest {
         assertEquals("recvonly", McvideoSdp.answerDirection("sendonly"))
         assertEquals("sendonly", McvideoSdp.answerDirection("recvonly"))
         assertEquals("sendrecv", McvideoSdp.answerDirection("sendrecv"))
+        // TS 24.281 §15.2.1.2 step 7: the viewed-to user only sends, the viewing user only receives (RFC 3264 §6.1).
+        assertEquals("sendonly", McvideoSdp.answerDirection("sendrecv", sendOnly = true))
+        assertEquals("sendonly", McvideoSdp.answerDirection("recvonly", sendOnly = true))
+        assertEquals("inactive", McvideoSdp.answerDirection("sendonly", sendOnly = true))
     }
 
     @Test fun ambientViewingInfo() {

@@ -261,6 +261,9 @@ class McvideoService(
     /** The pre-established session (TS 24.281 §8); none unless provisioned and asked for. */
     val preSession = McvideoPreSession(this)
 
+    /** The regroups using a preconfigured group the server notified (TS 24.281 §21.2.1.3, §21.2.1.4). */
+    val regroups = McvideoRegroups({ config.psi }, ::event)
+
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
@@ -1076,7 +1079,7 @@ class McvideoService(
     override suspend fun handle(tx: ServerTransaction): Boolean {
         val request = tx.request
         if (preSession.handle(tx)) return true
-        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || receiveRedirection(tx) || receiveAlert(tx))) return true
+        if (request.method == "MESSAGE" && isMcvideo(request) && (groupSelection.handle(tx) || regroups.handle(tx) || receiveRedirection(tx) || receiveAlert(tx))) return true
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "xcap-diff") {
             val group = keySubscriptions.group(request.callId) ?: return false
             keyNotify(group, tx)
@@ -1231,14 +1234,18 @@ class McvideoService(
         }
         // A pulled user transmits at once: its answer requests the transmission implicitly (§12.2.2.2 step 1); so does
         // the viewed-to user of a remotely initiated ambient viewing call (§15.2.1.1 step 13).
+        // TS 24.281 §15.2.1.2 step 7: an ambient viewing call's media go one way, from the viewed-to user to the viewing
+        // user (§15.2.1.1: the originator's offer is "recvonly" or "sendonly" by its role, RFC 3264 §6.1).
+        val direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH || call.ambientRole == "viewing",
+            sendOnly = call.ambientRole == "viewed-to")
         // RFC 3891 with §6.2.3.1.1 6): an INVITE replacing the pre-established session is answered with the session's media.
         val replaces = request.headers["Replaces"]
         val replaced = replaces?.let { preSession.handOver(it) }
         val (ports, local) = try {
             replaced?.let { (p, l) -> p to l.copy(implicitRequest = (sessionType == PULL || call.concealed) && remote.transmissionControl,
-                direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH), protected = remote.protected) }
+                direction = direction, protected = remote.protected) }
                 ?: bindMedia(remote.transmissionControl, implicitRequest = sessionType == PULL || call.concealed,
-                direction = McvideoSdp.answerDirection(remote.direction, receiveOnly = sessionType == PUSH)).let { (p, l) -> p to l.copy(protected = remote.protected) }
+                direction = direction).let { (p, l) -> p to l.copy(protected = remote.protected) }
         } catch (e: Exception) {
             tx.respond(480); release(call, "no media ports"); return
         }
