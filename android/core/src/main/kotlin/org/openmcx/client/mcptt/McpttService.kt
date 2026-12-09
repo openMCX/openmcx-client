@@ -1047,7 +1047,7 @@ class McpttService(
         call.grantedOffered = grantedOffer
         val media = newMedia(call, ports, local)
         media.protection = protection
-        if (overPre) { media.keepPorts = true; media.externalFloor = true }
+        if (overPre) { media.keepPorts = true; media.externalFloor = true; media.stunSink = preSession::audioStun }
         pck?.let { event("call ${call.id}: PCK %08x for $peer".format(it.first.csbId)) }
         call.media = media
         try {

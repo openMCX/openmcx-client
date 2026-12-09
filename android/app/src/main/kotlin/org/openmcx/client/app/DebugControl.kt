@@ -938,6 +938,8 @@ class DebugControl(private val context: Context) {
         .put("refreshes", p.refreshes).put("modified", p.modified).put("resumed", p.resumed).put("reestablished", p.reestablished)
         .put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
         .put("audio_port", p.audioPort ?: JSONObject.NULL).put("floor_port", p.floorPort ?: JSONObject.NULL)
+        .put("ice", p.ice).put("ice_needs_updated_offer", p.iceNeedsUpdatedOffer).put("ice_selected", p.iceSelected ?: JSONObject.NULL)
+        .put("ice_restarts", p.iceRestarts)
         .put("usable", Engine.mcptt?.preSession?.usable == true).put("wanted", Engine.mcptt?.preSession?.wanted == true)
 
     private fun videoPreJson(p: org.openmcx.client.mcvideo.McvideoPreSessionStatus): JSONObject = JSONObject().put("state", p.state)

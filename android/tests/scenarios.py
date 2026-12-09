@@ -3047,6 +3047,66 @@ class Lab:
         self.check("bob's session was told by Disconnect", "Disconnect" in (q.get("last_control") or ""), pre=q)
         self.cmd(B, "pre-session-release")
 
+    def s130_pre_ice(self) -> None:
+        # TS 24.379 §8.2.1 with RFC 8445 (as the Linux client): each client's pre-established session runs ICE as the
+        # controlling agent; the participating function's agent (controlled) completes, and so does the client's. The
+        # calls over the sessions then go on the selected pairs.
+        before = len(self.server_events("pre_established_session_ice"))
+        for c in (A, B):
+            self.mcptt_pre_establish(c)
+        for c in (A, B):
+            p = self.wait(f"{c}'s session ICE completed", lambda c=c: (p := self.mcptt_pre(c)).get("ice") == "completed" and p, timeout=20)
+            self.check(f"{c}'s ICE selected the server's speech address", bool(p.get("ice_selected")) and not p.get("ice_needs_updated_offer"), pre=p)
+        users = {MCPTT[A], MCPTT[B]}
+        done = self.wait("the server's ICE completed for both sessions", lambda: (
+            e := [x for x in self.server_events("pre_established_session_ice")[before:] if x.get("user_id") in users])
+            and {x["user_id"] for x in e if x.get("state") == "completed"} == users and e, timeout=20)
+        self.check("the server's pre-established session ICE is completed, never failed",
+                   all(x.get("state") == "completed" for x in done), events=done)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's leg arrived over his session", got["pre_established"], call=got)
+        self.established(C)
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        for c in (A, B):
+            p = self.mcptt_pre_free(c, f"{c}'s session free after the call")
+            self.check(f"{c}'s ICE stays completed after the call (keep-alives)", p.get("ice") == "completed", pre=p)
+            self.cmd(c, "pre-session-release")
+
+    def s131_pre_ice_nat(self) -> None:
+        # RFC 8445 behind a NAT (a lab made with --nat-client client-a: alice's phone on its own network, mapped by a
+        # router with MASQUERADE): her session's SDP names her private address, which the server cannot reach. ICE
+        # completes all the same: the server learns her mapped address as a peer-reflexive candidate (§7.3.1.3) and
+        # her agent its own (§7.2.5.3.1). Her call over the session then has speech and floor control both ways,
+        # sent by the server to the selected pair (no latching on these legs).
+        if not self.needs("nat_clients", "S131"):
+            return
+        nat = self.meta["nat_clients"].get(A)
+        self.check("alice is the client behind the NAT", bool(nat), nat=self.meta["nat_clients"])
+        before = len(self.server_events("pre_established_session_ice"))
+        self.mcptt_pre_establish(A)
+        p = self.wait("alice's session ICE completed", lambda: (p := self.mcptt_pre(A)).get("ice") == "completed" and p, timeout=25)
+        self.check("alice's nominated local candidate is the NAT's mapping, not her SDP's address (RFC 8445 §8.1.2)",
+                   p.get("ice_needs_updated_offer") is True, pre=p)
+        done = self.wait("the server's ICE completed for alice's session", lambda: (
+            e := [x for x in self.server_events("pre_established_session_ice")[before:] if x.get("user_id") == MCPTT[A]]) and e,
+            timeout=20)
+        self.check("the server's ICE of alice's session is completed", [x.get("state") for x in done] == ["completed"], events=done)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+        self.established(B)
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        q = self.mcptt_pre_free(A, "alice's session free after the call")
+        self.check("alice's ICE stays completed", q.get("ice") == "completed", pre=q)
+        self.cmd(A, "pre-session-release")
+
     def s77_pre_private(self) -> None:
         # TS 24.379 §11.1.1.2.2.1: alice's private call over her session (Answer-Mode Auto in the entry).
         self.mcptt_pre_establish(A)
@@ -4145,7 +4205,7 @@ class Lab:
                  "S70": s70_pre_session_sds, "S71": s71_pre_session_offered, "S72": s72_pre_session_priority,
                  "S73": s73_pre_session_release, "S74": s74_pre_session_flow_loss,
                  "S75": s75_pre_group_call, "S76": s76_pre_connect, "S77": s77_pre_private, "S78": s78_pre_modify_release,
-                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces,
+                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces, "S130": s130_pre_ice, "S131": s131_pre_ice_nat,
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,

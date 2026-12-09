@@ -122,6 +122,11 @@ class MediaSession(
      */
     @Volatile var keepPorts = false
     @Volatile var externalFloor = false
+    /**
+     * RFC 7983 with RFC 8445 §7: the STUN packets (ICE checks and keep-alives) of the speech socket, for the
+     * pre-established session's ICE agent during a call over it; without one they are dropped.
+     */
+    @Volatile var stunSink: ((ByteArray, InetSocketAddress) -> Unit)? = null
     @Volatile private var stopped = false
 
     /** Listener for the call's own floor events (the UI and the service). */
@@ -212,7 +217,10 @@ class MediaSession(
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.audio.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue } catch (e: Exception) { return }
             if (stopped) return
-            if (org.openmcx.client.mcvideo.CallProtection.isStun(buffer, packet.length)) continue
+            if (org.openmcx.client.mcvideo.CallProtection.isStun(buffer, packet.length)) {
+                stunSink?.let { sink -> runCatching { sink(buffer.copyOf(packet.length), packet.socketAddress as InetSocketAddress) } }
+                continue
+            }
             val received = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue }
             val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, packet.length)) ?: continue
             if (!duplex && !floor.renders(rtp.ssrc)) continue

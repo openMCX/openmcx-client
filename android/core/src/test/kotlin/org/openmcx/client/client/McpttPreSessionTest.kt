@@ -123,14 +123,15 @@ class McpttPreSessionTest {
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
     /** The core answers the session's INVITE with the session's SDP answer and URI, every REFER 200 (or [referStatus]). */
-    private fun start(referStatus: Int? = null, holdFor: (SipRequest) -> Boolean = { false }, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
+    private fun start(referStatus: Int? = null, holdFor: (SipRequest) -> Boolean = { false }, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null },
+                      answerSdp: (offer: String, answer: String) -> String = { _, answer -> answer }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
         val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), noHttp,
             connector = { _, _ -> FakeSipCore(holdFor = holdFor,
                 statusFor = { r -> if (r.method == "REFER" && r.headers["Refer-To"]?.contains("cid:") == true) referStatus else null },
                 headersFor = { r -> if (r.method == "INVITE" && r.uri.endsWith(";mcptt-pre-established")) listOf("Contact" to "<$sessionUri>") else emptyList() },
                 bodyFor = { r -> if (r.method == "INVITE" && r.body.isNotEmpty())
-                    "application/sdp" to McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia).toByteArray()
+                    "application/sdp" to answerSdp(String(r.body), McpttSdp.answer(McpttSdp.remote(String(r.body)), serverMedia)).toByteArray()
                     else if (r.method == "REFER") referBody(r) else null }).also { cores += it } })
         labs += client
         client.tokens = tokens()
@@ -192,11 +193,16 @@ class McpttPreSessionTest {
         val sdp = String(invite.body)
         val offer = McpttSdp.remote(sdp)
         assertTrue(offer.floorControl)
-        // RFC 8839: the credentials and the host candidates of speech RTP, RTCP and the floor control port.
+        // RFC 8839: the credentials and the host candidates of speech RTP, RTCP and the floor control port (RFC 8445
+        // §5.1.1.3: one foundation, the same type and base address), the agent's (RFC 8445 §5.1.2.1 priorities).
         assertTrue(sdp.contains("a=ice-ufrag:") && sdp.contains("a=ice-pwd:"))
-        assertTrue(sdp.contains(Regex("a=candidate:1 1 UDP \\d+ 127.0.0.1 ${offer.audioPort} typ host")))
-        assertTrue(sdp.contains(Regex("a=candidate:1 2 UDP \\d+ 127.0.0.1 ${offer.audioPort + 1} typ host")))
-        assertTrue(sdp.contains(Regex("a=candidate:2 1 UDP \\d+ 127.0.0.1 ${offer.floorPort} typ host")))
+        assertTrue(sdp, sdp.contains(Regex("a=candidate:([0-9a-f]{8}) 1 UDP 2130706431 127.0.0.1 ${offer.audioPort} typ host")))
+        assertTrue(sdp, sdp.contains(Regex("a=candidate:([0-9a-f]{8}) 2 UDP 2130706430 127.0.0.1 ${offer.audioPort + 1} typ host")))
+        assertTrue(sdp, sdp.contains(Regex("a=candidate:([0-9a-f]{8}) 1 UDP 2130706431 127.0.0.1 ${offer.floorPort} typ host")))
+        val ice = org.openmcx.client.ice.IceSdp.parse(sdp)!!
+        assertEquals(1, (ice.audio + ice.control).map { it.foundation }.toSet().size)
+        // The answer of this core has no ICE attributes: the agent stays gathered (no checks), as the Linux client's.
+        assertEquals("gathered", lab.service.preSession.status.value!!.ice)
         val status = lab.service.preSession.status.value!!
         assertEquals("established", status.state)
         assertEquals(sessionUri, status.uri)
@@ -899,7 +905,7 @@ class McpttPreSessionTest {
         waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
         val sdp = lastEntry(lab).second.first { it.mediaType == "application/sdp" }.text
         assertTrue(sdp, sdp.contains("m=application ${clientFloorPort(lab)} udp MCPTT\r\na=fmtp:MCPTT mc_no_floor_ctrl\r\n"))
-        assertTrue(sdp, sdp.contains(Regex("a=candidate:2 1 UDP \\d+ 127.0.0.1 ${clientFloorPort(lab)} typ host")))
+        assertTrue(sdp, sdp.contains(Regex("a=candidate:[0-9a-f]{8} 1 UDP \\d+ 127.0.0.1 ${clientFloorPort(lab)} typ host")))
         sendControl(lab, connect(McpcSessionType.PRIVATE, controlChannel = 0))
         receiveControl()
         val c = call.await()
@@ -966,6 +972,103 @@ class McpttPreSessionTest {
         val answer = String(ok.body)
         assertFalse(answer, answer.contains("mc_implicit_request") || answer.contains("mc_granted") || answer.contains("mc_ssrc"))
         assertTrue(answer, answer.contains("mc_priority=3"))
+    }
+
+    /**
+     * The participating function's controlled ICE agent on loopback sockets (speech RTP, RTCP, control): its answer
+     * carries its credentials and host candidates; its checks run from its answer on.
+     */
+    private inner class ServerIce : AutoCloseable {
+        val audio = DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).apply { soTimeout = 20 }
+        val rtcp = DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).apply { soTimeout = 20 }
+        val floor = DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).apply { soTimeout = 20 }
+        @Volatile var agent: org.openmcx.client.ice.IceAgent = newAgent()
+        val received = CopyOnWriteArrayList<ByteArray>()
+        @Volatile var running = true
+        private val threads = listOf(Triple(audio, org.openmcx.client.ice.IceStream.AUDIO, 1), Triple(rtcp, org.openmcx.client.ice.IceStream.AUDIO, 2),
+            Triple(floor, org.openmcx.client.ice.IceStream.CONTROL, 1)).map { (socket, stream, component) ->
+            Thread {
+                val buffer = ByteArray(1500)
+                while (running) {
+                    val p = DatagramPacket(buffer, buffer.size)
+                    try { socket.receive(p) } catch (e: java.net.SocketTimeoutException) { agent.tick(); continue } catch (e: Exception) { return@Thread }
+                    val data = buffer.copyOf(p.length)
+                    if (org.openmcx.client.ice.Stun.isStun(data)) agent.receive(stream, component, data, org.openmcx.client.ice.StunAddress(p.address.address, p.port))
+                    else received += data
+                    agent.tick()
+                }
+            }.apply { isDaemon = true; start() }
+        }
+
+        fun newAgent() = org.openmcx.client.ice.IceAgent(false, org.openmcx.client.ice.IceLocalSockets("127.0.0.1", audio.localPort, rtcp.localPort, floor.localPort), sender = { stream, component, packet, to ->
+            val socket = if (stream == org.openmcx.client.ice.IceStream.CONTROL) floor else if (component == 2) rtcp else audio
+            socket.send(DatagramPacket(packet, packet.size, InetSocketAddress(InetAddress.getByAddress(to.ip), to.port)))
+        })
+
+        /** TS 24.379 §8.2.2 step 9 e: the answer with this agent's attributes; the checks start on the offer's. */
+        fun answer(offer: String, answer: String): String {
+            agent.start(org.openmcx.client.ice.IceSdp.parse(offer)!!)
+            val media = LocalMedia("127.0.0.1", audio.localPort, floor.localPort, 777)
+            val sdp = McpttSdp.answer(McpttSdp.remote(offer), media)
+            return org.openmcx.client.ice.IceSdp.write(sdp, agent.local)
+        }
+
+        override fun close() { running = false; audio.close(); rtcp.close(); floor.close() }
+    }
+
+    /**
+     * TS 24.379 §8.2.1 with RFC 8445 (as the Linux client's pre_session_agent): the client, controlling, runs the checks
+     * from the answer on and answers the participating function's; both agents complete; the status reports it.
+     */
+    @Test fun iceCompletesWithTheParticipatingFunctionsAgent() = runBlocking {
+        ServerIce().use { server ->
+            val lab = start(answerSdp = server::answer)
+            lab.service.preSession.establish()
+            waitFor("client ICE completed") { lab.service.preSession.status.value!!.ice == "completed" }
+            waitFor("server ICE completed") { server.agent.state == org.openmcx.client.ice.IceState.COMPLETED }
+            val offer = McpttSdp.remote(String(preInvite(lab).body))
+            // The participating function's selected pairs are the client's host candidates (no NAT).
+            assertEquals(org.openmcx.client.ice.StunAddress.ipv4("127.0.0.1", offer.audioPort), server.agent.selected(org.openmcx.client.ice.IceStream.AUDIO, 1))
+            assertEquals(org.openmcx.client.ice.StunAddress.ipv4("127.0.0.1", offer.audioPort + 1), server.agent.selected(org.openmcx.client.ice.IceStream.AUDIO, 2))
+            assertEquals(org.openmcx.client.ice.StunAddress.ipv4("127.0.0.1", offer.floorPort), server.agent.selected(org.openmcx.client.ice.IceStream.CONTROL, 1))
+            assertTrue(server.agent.requestsAnswered > 0)
+            val status = lab.service.preSession.status.value!!
+            assertEquals("127.0.0.1:${server.audio.localPort}", status.iceSelected)
+            assertFalse(status.iceNeedsUpdatedOffer)
+            assertTrue(lab.service.preSession.usable)
+            // A group call over the session: the Connect on the control channel, acknowledged to the selected pair.
+            val call = async(Dispatchers.Default) { lab.service.groupCall(group) }
+            waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+            val connect = connect(McpcSessionType.PREARRANGED, group = group).encode()
+            server.floor.send(DatagramPacket(connect, connect.size, InetSocketAddress("127.0.0.1", offer.floorPort)))
+            waitFor("Acknowledge on the selected pair") { server.received.any { McpcMessage.isMcpc(it, it.size) } }
+            assertEquals("established", call.await().state)
+        }
+    }
+
+    /**
+     * RFC 8445 §9 with TS 24.379 §8.3.1.2: the participating function's offer with new ICE credentials restarts ICE:
+     * the answer carries this client's new credentials, and the checks complete again.
+     */
+    @Test fun anOfferWithNewIceCredentialsRestartsIce() = runBlocking {
+        ServerIce().use { server ->
+            val lab = start(answerSdp = server::answer)
+            lab.service.preSession.establish()
+            waitFor("ICE completed") { lab.service.preSession.status.value!!.ice == "completed" }
+            val firstUfrag = org.openmcx.client.ice.IceSdp.parse(String(preInvite(lab).body))!!.ufrag
+            server.agent = server.newAgent()
+            val offer = org.openmcx.client.ice.IceSdp.write(McpttSdp.offer(LocalMedia("127.0.0.1", server.audio.localPort, server.floor.localPort, 777)), server.agent.local)
+            // The participating function is the offerer: it should be controlling, but stays controlled here; the
+            // client keeps its role (RFC 8445 §7.3.1.1 repairs a conflict, none arises).
+            inSession(lab, "UPDATE", listOf(Part("application/sdp", offer.toByteArray())))
+            val ok = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+            assertEquals(200, ok.status)
+            val answered = org.openmcx.client.ice.IceSdp.parse(String(ok.body))!!
+            assertTrue(answered.ufrag != firstUfrag)
+            server.agent.start(answered)
+            waitFor("restarted ICE completed") { server.agent.state == org.openmcx.client.ice.IceState.COMPLETED && lab.service.preSession.status.value!!.ice == "completed" }
+            assertEquals(1, lab.service.preSession.status.value!!.iceRestarts)
+        }
     }
 
     @Test fun theUsersModificationAndRelease() = runBlocking {

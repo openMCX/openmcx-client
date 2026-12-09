@@ -22,6 +22,13 @@ import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
 import org.openmcx.client.body.ResourceLists
 import org.openmcx.client.client.Icsi
+import org.openmcx.client.ice.IceAgent
+import org.openmcx.client.ice.IceLocalSockets
+import org.openmcx.client.ice.IceSdp
+import org.openmcx.client.ice.IceState
+import org.openmcx.client.ice.IceStream
+import org.openmcx.client.ice.Stun
+import org.openmcx.client.ice.StunAddress
 import org.openmcx.client.mcvideo.CallProtection
 import org.openmcx.client.security.KeyMessage
 import org.openmcx.client.security.SrtpError
@@ -45,10 +52,18 @@ import java.net.InetSocketAddress
 //
 // The media: the session's speech, RTCP and floor sockets are bound for its lifetime; a call over it uses them (its
 // MediaSession keeps them open at the end). The control channel has one reader, this class's: "MCPC" messages go to the
-// state machine, floor control to the call's floor participant. The offer carries host candidates only (the PARITY_PLAN
-// decision: UDP to the server network, as every Android call): the phone runs no connectivity checks and answers no
-// STUN, so a participating function running ICE finds it failed and sends to the default addresses (the OpenMCX server
-// does: it records the failure only).
+// state machine, floor control to the call's floor participant.
+//
+// ICE (TS 24.379 §4.9, §8.2.1 steps 1 and 9; RFC 8445), as the Linux client's pre_session_agent: this client is the
+// controlling agent (the offerer), its host candidates on the speech RTP, RTCP and floor sockets ([IceAgent], a port of
+// the OpenMCX agent the Linux client runs). The checks start on the first answer with ICE attributes (§6.1.4); the
+// participating function's checks are answered from the start (early checks, §7.3); new credentials in the
+// participating function's offer or in an answer restart ICE (§9) with a new agent and new credentials of this client.
+// STUN on the session's sockets (RFC 7983) goes to the agent: the floor socket's through this class's reader, the
+// speech socket's through the call's MediaSession during a call ([MediaSession.stunSink]) and this class's reader
+// outside one, the RTCP socket's through this class's reader. Once ICE completed, the control channel and the calls'
+// media go to the selected pair's addresses ([selectedRemote]; with host candidates on both sides they are the SDP's).
+// The status reports the agent's state ("ice"), as the Linux client's.
 //
 // Lifecycle: as the MCData session (mcdata/PreEstablished.kt): the refresh on the wall clock (Doze), the dialog kept
 // across a lost flow and refreshed with the new Contact, or made anew, on the next MCPTT authorisation.
@@ -60,7 +75,9 @@ import java.net.InetSocketAddress
 // re-INVITE), and those offered by re-INVITE (manual commencement: the PCK of its offer, the group's GMK, an ad hoc
 // call's preconfigured group's GMK).
 //
-// Not implemented: ICE connectivity checks; the location of the REFER
+// Not implemented: server-reflexive candidates (no STUN server is provisioned; as the Linux client) and consent
+// freshness (RFC 7675: keep-alives only, as the Linux client); the updated offer of RFC 8445 §8.1.2 when the
+// nominated local candidate is peer-reflexive (the Linux client reports it only); the location of the REFER
 // (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
@@ -87,6 +104,14 @@ data class McpttPreSessionStatus(
     val releaseReason: String? = null,
     val audioPort: Int? = null,
     val floorPort: Int? = null,
+    /** RFC 8445: the session's ICE agent: none, gathered, checking, completed, failed (as the Linux client's status). */
+    val ice: String = "none",
+    /** RFC 8445 §8.1.2: a nominated local candidate is not the SDP's default (a NAT's mapping, peer-reflexive). */
+    val iceNeedsUpdatedOffer: Boolean = false,
+    /** The selected pair's remote address of the speech RTP, once ICE completed ("host:port"). */
+    val iceSelected: String? = null,
+    /** ICE restarts (RFC 8445 §9): new credentials in an offer or an answer. */
+    val iceRestarts: Int = 0,
 )
 
 class McpttPreSession internal constructor(private val svc: McpttService) {
@@ -118,6 +143,12 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     private var reader: Job? = null
     private var refresher: Job? = null
     private val origin = McpttSdp.Origin()
+    /** RFC 8445: the session's ICE agent (null: none, an address that is not IPv4); [iceJob] its readers and timer. */
+    @Volatile internal var ice: IceAgent? = null
+    @Volatile private var iceRemote: String? = null
+    @Volatile private var iceRestarts = 0
+    private var iceJob: Job? = null
+    /** Without an agent (an IPv6 address): the host candidates are still offered, with these credentials. */
     private val ufrag = newId().take(8)
     private val password = newId() + newId().take(8)
 
@@ -130,7 +161,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     private fun publish() {
         _status.value = McpttPreSessionStatus(phase, uri, dialog?.callId, control.state.name.lowercase().replace('_', '-'), implicit,
             call?.id, calls, lastControl, local?.floorPriority, refreshes, modified, resumed, reestablished, error, releaseReason,
-            ports?.audioPort, ports?.floorPort)
+            ports?.audioPort, ports?.floorPort, ice?.state?.name?.lowercase() ?: "none", ice?.needsUpdatedOffer() == true,
+            ice?.selected(IceStream.AUDIO, 1)?.toString(), iceRestarts)
     }
 
     /**
@@ -177,6 +209,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         // calls over the session being keyed end to end (as the Linux client's session offer).
         local = LocalMedia(address, bound.audioPort, bound.floorPort, McpttSdp.newFloorSsrc(), queueing = svc.client.mcpttFloorQueue,
             implicitRequest = implicit, protected = svc.protectedMedia)
+        // TS 24.379 §8.2.1 step 1 (RFC 8445 §5.1.1.1): the agent and its host candidates; its checks answered at once.
+        newAgent(); iceRemote = null
+        startIce(bound)
         publish()
         val request = svc.ua.newRequest("INVITE", preUri, NameAddr(preUri))
         svc.commonHeaders(request, initialInvite = true)
@@ -194,6 +229,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         dialog = d
         uri = response.headers["Contact"]?.let { runCatching { NameAddr.parse(it).uri }.getOrNull() } ?: d.remoteTarget
         remote = sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }
+        if (remote != null) iceMedia(sdpOf(response)!!)
         if (remote == null) { runCatching { svc.ua.send(svc.ua.inDialog(d, "BYE"), d) }; fail("2xx without a usable SDP answer"); throw CallError("pre-established session: $error") }
         // TS 24.380 §4.3: the Acknowledge carries the participating function's "mc_floor_ssrc".
         control.ssrc = controlSsrc(remote!!)
@@ -210,6 +246,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     private fun fail(why: String) {
         error = why; phase = "failed"
+        stopIce()
         ports?.close(); ports = null
         publish()
         event("failed: $why")
@@ -218,14 +255,119 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     private fun sdpOf(message: org.openmcx.client.sip.SipMessage) =
         Multipart.parse(message.contentType, message.body).firstOrNull { it.mediaType == "application/sdp" }?.text
 
-    /** TS 24.379 §8.2.1 steps 9-10 with RFC 8839 §5.1, §5.4: the session's offer with its host candidates. */
-    private fun offer(media: LocalMedia = local!!): String = withIce(McpttSdp.offer(media, origin), ufrag, password,
-        media.address, media.audioPort, media.audioPort + 1, if (media.floorControl) media.floorPort else null)
+    /** TS 24.379 §8.2.1 steps 9-10 with RFC 8839 §5.1, §5.4: the session's offer with its agent's credentials and candidates. */
+    private fun offer(media: LocalMedia = local!!): String = iceSdp(McpttSdp.offer(media, origin), media, media.floorControl)
 
     /** The session's answer to the participating function's offer (§8.3.1.2 step 2 a), its "mc_priority" returned (TS 24.380 §14.3.3). */
     private fun answer(offer: RemoteMedia, media: LocalMedia = local!!): String =
-        withIce(McpttSdp.answer(offer, media, origin), ufrag, password, media.address, media.audioPort, media.audioPort + 1,
-            if (offer.floorControl && media.floorControl) media.floorPort else null)
+        iceSdp(McpttSdp.answer(offer, media, origin), media, offer.floorControl && media.floorControl)
+
+    private fun iceSdp(sdp: String, media: LocalMedia, control: Boolean): String = ice?.let { IceSdp.write(sdp, it.local, control) }
+        ?: withIce(sdp, ufrag, password, media.address, media.audioPort, media.audioPort + 1, if (control) media.floorPort else null)
+
+    // ICE (RFC 8445), as the Linux client's pre-established session.
+
+    /** RFC 8445 §5.1.1.1, §5.3: a controlling agent with host candidates on the session's sockets (null for a non-IPv4 address). */
+    private fun newAgent() {
+        val p = ports ?: return
+        val l = local ?: return
+        ice = runCatching {
+            IceAgent(true, IceLocalSockets(l.address, p.audioPort, p.audioPort + 1, p.floorPort), sender = { stream, component, packet, to ->
+                val socket = when { stream == IceStream.CONTROL -> p.floor; component == 2 -> p.rtcp; else -> p.audio }
+                socket.send(DatagramPacket(packet, packet.size, InetSocketAddress(java.net.InetAddress.getByAddress(to.ip), to.port)))
+            })
+        }.onFailure { event("no ICE agent: ${it.message}") }.getOrNull()
+    }
+
+    /**
+     * TS 24.379 §8.2.1 ("Upon receiving a SIP 2xx response ... shall interact with the media plane"), §8.3.1.1, §8.3.1.2
+     * (as the Linux client's pre_session_media): the ICE attributes of the participating function's answer or offer: the
+     * first starts the checks (RFC 8445 §6.1.4); new credentials restart them (§9) with a new agent of this client, whose
+     * credentials the next answer or offer carries. Returns whether ICE restarted.
+     */
+    private fun iceMedia(sdp: String): Boolean {
+        val agent = ice ?: return false
+        val described = runCatching { IceSdp.parse(sdp) }.onFailure { event("ICE attributes refused: ${it.message}") }.getOrNull() ?: return false
+        val previous = iceRemote
+        iceRemote = described.ufrag
+        try {
+            if (agent.state == IceState.GATHERED) {
+                agent.start(described)
+                event("ICE checks started (${described.audio.size + described.control.size} candidates of the participating function)")
+            } else if (described.ufrag != previous) {
+                newAgent()
+                ice?.start(described)
+                iceRestarts++
+                event("ICE restarted (new credentials of the participating function)")
+                publish()
+                return true
+            }
+        } catch (e: Exception) { event("ICE not started: ${e.message}") }
+        publish()
+        return false
+    }
+
+    /** The session's STUN readers (RFC 7983: RTCP always, speech outside a call) and the agent's timer; the outcome reported once. */
+    private fun startIce(p: MediaPorts) {
+        iceJob?.cancel()
+        p.rtcp.soTimeout = SOCKET_TIMEOUT_MS
+        iceJob = svc.scope.launch(Dispatchers.IO) {
+            launch { stunReader(p.rtcp, IceStream.AUDIO, 2) { false } }
+            // The speech socket is the call's while its media runs (its MediaSession reads it and hands STUN on).
+            launch { stunReader(p.audio, IceStream.AUDIO, 1) { call?.media?.isStarted == true } }
+            var last: IceState? = null
+            while (isActive && !p.audio.isClosed) {
+                val agent = ice
+                agent?.tick()
+                val state = agent?.state
+                if (state != last) {
+                    if (state == IceState.COMPLETED || state == IceState.FAILED)
+                        event("ICE ${state.name.lowercase()}" + (agent.selected(IceStream.AUDIO, 1)?.let { ", speech to $it" } ?: "") +
+                            if (agent.needsUpdatedOffer()) " (nominated local candidate not the default)" else "")
+                    last = state
+                    publish()
+                }
+                delay(if (state == IceState.CHECKING) IceAgent.TA else 200)
+            }
+        }
+    }
+
+    private fun stopIce() { iceJob?.cancel(); iceJob = null; ice = null; iceRemote = null }
+
+    private suspend fun stunReader(socket: java.net.DatagramSocket, stream: IceStream, component: Int, paused: () -> Boolean) {
+        val buffer = ByteArray(1500)
+        while (kotlinx.coroutines.currentCoroutineContext().isActive && !socket.isClosed) {
+            if (paused()) { delay(50); continue }
+            val packet = DatagramPacket(buffer, buffer.size)
+            try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { if (socket.isClosed) return else continue }
+            // Speech outside a call (none is sent to an idle session) is dropped, as before.
+            if (Stun.isStun(buffer, packet.length)) stun(stream, component, buffer.copyOf(packet.length), packet.socketAddress as InetSocketAddress)
+        }
+    }
+
+    /** RFC 8445 §7: a STUN packet of the session's sockets to its agent. */
+    internal fun stun(stream: IceStream, component: Int, packet: ByteArray, from: InetSocketAddress) {
+        val agent = ice ?: return
+        val address = from.address?.address ?: return
+        agent.receive(stream, component, packet, StunAddress(address, from.port))
+    }
+
+    /** A call's speech socket's STUN ([MediaSession.stunSink]). */
+    internal fun audioStun(packet: ByteArray, from: InetSocketAddress) = stun(IceStream.AUDIO, 1, packet, from)
+
+    /**
+     * RFC 8445 §8.1.1 / §12: once ICE completed, the media go to the selected pairs: the speech and control addresses
+     * of [r] replaced by theirs (the same as the SDP's with host candidates on both sides).
+     */
+    internal fun selectedRemote(r: RemoteMedia): RemoteMedia {
+        val agent = ice?.takeIf { it.state == IceState.COMPLETED } ?: return r
+        val speech = agent.selected(IceStream.AUDIO, 1)
+        val control = agent.selected(IceStream.CONTROL, 1)
+        // RemoteMedia has one address for both: a selection splitting them keeps the SDP's.
+        if (speech != null && control != null && speech.host != control.host) return r
+        val host = (speech ?: control)?.host ?: return r
+        return r.copy(address = host, audioPort = speech?.port ?: r.audioPort, floorPort = control?.port ?: r.floorPort)
+    }
 
     // The session timer (RFC 4028), as the MCData session's.
 
@@ -260,7 +402,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             return false
         }
         svc.ua.ack(d, svc.ua.lastSent[reinvite.callId] ?: reinvite)
-        sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }?.let { remote = it; control.ssrc = controlSsrc(it) }
+        sdpOf(response)?.let { sdp -> runCatching { McpttSdp.remote(sdp) }.getOrNull()?.let { remote = it; control.ssrc = controlSsrc(it); iceMedia(sdp) } }
         refreshes++
         timer(response.headers["Session-Expires"], ourRequest = true)
         publish()
@@ -283,7 +425,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         if (!response.isSuccess) throw CallError("modification: ${response.status} ${response.reason}", response.status)
         implicit = media.implicitRequest
         local = media
-        sdpOf(response)?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }?.let { remote = it }
+        sdpOf(response)?.let { sdp -> runCatching { McpttSdp.remote(sdp) }.getOrNull()?.let { remote = it; iceMedia(sdp) } }
         modified++
         publish()
         event("modified by ${request.method}: implicit floor request $implicit")
@@ -312,6 +454,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         call = null
         dialog = null
         reader?.cancel(); reader = null
+        stopIce()
         if (!keepPorts) { ports?.close(); ports = null }
         phase = "released"; releaseReason = why
         publish()
@@ -539,8 +682,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 val packet = DatagramPacket(buffer, buffer.size)
                 try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { break }
                 val raw = buffer.copyOf(packet.length)
-                // An ICE connectivity check (not answered: ICE is not implemented), never a control message.
-                if (org.openmcx.client.mcvideo.CallProtection.isStun(raw)) continue
+                // RFC 7983: an ICE connectivity check (or keep-alive) of the control channel, to the agent.
+                if (Stun.isStun(raw)) { stun(IceStream.CONTROL, 1, raw, packet.socketAddress as InetSocketAddress); continue }
                 val media = call?.media
                 // TS 24.380 §13.3.3: protected, a packet that does not authenticate is dropped, never read in the clear.
                 val clear = if (!svc.protectedFloor) raw else controlKeys()?.unprotectControl(raw)
@@ -558,7 +701,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val clear = message.encode()
         val data = if (!svc.protectedFloor) clear else controlKeys()?.protectControl(clear)
             ?: return event("control: $message not sent: no usable floor key")
-        withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(data, data.size, InetSocketAddress(r.address, r.floorPort))) }
+        val to = selectedRemote(r)
+        withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(data, data.size, InetSocketAddress(to.address, to.floorPort))) }
         event("control → $message")
     }
 
@@ -646,13 +790,14 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             (c.keys.first?.let { "PCK %08x".format(it.csbId) } ?: "GMK %08x".format(c.keys.second!!.csbId)))
         m.keepPorts = true
         m.externalFloor = true
+        m.stunSink = ::audioStun
         c.media = m
         c.sessionUri = connect.sessionIdentity ?: c.sessionUri
         // TS 24.379 §17.2.2.2.1 (2xx 3)): an ad hoc call's group identity, when the REFER's 2xx did not give it.
         if (c.type == CallType.ADHOC && c.groupId == null) c.groupId = connect.groupIdentity
         // TS 24.380 §9.3.2.4.10 step 1 g: a first-to-answer call's Connect names the user who answered.
         if (c.firstToAnswer && connect.invitedUser != null) c.peer = connect.invitedUser
-        val r = remote!!.copy(floorControl = !noControl)
+        val r = selectedRemote(remote!!).copy(floorControl = !noControl)
         c.floorPriority = r.floorPriority
         m.start(r, priority = c.floorPriority, implicit = implicitOffered && !noControl, indicator = { svc.indicatorOf(c, callLocal, r) })
         if (c.ambientRole == "listened-to") m.floor.grantExpected = true
@@ -689,6 +834,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val info = parts.firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { runCatching { McpttInfo.parse(it.text) }.getOrNull() }
         val sdp = parts.firstOrNull { it.mediaType == "application/sdp" }?.text
         val offer = sdp?.let { runCatching { McpttSdp.remote(it) }.getOrNull() }
+        // RFC 8445 §9 (TS 24.379 §8.3.1.2): an offer with new ICE credentials restarts ICE before the answer is built.
+        if (offer != null) iceMedia(sdp)
         timer(request.headers["Session-Expires"], ourRequest = false)
         val timerHeaders = request.headers["Session-Expires"]?.let { listOf("Session-Expires" to it, "Require" to "timer") } ?: emptyList()
         val c = call
@@ -820,6 +967,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             (c.keys.first?.let { "PCK %08x".format(it.csbId) } ?: "GMK %08x".format(c.keys.second!!.csbId)))
         m.keepPorts = true
         m.externalFloor = true
+        m.stunSink = ::audioStun
         c.media = m
         val waiting = CompletableDeferred<McpcMessage?>()
         pending = waiting
@@ -887,6 +1035,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val p = ports ?: return null
         val l = local ?: return null
         reader?.cancelAndJoin(); reader = null
+        stopIce()
         ports = null
         publish()
         event("media handed to the call replacing it (audio ${p.audioPort}, floor ${p.floorPort})")

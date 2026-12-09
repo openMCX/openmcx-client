@@ -119,14 +119,19 @@ UNITS = [
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
     # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103
     # are skipped unless the fixture grants client-a the MCData ad hoc alert, "adhoc_alert" and "adhoc_alert_cancel"); the
-    # MCPTT ad hoc call following an ad hoc group emergency alert within the session (S105).
-    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85, (100, 105)),
+    # MCPTT ad hoc call following an ad hoc group emergency alert within the session (S105); ICE completed for the MCPTT
+    # sessions on the server and the clients (S130, RFC 8445).
+    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85, (100, 105), 130),
          also=["S1"]),
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
     # scenarios are homed in pre-established.
     unit("pre-established-split", ["mcptt", "pre-established", "split", "peer"], PM + ["--fixture-arg=--split"],
          ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
+    # ICE behind a NAT (RFC 8445): client-a on its own network behind a NAT router (androidlab.py --nat-client), its
+    # pre-established session's call working both ways on the pairs ICE selected (S131).
+    unit("nat", ["mcptt", "pre-established", "nat"], ["--pre-established", "--nat-client", "client-a"], ["S1", "S131"],
+         also=["S1"]),
     # Protected calls over an MCPTT pre-established session: offered by Connect (S107: a group call keyed with the GMK, a
     # private call with the caller's PCK of its PCK I_MESSAGE); originated over it, a first-to-answer call keyed by the
     # key re-INVITE, and a private call offered by re-INVITE (S108).
