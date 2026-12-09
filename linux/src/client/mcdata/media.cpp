@@ -265,12 +265,19 @@ void Client::mcdata_session_priority_state(mcdata::Info &info, const std::string
     mcdata_priority_group_ = target;
     // TS 24.282 clause 6.2.8.1.1: an emergency group communication, with the MCData emergency state set.
     info.emergency = true;
-    info.alert = with_alert; // TS 24.282 clause 6.2.8.1.1 step 3a or step 4
+    // <alert-ind>: with the MCData emergency state clear (p2 3)a), 4)), or set and the alert state "MDEA 1: no-alert"
+    // (p1 3)a), 4)), "true" for an alert the user asked for, "false" otherwise. With the state set and an alert of the
+    // user's already outstanding (MDEA 2, 3 or 4) neither applies: no <alert-ind>, and the alert state is left alone.
+    const bool alert_ind = !mcdata_emergency_ || mdea_ == 1;
+    if (alert_ind)
+      info.alert = with_alert;
+    else
+      info.alert.reset();
     mdegc_ = 2;
     if (mdeg_ != 2) mdeg_ = 4;
     mcdata_session_emergency_ = true;
     mcdata_emergency_ = true;
-    if (with_alert) {
+    if (with_alert && alert_ind) {
       // TS 24.282 clause 6.2.8.1.1 step 3: the alert needs its own authorisation (clause 6.2.8.1.6) and location.
       require_mcdata_profile({"allow-activate-emergency-alert"});
       mdea_ = 2; // MDEA 2: emergency-alert-confirm-pending
@@ -525,6 +532,9 @@ void Client::mcdata_group_priority(bool emergency, bool enable, bool with_alert)
     info.emergency = enable;
     info.alert = false;
     if (enable) { // TS 24.282 clause 6.2.8.1.1
+      // with the MCData emergency state set and an alert of the user's outstanding (not "MDEA 1"), neither step 3 nor
+      // step 4 applies: no <alert-ind> (as in mcdata_session_priority_state)
+      if (mcdata_emergency_ && mdea_ != 1) info.alert.reset();
       mdegc_ = 2;
       if (mdeg_ != 2) mdeg_ = 4;
       mcdata_emergency_ = true;
@@ -547,6 +557,7 @@ void Client::mcdata_group_priority(bool emergency, bool enable, bool with_alert)
         info.originated_by = mcdata_group_alert_originator_;
       }
     } else if (mdea_ == 1) { // TS 24.282 clause 6.2.8.1.3 p3 (the first case): MDEA 1
+      info.alert.reset();       // p3 1): <emergency-ind> "false" only
       mdeg_ = 3;                // p3 3)
       mcdata_emergency_ = false; // p3 2)
     } else if (!with_alert) {
