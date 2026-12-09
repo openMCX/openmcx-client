@@ -1240,6 +1240,12 @@ class DebugControl(private val context: Context) {
         // TS 24.379 §10.1.3.2: the conference event subscription and the participants its notifications list.
         .put("conference", JSONObject().put("subscribed", call.conferenceSubscribed).put("version", call.conferenceVersion ?: JSONObject.NULL)
             .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants)))
+        // TS 24.379 §6.3.3.3: an acknowledged group call that went ahead without all required members (warning 111) or
+        // was abandoned (112), the <non-acknowledged-user> list of the SIP INFO and the in-dialog notices.
+        .put("acknowledged_call", if (call.acknowledgement == null && call.nonAcknowledgedUsers.isEmpty() && call.acknowledgementNotices == 0) JSONObject.NULL
+            else JSONObject().put("outcome", call.acknowledgement ?: JSONObject.NULL)
+                .put("proceeded_without_required", call.acknowledgement == "proceeded-without-required")
+                .put("non_acknowledged_users", JSONArray(call.nonAcknowledgedUsers)).put("notices", call.acknowledgementNotices))
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)

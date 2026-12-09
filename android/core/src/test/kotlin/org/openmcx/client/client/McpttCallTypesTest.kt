@@ -642,6 +642,43 @@ class McpttCallTypesTest {
     }
 
     /**
+     * TS 24.379 §6.3.3.3: a group call answered 200 (OK) with warning 111 went ahead without all required members; the
+     * SIP INFO request (Info-Package g.3gpp.mcptt-info) with the <non-acknowledged-user> list after the ACK is answered
+     * 200 (OK) and kept with the call, as the in-dialog SIP MESSAGE notice of steps 1) b), c); the group's priority
+     * states are untouched. A call answered without the warning shows nothing; a 480 with warning 112 is "abandoned".
+     */
+    @Test
+    fun acknowledgedGroupCall() = runBlocking {
+        var warning: String? = "399 mcx.test \"111 group call proceeded without all required group members\""
+        val lab = start(headersFor = { r -> if (r.method == "INVITE" && r.to.tag == null && warning != null) listOf("Warning" to warning!!) else emptyList() },
+            statusFor = { r -> if (r.method == "INVITE" && r.to.tag == null && warning?.contains("\"112 ") == true) 480 else null },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        assertEquals("proceeded-without-required", call.acknowledgement)
+        assertTrue(call.nonAcknowledgedUsers.isEmpty())
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        reinviteFromCore(lab, invite, McpttInfo(requestUri = alice, callingGroupId = group, nonAcknowledgedUsers = listOf(bob, carol)), "z9hG4bKak1", "INFO")
+        waitFor("list") { call.nonAcknowledgedUsers.isNotEmpty() }
+        assertEquals(listOf(bob, carol), call.nonAcknowledgedUsers)
+        assertEquals(GroupPriorityStates(), lab.service.groupStore.of(group))
+        fromCore(lab.core, "MESSAGE", invite.callId, "text/plain" to "group call proceeded without all required group members".toByteArray(),
+            toTag = invite.from.tag, branch = "z9hG4bKak2")
+        assertEquals(200, lab.core.answer().status)
+        waitFor("notice") { call.acknowledgementNotices == 1 }
+        lab.service.hangup(call)
+        waitFor("released") { lab.service.calls.value.none { it.state != "released" } }
+        warning = null
+        val plain = lab.service.groupCall(group)
+        assertNull(plain.acknowledgement)
+        lab.service.hangup(plain)
+        waitFor("released") { lab.service.calls.value.none { it.state != "released" } }
+        warning = "399 mcx.test \"112 group call abandoned due to required group members not part of the group session\""
+        assertTrue(runCatching { lab.service.groupCall(group) }.isFailure)
+        waitFor("abandoned") { lab.service.history.any { it.acknowledgement == "abandoned" } }
+        lab.client.stop()
+    }
+
+    /**
      * TS 24.379 §6.2.8.3.2 with its alert: <emergency-ind> and <alert-ind> "true" and the alert's location (3) b));
      * "MEPC 2", "MEPP 4", "MPEA 2" and the MCPTT emergency state set as it goes; the 2xx (§6.2.8.3.4) "MEPC 3", "MEPP 2",
      * "MPEA 3". The cancel with the alert (§6.2.8.3.6 third case) sends <alert-ind> "false", "MPEA 4", the state

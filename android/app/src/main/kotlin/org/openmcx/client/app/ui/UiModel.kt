@@ -82,6 +82,9 @@ data class CallItem(
     val service: String? = null,
     /** TS 24.379 §11.1.6.2.2.4: the ambient listening call is being terminated, with this release reason. */
     val terminating: String? = null,
+    /** TS 24.379 §6.3.3.3: the group call went ahead without all its required members; those that did not answer. */
+    val withoutRequired: Boolean = false,
+    val nonAcknowledged: List<String> = emptyList(),
 )
 
 /** A call-back request another user sent this user (TS 24.379 §11.1.5.2.2). */
@@ -511,7 +514,8 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
         return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.lastFloorEvent, limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
-            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating)
+            call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating,
+            call.acknowledgement == "proceeded-without-required" || call.acknowledgementNotices > 0, call.nonAcknowledgedUsers)
     }
     // A hidden ambient listening call (the listened-to user's, TS 24.379 §11.1.6.2.0, §11.1.6.2.1.1, §11.1.6.2.1.2) is not shown.
     val calls = mcptt?.calls?.value?.filter { !it.hidden } ?: emptyList()

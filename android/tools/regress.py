@@ -109,6 +109,9 @@ UNITS = [
     unit("remote-affiliation", ["mcptt", "mcvideo", "affiliation"],
          ["--mcvideo", "--priority", "--monitor-group", "--fixture-arg=--remote-affiliation"],
          ["S1", "S16", "S19", "S23", "V6"], also=["S1", "S16"]),
+    # Acknowledged group calls (TS 24.379 clause 6.3.3.3): the fixture's groups with bob as required member, alice the
+    # originator told of warning 111, the <non-acknowledged-user> list of the SIP INFO request, and warning 112.
+    unit("acknowledged", ["mcptt", "failure"], ["--fixture-arg=--acknowledged-groups"], ["S1", "S120"], also=["S1"]),
     # MCData media plane, IP connectivity, enhanced status, message store and functional aliases; S67 talks to the
     # Linux reference client as client-d (--peer-image).
     unit("mcdata", ["mcdata", "media-plane", "peer"], PM, ["S1", "S6"] + keys("S", (60, 67), (80, 82), 84),

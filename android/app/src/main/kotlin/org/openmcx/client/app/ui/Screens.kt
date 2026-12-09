@@ -960,6 +960,11 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
             }
             Text(call.title, color = Mcx.Ink, style = CallTitle)
             call.alias?.let { Text(it, color = Mcx.Ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag(Tags.CALL_ALIAS)) }
+            // TS 24.379 §6.3.3.3: warning 111, and the <non-acknowledged-user> list of the SIP INFO request.
+            if (call.withoutRequired || call.nonAcknowledged.isNotEmpty())
+                Text("Proceeded without all required members" +
+                    (if (call.nonAcknowledged.isEmpty()) "" else ": not acknowledged by ${call.nonAcknowledged.joinToString { it.short() }}"),
+                    color = Mcx.Muted, style = MaterialTheme.typography.bodyMedium)
             if (call.members.isNotEmpty()) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     call.members.forEach { member ->
