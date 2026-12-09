@@ -15,6 +15,8 @@ regression runner `tools/regress.py` ([REGRESSION.md](REGRESSION.md)) runs the l
 | MCVideo signalling scenarios V1-V5 (`tests/scenarios.py LAB V1 V2 V3 V4 V5`), phase 7 | Two redroid 15 clients and the Linux reference client, server `openmcx-all:mcdpre-800c657`; protected lab with XML confidentiality and integrity | 35 of 35, with S2, S3, S12 and S16 in the same run (79 of 79). See [VIDEO.md](VIDEO.md#signalling-on-redroid-phase-7) |
 | JVM unit tests, after phase 7 (MCVideo affiliation) | Docker, JDK 17 | 454 passed, 0 failed (2026-11-25, branch `android-p7b`; `McvideoProceduresTest` new) |
 | Scenarios S1-S6, S16, V1-V6, after phase 7 | Three redroid 15 clients, server `openmcx-all:mcdpre-800c657`; a protected lab (XML confidentiality and integrity) and an unprotected one, both `--mcvideo --priority` | Protected 134 of 136 (two S5 floor checks: MCPTT ad hoc floor control is not protected); unprotected 135 of 135. See [VIDEO.md](VIDEO.md#affiliation-and-the-re-runs-after-phase-7) |
+| JVM unit tests, coverage-90 | Docker, JDK 17 | 919 passed, 0 failed (2026-12-08, branch `conformance-90-android`) |
+| Lab regression, coverage-90 (`tools/regress.py --all --jobs 1`) | redroid 15, server `openmcx-all:cov90-merge-d24151c`, APK e3e1642 | 143 of 146 scenario runs passed, S30 on its rerun (1914 of 1916 checks in all); S101 and S102 failed on two server faults. With them fixed (openmcx-server 4e2ef30) the `pre-established` unit passes, 17 of 17 |
 
 In S9, 91-97% of the payloads arrived at each listener, all unchanged, with 52-57 reordered. In S10 the access time was
 4-10 ms and mouth-to-ear 47-72 ms. Some S10 mouth-to-ear samples are large negative numbers: a listener reported no

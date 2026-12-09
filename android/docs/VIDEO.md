@@ -409,7 +409,7 @@ CONFORMANCE.md, MCVideo):
   §11.2.1.5) and the group geographic area notice changes the affiliation (§11.2.1.4).
 - **Ad hoc alert:** an MCVideo ad hoc group emergency alert is not sent without the phone's location (§12.1A.1.1 5)).
 
-### Since phase 7 (unit tests only, no lab run yet)
+### Since phase 7 (coverage-90)
 
 Rows in CONFORMANCE.md, "MCVideo" and "Pre-established sessions":
 - **Transmission control:** messages out of state are discarded and incorrect fields ignored; a revoke can queue the

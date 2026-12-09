@@ -101,7 +101,7 @@ all **fixed on openmcx-server branch `android-server-faults`**, not yet on the s
 - Still open: the MCPTT pre-established session: the server records ICE as failed for a phone that answers no STUN and
   uses the SDP addresses (works on the lab; a NATed phone would need latching).
 
-## Coverage-90, MCPTT and MCVideo (unit-tested, no lab run yet)
+## Coverage-90 (lab-run 2026-12-08, TEST_REPORT.md)
 
 What the Linux client's coverage-90 work added ([coverage-90/PLAN.md](coverage-90/PLAN.md)), ported since the phases below:
 - **MCPTT:** 'Releasing' at a hang-up, the pre-emptive request, speech in pending Release, SDP without `mc_floor_ssrc`
@@ -110,6 +110,10 @@ What the Linux client's coverage-90 work added ([coverage-90/PLAN.md](coverage-9
 - **MCVideo:** the transmission control rules, transmission control of server calls under the CSK, busy refusals and
   ambient viewing rights, affiliation rules and group areas, the emergency and imminent peril states, alias group
   binding, the remote change of the selected group, and the pre-established session with its calls (V7 to V10).
+- **MCData:** unknown information elements skipped, Extended application IDs, messages and files for an application,
+  conversation threads, the file metadata, a KMS Redirect Response, the user profile's rights, one-to-one emergency
+  alerts and their states, ad hoc group emergency alerts, ad hoc communications on an alert's group, rejoined and within
+  the pre-established session, group dynamic data (S100 to S104).
 
 ## Phases
 
