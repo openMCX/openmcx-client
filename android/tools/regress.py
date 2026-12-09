@@ -160,6 +160,13 @@ UNITS = [
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
          keys("S", (1, 6), 12, 16) + keys("V", (1, 6), 11) + keys("S", (60, 66), 80, 81, 83, 84, 106),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
+    # End-to-end security of MCData ad hoc group communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4; the
+    # fixture's --mcdata-adhoc-security names the preconfigured group whose GMK protects them) between the phones and the
+    # Linux reference client client-d both ways, and one-to-one SDS to a functional alias protected for the user the
+    # server's 300 selects (S105); S84 again with the ad hoc groups protected.
+    unit("mcdata-adhoc-security", ["mcdata", "protected", "peer"],
+         ["--protected", "--functional-alias", "--reference-client", "client-d", "--fixture-arg=--mcdata-adhoc-security"],
+         ["S1", "S105", "S84"], also=["S1", "S84"]),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
     # the client's own renewal before the Expiry time (integrity protection only) replaces the CSK, and a new CSK with
@@ -584,6 +591,7 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="list the (selected) units and their scenarios; no labs")
     parser.add_argument("--keep", action="store_true", help="keep each lab's lab/run/NAME directory (fixture, provisioning) after it is brought down")
     parser.add_argument("--out", type=Path, help="directory for the logs and the summary (default lab/run/regress-<stamp>)")
+    parser.add_argument("--prefix", default="rg", help="the start of the lab names (default rg; the run's time follows)")
     parser.add_argument("--no-rerun", action="store_true", help="do not re-run failed scenarios on a fresh lab")
     args = parser.parse_args(argv)
     problems = coverage(UNITS, scenario_keys())
@@ -608,7 +616,7 @@ def main(argv=None):
     if not (Path(args.server_tree) / "tools/prepare-prearranged-test.py").exists():
         parser.error(f"{args.server_tree} is not an openmcx-server checkout")
     stamp = datetime.datetime.now().strftime("%m%d%H%M%S")
-    prefix = f"rg{stamp}"
+    prefix = f"{args.prefix}{stamp}"
     out = (args.out or RUNS / f"regress-{stamp}").resolve()
     out.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()

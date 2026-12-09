@@ -21,7 +21,7 @@ import java.util.Base64
 import kotlin.random.Random
 
 /** Two users keyed by the OpenMCX KMS (the keytool vectors), with real MIKEY-SAKKE, for tests of protected communications. */
-internal class ProtectionFixture {
+internal class ProtectionFixture(private val adhocGroups: List<String> = emptyList()) {
     private val v = Json.parseToJsonElement(javaClass.getResource("/keytool-vectors.json")!!.readText()).jsonObject
     private fun s(k: String) = v[k]!!.jsonPrimitive.content
     private val now = v["ntp"]!!.jsonPrimitive.long
@@ -52,7 +52,7 @@ internal class ProtectionFixture {
             override suspend fun authenticate(original: ByteArray) = throw UnsupportedOperationException()
             override suspend fun openAuthenticated(sender: String, message: ByteArray) = throw UnsupportedOperationException()
         }
-        return McdataProtection(ClientConfig.Mcdata(user, "sip:mcdata@mcx.test", emptyList(), 1000, 10, protectPayload = true),
+        return McdataProtection(ClientConfig.Mcdata(user, "sip:mcdata@mcx.test", emptyList(), 1000, 10, protectPayload = true, adhocSecurityGroups = adhocGroups),
             profile, { keys }, { gmks })
     }
 

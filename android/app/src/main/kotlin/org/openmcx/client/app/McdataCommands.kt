@@ -10,6 +10,7 @@ import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.IpconService
 import org.openmcx.client.mcdata.IpconSession
 import org.openmcx.client.mcdata.MessageIds
+import org.openmcx.client.mcdata.determineAdhoc
 import org.openmcx.client.mcdata.sendAdhoc
 
 /**
@@ -18,7 +19,7 @@ import org.openmcx.client.mcdata.sendAdhoc
  */
 internal object McdataCommands {
     val NAMES = setOf("ipcon", "ipcon-ping", "ipcon-status", "sds-status", "sds-status-values", "sds-status-received",
-        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-gdd-subscribe", "mcdata-gdd-resubscribe", "mcdata-gdd-unsubscribe", "mcdata-gdd")
+        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-adhoc-determine", "mcdata-gdd-subscribe", "mcdata-gdd-resubscribe", "mcdata-gdd-unsubscribe", "mcdata-gdd")
 
     suspend fun execute(cmd: String, args: List<String>): Any = when (cmd) {
         // TS 24.282 §20.2.1: ipcon <MCData ID> | ipcon fa=<functional alias> | ipcon close
@@ -71,6 +72,13 @@ internal object McdataCommands {
                 ids.conversation(), ids.inReplyTo, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("group", sent.target).put("plane", sent.plane)
+                .put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("key_group", sent.keyGroup)
+        }
+        // TS 24.282 §24.2.7.2: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>>: the ad hoc group determination
+        "mcdata-adhoc-determine" -> {
+            val sds = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
+            val d = sds.determineAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(args.single()))
+            JSONObject().put("status", d.status).put("group", d.group).put("preconfigured_group", d.preconfiguredGroup).put("criteria", d.criteria)
         }
         // TS 24.282 §8.2.7: mcdata-gdd-subscribe <group> [fetch], mcdata-gdd-resubscribe <group>, mcdata-gdd-unsubscribe <group>,
         // mcdata-gdd (the data of each group)

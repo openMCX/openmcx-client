@@ -317,10 +317,17 @@ class McxClient(
     /** The GMKs of the MCPTT groups (the MCPTT service's, TS 33.180 clause 5.7), which also protect MCData payloads. */
     @Volatile var mcpttGroupKeys: org.openmcx.client.security.GroupKeys? = null
 
+    /**
+     * The GMK of a group, subscribed to (TS 24.481 §6.3.13.2.1) unless held or subscribed already, and awaited: the MCPTT
+     * service's, which holds the GMKs MCData payloads use too (the preconfigured group of an MCData ad hoc group, TS 24.282
+     * §24.1).
+     */
+    @Volatile var mcpttGroupKeyFetch: (suspend (String) -> org.openmcx.client.security.KeyMessage)? = null
+
     /** MCData payload protection (TS 24.282 clause 6.6.3, TS 33.180 clause 8.5), when MCData is configured. */
     val mcdataProtection: org.openmcx.client.mcdata.McdataProtection? = config.mcdata?.let {
         org.openmcx.client.mcdata.McdataProtection(it, config.security?.wireProfile, { keyClients[McService.MCDATA] },
-            { mcpttGroupKeys }, clock)
+            { mcpttGroupKeys }, clock, { group -> mcpttGroupKeyFetch?.invoke(group) })
     }
 
     private suspend fun provisionKeys(service: McService, token: String) {

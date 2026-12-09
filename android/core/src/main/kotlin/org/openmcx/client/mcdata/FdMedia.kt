@@ -72,7 +72,7 @@ internal object FdMedia {
         val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent,
             alert = if (emergency) s.alertIndication(target, group) else null)
         val payload = Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
-        val parts = s.targetParts(target, group, info, local) + payload
+        val parts = s.targetParts(c, target, group, info, local) + payload
         s.event("communication ${c.id}: file $name (${transferred.size} octets) to $target over the media plane")
         // TS 24.282 §10.2.5.2.3 8)d) (§6.2.8.3.3), 9)e)-f) (§6.2.8.1.2, §6.2.8.1.12): the Resource-Priority of the request,
         // or of the group's in-progress state; 8)a0), 9)c)-d): the states a priority request moves (§6.2.8.3.2,
@@ -168,9 +168,10 @@ internal object FdMedia {
         if (body.size.toLong() != offer.metadata.size || (offer.metadata.sha256 != null && offer.metadata.sha256 != sha)) {
             s.fail(c, "file ${offer.metadata.name}: ${body.size} octets, hash $sha, not as offered", "corrupt"); return
         }
-        // An ad hoc group has no group key: its files come in the clear (as they are sent, McdataMediaService.protect).
-        val contents = s.peer.protection?.takeIf { it.protectsPayload && !c.adhoc }?.let { p ->
-            try { p.openFile(body, c.peer, c.group) } catch (e: Exception) {
+        // An ad hoc group's files are under the GMK of its preconfigured group when the invitation named one (TS 24.282
+        // §24.2.2.1.2 step 6, §24.1), else in the clear (as they are sent, McdataMediaService.protect).
+        val contents = s.peer.protection?.takeIf { it.protectsPayload && (!c.adhoc || c.securityGroup != null) }?.let { p ->
+            try { p.openFile(body, c.peer, c.group, c.securityGroup?.takeIf { c.adhoc }) } catch (e: Exception) {
                 p.failures.incrementAndGet()
                 s.fail(c, "file undecryptable: ${e.message}", "undecryptable"); return
             }

@@ -197,6 +197,13 @@ data class ClientConfig(
          */
         val applications: List<Int> = emptyList(),
         val extendedApplications: List<String> = emptyList(),
+        /**
+         * TS 24.282 §24.1 with TS 33.180 §5.7 and §8.4: the preconfigured groups whose GMK protects the payloads of
+         * end-to-end protected ad hoc group data communications (`adhoc_security_groups`, as the Linux client's
+         * `mcdata.adhoc_security_groups`): subscribed to from the start; with [protectPayload] an ad hoc group SDS to users
+         * or criteria is preceded by the ad hoc group determination (§24.2.7.2), and no ad hoc group payload goes in the clear.
+         */
+        val adhocSecurityGroups: List<String> = emptyList(),
     )
 
     data class Media(val portRange: IntRange, val amrWbMode: Int)
@@ -314,7 +321,8 @@ data class ClientConfig(
                         it.count("pck_lifetime_s", DEFAULT_PCK_LIFETIME_S, 1),
                         (it["ipconn"] as? JsonObject)?.optStr("address"), it.optStr("msgstore"), it.optStr("notification"),
                         it.optStr("msgstore_store") ?: "mcdata",
-                        (it["applications"] as? JsonArray)?.map { id -> id.jsonPrimitive.int } ?: emptyList(), it.strings("extended_applications"))
+                        (it["applications"] as? JsonArray)?.map { id -> id.jsonPrimitive.int } ?: emptyList(), it.strings("extended_applications"),
+                        it.strings("adhoc_security_groups").onEach(::sipUri))
                 },
                 media = Media(ports[0]..ports[1], media.int("amr_wb_mode", 2)),
                 mcvideo = (root["mcvideo"] as? JsonObject)?.let {

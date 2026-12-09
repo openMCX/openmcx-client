@@ -164,6 +164,10 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
         for key in ("protect_payload", "protect_signalling", "authenticate_payload"):
             if key in mcdata:
                 bundle["mcdata"][key] = bool(mcdata[key])
+        # TS 24.282 clause 24.1 (the fixture's --mcdata-adhoc-security): the preconfigured groups whose GMK protects the
+        # ad hoc groups' payloads end to end.
+        if mcdata.get("adhoc_security_groups"):
+            bundle["mcdata"]["adhoc_security_groups"] = list(mcdata["adhoc_security_groups"])
     mcvideo = ref.get("mcvideo")
     if mcvideo:
         # Chat groups (TS 24.281 §9.2.2) the user belongs to: joined on demand from the Call tab.
@@ -541,6 +545,14 @@ def create(args) -> None:
         for user in site["users"]:
             if user["mcptt_id"] == alice:
                 user["mcdata"].update(adhoc_alert=True, adhoc_alert_cancel=True)
+    if "--mcdata-adhoc-security" in (args.fixture_arg or []) and "client-d" in (args.reference_client or []):
+        # TS 24.282 clause 24.1 between the phones and the Linux reference client: client-d (which the fixture lets
+        # receive only) may send SDS and files, take part in ad hoc group data communications and start them
+        # (<allow-adhoc-group-data-comn-participation>, clause 24.3.2.1.2 step 5).
+        linux_id = json.loads((generated / "client-d.json").read_text())["mcdata"]["user_id"]
+        for user in site["users"]:
+            if user.get("mcdata_id") == linux_id and isinstance(user.get("mcdata"), dict):
+                user["mcdata"].update(transmit_data=True, adhoc=True, adhoc_participation=True)
     for spec in getattr(args, "mcvideo_priority", None) or []:
         role, _, value = spec.partition("=")
         level, _, cap = value.partition(":")
