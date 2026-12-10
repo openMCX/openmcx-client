@@ -58,10 +58,11 @@ data class McdataProfile(
             // §10.3.2.1 item 11 b) xx) H): <MCData-group-call> in the actions' <anyExt>.
             val groupCall = actions.kids("MCData-group-call")
             val emergency = groupCall.kids("EmergencyCall")
-            // TS 24.282 §6.2.8.3.1.1 2): the <EmergencyCall> of <One-to-One-Communication>; one that has none may have the
-            // recipient in the <EmergencyCall> of <MCData-group-call>, which is of the same type (EmergencyCallType).
+            // TS 24.282 §6.2.8.3.1.1 1)a), b): the <MCDataPrivateRecipient> of the <EmergencyCall> contained within
+            // <One-to-One-Communication> (TS 24.484 §10.3.2.1 item 8 j ii: in its <anyExt>; §10.3.2.7). The one of the
+            // <EmergencyCall> of <MCData-group-call>, which the schema's EmergencyCallType requires there, has no meaning
+            // (§10.3.2.7) and is not read: a profile without the former authorises no emergency private communication.
             val recipient = common.kids("One-to-One-Communication").kids("EmergencyCall").kids("MCDataPrivateRecipient").target()
-                ?: emergency.kids("MCDataPrivateRecipient").target()
             val targets = listOfNotNull(
                 emergency.kids("MCDataGroupInitiation").target()?.let { EMERGENCY_GROUP to it },
                 groupCall.kids("ImminentPerilCall").kids("MCDataGroupInitiation").target()?.let { IMMINENT_GROUP to it },

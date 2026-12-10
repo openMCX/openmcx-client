@@ -71,9 +71,16 @@ class McdataProfileTest {
         assertNull(McdataAuthorisation.privateCommunication(profile(right, common = one(entry("UsePreConfigured", bob))), bob))
         assertNotNull(McdataAuthorisation.privateCommunication(profile(right, common = one(entry("UsePreConfigured", alice))), bob))
         assertNotNull(McdataAuthorisation.privateCommunication(profile("", common = one(entry("LocallyDetermined"))), bob))
-        // The server's CMS has the recipient in the <EmergencyCall> of <MCData-group-call>.
-        assertNull(McdataAuthorisation.privateCommunication(profile(right, "<MCData-group-call><EmergencyCall><MCDataPrivateRecipient>" +
-            entry("LocallyDetermined") + "</MCDataPrivateRecipient></EmergencyCall></MCData-group-call>"), bob))
+        // The <MCDataPrivateRecipient> of the <EmergencyCall> of <MCData-group-call> is not the one §6.2.8.3.1.1 reads:
+        // alone it authorises nothing, and the one of <One-to-One-Communication> decides over it.
+        val groupCall = { e: String -> "<MCData-group-call><EmergencyCall><MCDataPrivateRecipient>$e</MCDataPrivateRecipient></EmergencyCall></MCData-group-call>" }
+        assertNotNull(McdataAuthorisation.privateCommunication(profile(right, groupCall(entry("LocallyDetermined"))), bob))
+        assertNotNull(McdataAuthorisation.privateCommunication(profile(right, groupCall(entry("LocallyDetermined")),
+            common = one(entry("UsePreConfigured", alice))), bob))
+        assertNull(McdataAuthorisation.privateCommunication(profile(right, groupCall(entry("UsePreConfigured", alice)),
+            common = one(entry("UsePreConfigured", bob))), bob))
+        // "UsePreConfigured" without a <uri-entry> value (the CMS's "no recipient"): no target.
+        assertNotNull(McdataAuthorisation.privateCommunication(profile(right, common = one(entry("UsePreConfigured"))), bob))
         val alert = "<One-To-One-EmergencyAlert>${entry("UsePreConfigured", bob)}</One-To-One-EmergencyAlert>"
         assertNull(McdataAuthorisation.privateAlert(profile("allow-activate-emergency-alert", onNetwork = alert), bob))
         assertNotNull(McdataAuthorisation.privateAlert(profile("allow-activate-emergency-alert", onNetwork = alert), alice))
