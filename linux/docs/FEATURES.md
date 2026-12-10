@@ -251,5 +251,9 @@ has it: the lab scenarios run each server feature through this client.
 - A jitter buffer with a playout delay, decoder-based loss concealment (the lost speech is silence), and reordering
   or concealment for multi-talker mixing, live audio (`media.live`) and video
 - NAT keepalives for MCVideo, MCData and pre-established sessions; ICE outside pre-established sessions
+- The `<MCDataPrivateRecipient>` check before an MCData private emergency communication (TS 24.282 §6.2.8.3.1.1 a), b)):
+  only `<allow-emergency-private-call>` is checked; the recipient entry of the profile's
+  `<One-to-One-Communication>/<anyExt>/<EmergencyCall>` is not read (to be fixed; the shared profile parser,
+  `McdataProfile` in the server's `include/mcx/protocol.hpp` and `src/protocol/profiles.cpp`, does not parse it yet)
 - Whatever the OpenMCX servers do not support either: see their
   [limitations](https://github.com/openMCX/openmcx-server/blob/main/docs/LIMITATIONS.md)
