@@ -87,6 +87,8 @@ data class CallItem(
      * (warning 111), with the members that have not acknowledged it once the SIP INFO request named them; else null.
      */
     val acknowledgement: String? = null,
+    /** The functional alias a participant has bound to the group, from the conference event package (TS 24.379 §10.1.3.2 2)). */
+    val memberAliases: Map<String, String> = emptyMap(),
 )
 
 /** A call-back request another user sent this user (TS 24.379 §11.1.5.2.2). */
@@ -515,7 +517,8 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
             call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating,
-            CallDisplay.acknowledgement(call.proceededWithoutRequired, call.nonAcknowledgedUsers))
+            CallDisplay.acknowledgement(call.proceededWithoutRequired, call.nonAcknowledgedUsers),
+            memberAliases = if (call.type == CallType.PRIVATE) emptyMap() else call.participantAliases)
     }
     // A hidden ambient listening call (the listened-to user's, TS 24.379 §11.1.6.2.0, §11.1.6.2.1.1, §11.1.6.2.1.2) is not shown.
     val calls = mcptt?.calls?.value?.filter { !it.hidden } ?: emptyList()

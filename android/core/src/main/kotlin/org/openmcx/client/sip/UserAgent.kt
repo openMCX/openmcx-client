@@ -7,6 +7,8 @@ package org.openmcx.client.sip
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
@@ -150,6 +152,8 @@ class UserAgent(
     private val servers = ConcurrentHashMap<String, ServerTransaction>()
     private val digest = DigestAuth(identity.privateUserId, identity.password)
     private val challenges = mutableMapOf<String, DigestChallenge>()
+    /** Held from making a request's credentials to its write ([transact]), so nonce counts reach the wire in order. */
+    private val credentialsLock = Mutex()
 
     @Volatile var flow: SipFlow? = null
     /** Handles new incoming requests. The handler must answer the transaction. */
@@ -163,8 +167,9 @@ class UserAgent(
     var outboundHeaders: (SipRequest) -> Unit = {}
     /**
      * TS 33.180 clause 9.3 (application signalling security): every message this UA sends passes its body parts
-     * through [outgoingBodies] just before it goes on the flow (after the transaction, Via and credentials are set, so
-     * a request sent again after a challenge is protected again from its clear body), and every message received
+     * through [outgoingBodies] just before it goes on the flow (after the transaction and Via are set, so a request
+     * sent again after a challenge is protected again from its clear body; its credentials come after, [transact]),
+     * and every message received
      * passes through [incomingBodies] before anything else sees it. A failing incoming request is refused with 403 and
      * Warning 139 or 140 (TS 24.379 clauses 6.6.3.4.2 and 6.6.2.4.2); a failing response is delivered with
      * [SipMessage.protectionError] set.
@@ -246,8 +251,9 @@ class UserAgent(
      */
     suspend fun send(request: SipRequest, dialog: Dialog? = null, authenticate: Boolean = true,
                      over: SipFlow? = null, provisional: suspend (SipResponse) -> Unit = {}): SipResponse {
-        var credentials = if (authenticate) applyCredentials(request) else null
-        var response = transact(request, provisional, over)
+        var credentials: DigestCredentials? = null
+        val credentialed: ((DigestCredentials?) -> Unit)? = if (authenticate) { made -> credentials = made } else null
+        var response = transact(request, provisional, over, credentialed)
         if (authenticate && (response.status == 401 || response.status == 407)) {
             val header = if (response.status == 401) "WWW-Authenticate" else "Proxy-Authenticate"
             val challenge = response.headers.all(header).mapNotNull { runCatching { DigestChallenge.parse(it) }.getOrNull() }
@@ -256,14 +262,14 @@ class UserAgent(
             val retry = SipRequest(request.method, request.uri, request.headers.copy(), request.body)
             val cseq = request.cseq
             retry.headers.set("CSeq", "${dialog?.nextSeq() ?: (cseq.number + 1)} ${cseq.method}")
-            credentials = applyCredentials(retry)
-            response = transact(retry, provisional)
+            response = transact(retry, provisional, credentialed = credentialed)
             lastSent[request.callId] = retry
         } else {
             lastSent[request.callId] = request
         }
-        if (request.method == "REGISTER" && response.isSuccess && credentials != null &&
-            !credentials.networkAuthenticated(response.headers["Authentication-Info"])) {
+        val made = credentials
+        if (request.method == "REGISTER" && response.isSuccess && made != null &&
+            !made.networkAuthenticated(response.headers["Authentication-Info"])) {
             synchronized(challenges) { challenges.remove("WWW-Authenticate") }
             return SipResponse(403, "Network authentication failed", response.headers.copy())
         }
@@ -293,8 +299,17 @@ class UserAgent(
         return registrar
     }
 
-    /** [over]: the flow to send on instead of the UA's (an IMS AKA REGISTER over a new set, TS 24.229 clause 5.1.1.5.1). */
-    private suspend fun transact(request: SipRequest, provisional: suspend (SipResponse) -> Unit, over: SipFlow? = null): SipResponse {
+    /**
+     * [over]: the flow to send on instead of the UA's (an IMS AKA REGISTER over a new set, TS 24.229 clause 5.1.1.5.1).
+     * [credentialed]: the request is sent with the credentials of the challenges kept ([applyCredentials]), given to
+     * it. They are made just before the request goes out, under [credentialsLock] with the write: RFC 7616 §3.4 the
+     * nonce count is "the count of the number of requests ... sent with the nonce value", and a proxy that checks it
+     * (Kamailio's nonce_count) refuses a count lower than one already received as stale. Made earlier, before the body
+     * protection ([outgoingBodies], whose signing takes longer for some requests than others), concurrent requests
+     * could reach the wire out of count order.
+     */
+    private suspend fun transact(request: SipRequest, provisional: suspend (SipResponse) -> Unit, over: SipFlow? = null,
+                                 credentialed: ((DigestCredentials?) -> Unit)? = null): SipResponse {
         outboundGate(request)
         outboundHeaders(request)
         val flow = over ?: flow ?: throw IllegalStateException("no flow")
@@ -308,7 +323,14 @@ class UserAgent(
         val wire = protect(request, null)
         clients[key] = tx
         try {
-            flow.send(wire)
+            if (credentialed == null) flow.send(wire)
+            else credentialsLock.withLock {
+                val made = applyCredentials(request)
+                if (wire !== request) for (name in listOf("Authorization", "Proxy-Authorization"))
+                    request.headers[name]?.let { wire.headers.set(name, it) }
+                credentialed(made)
+                flow.send(wire)
+            }
             return withTimeout(transactionTimeoutMs) { tx.final.await() }
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             throw SipTimeout("${request.method} ${request.uri}: no final response")

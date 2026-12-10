@@ -43,19 +43,29 @@ object Pem {
         ca.forEachIndexed { i, cert -> setCertificateEntry("ca$i", cert) }
     }
 
-    /** A TLS context trusting only [trust] and presenting [keys] (null: no client certificate). */
-    fun sslContext(trust: KeyStore, keys: KeyStore?, password: CharArray = CharArray(0)): SSLContext {
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
+    /**
+     * A TLS context trusting only [trust] and presenting [keys] (null: no client certificate); with [revocation], the
+     * peer's certificates are checked against the CRLs of their distribution points too (TS 33.310 clause 6.3.1).
+     */
+    fun sslContext(trust: KeyStore, keys: KeyStore?, password: CharArray = CharArray(0), revocation: CrlRevocation? = null): SSLContext {
         val kmf = keys?.let { KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(it, password) } }
-        return SSLContext.getInstance("TLS").apply { init(kmf?.keyManagers, tmf.trustManagers, null) }
+        return SSLContext.getInstance("TLS").apply { init(kmf?.keyManagers, trustManagers(trust, revocation), null) }
     }
+
+    /** The trust managers of [trust], with the revocation check of [revocation] when given (TS 33.310 clause 6.3.1). */
+    fun trustManagers(trust: KeyStore, revocation: CrlRevocation? = null): Array<javax.net.ssl.TrustManager> =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }.trustManagers
+            .map { if (revocation != null && it is X509TrustManager) CrlTrust.wrap(it, revocation) else it }.toTypedArray()
 
     /**
      * A TLS context trusting [ca] and the system's CAs, for IdMS: an external IdMS (Keycloak, for example) may have a
      * certificate of a public CA, which the system browser that shows its login page trusts too (TS 33.180 annex B.4.2).
+     * With [revocation], as [sslContext].
      */
-    fun sslContextWithSystem(ca: List<X509Certificate>): SSLContext =
-        SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustWithSystem(ca)), null) }
+    fun sslContextWithSystem(ca: List<X509Certificate>, revocation: CrlRevocation? = null): SSLContext =
+        SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(trustWithSystem(ca).let { if (revocation != null) CrlTrust.wrap(it, revocation) else it }), null)
+        }
 
     /** The trust of [sslContextWithSystem]: a server certificate [ca] or the system's CAs issued. */
     fun trustWithSystem(ca: List<X509Certificate>): X509TrustManager {

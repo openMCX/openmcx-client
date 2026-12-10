@@ -13,6 +13,7 @@ import org.openmcx.client.app.security.TransportKeyStore
 import org.openmcx.client.security.TransportKeyEntries
 import org.openmcx.client.security.UserTransportKeys
 import kotlinx.serialization.json.JsonObject
+import org.openmcx.client.security.CrlRevocation
 import org.openmcx.client.security.Pem
 import org.openmcx.client.client.ClientConfig
 import org.openmcx.client.client.ServerAddress
@@ -97,15 +98,18 @@ class Provisioning(context: Context) {
         File(dir, "ca.crt").writeText(result.caPem)
     }
 
-    /** The TLS context, importing a newly provisioned client key into the Keystore first. */
-    fun sslContext(): SSLContext {
+    /**
+     * The TLS context, importing a newly provisioned client key into the Keystore first; with [revocation], the CRLs
+     * of the peers' distribution points check their certificates (TS 33.310 clause 6.3.1).
+     */
+    fun sslContext(revocation: CrlRevocation? = null): SSLContext {
         val key = File(dir, "client.key")
         val cert = File(dir, "client.crt")
         if (key.exists() && cert.exists()) {
             ClientCredentials.import(key.readText(), cert.readText())
             key.delete()
         }
-        return ClientCredentials.sslContext(File(dir, "ca.crt").readText())
+        return ClientCredentials.sslContext(File(dir, "ca.crt").readText(), revocation)
     }
 
     private val transportStore get() = TransportKeyStore(File(dir, "transport-keys.meta.json"))
@@ -129,6 +133,7 @@ class Provisioning(context: Context) {
     /** Which users have which transport keys ("trk", "ink"), never the keys. */
     fun transportKeySummary(): Map<String, List<String>> = transportStore.summary()
 
-    /** The TLS context for IdMS: the provisioned CA and the system's (Pem.sslContextWithSystem). */
-    fun idmsSslContext(): SSLContext = Pem.sslContextWithSystem(Pem.certificates(File(dir, "ca.crt").readText()))
+    /** The TLS context for IdMS: the provisioned CA and the system's (Pem.sslContextWithSystem), [revocation] as above. */
+    fun idmsSslContext(revocation: CrlRevocation? = null): SSLContext =
+        Pem.sslContextWithSystem(Pem.certificates(File(dir, "ca.crt").readText()), revocation)
 }

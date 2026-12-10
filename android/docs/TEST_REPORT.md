@@ -1109,3 +1109,45 @@ and client-c, then (bob's call) client-c and alice.
 
 Not run: the units not listed (network, remote-affiliation, mcdata, pre-established-split, regroup, floor-queue,
 location, private-services, csk-renewal), real phones, a token renewal by REGISTER.
+
+## Protected calls over pre-established sessions, the protected first-to-answer call, the conference over the sessions (branch `test/b8-android-mcptt`, 2026-12-09)
+
+Originating protected first-to-answer calls (TS 24.379 §11.1.1.2.1.1, the PCK in the 200 (OK)); protected calls
+over the pre-established session (the PCK in the REFER entry, in the Connect and in the re-INVITE offering a call; the
+GMK of group calls; the first-to-answer call's key re-INVITE in the session); the session's control channel under
+the CSK from call to call; the conference event package of calls over the sessions with the participants' functional
+aliases (§10.1.3.2). The invitee of a protected first-to-answer call now keys its own speech with CS-ID 1 (TS 33.180
+annex E.1.3), as the Linux client.
+
+| Unit tests | Result |
+|---|---|
+| Core (`:core:test`) | 784 passed (new: `McpttCallTypesTest.protectedFirstToAnswerWithoutAValidPckIsReleased`, `McpttPreSessionTest.protectedCallsOfferedOverTheSessionNeedTheirPck`, `aProtectedFirstToAnswerCallOverTheSessionRefusesAPckThatFails`, `aGroupCallOverTheSessionIsSubscribedToWithTheParticipantsAliases`, `CallProtectionTest.callsOverASessionShareItsControlStreams`, `ConferenceInfoTest.functionalAliasesOfTheParticipants`, `GroupCallRulesTest.firstToAnswerKeyFromAnInvitee`), 1.9 min |
+| App unit tests (`:app:testDebugUnitTest`) | 16 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 23 of 24: `test_peer_units_name_the_reference_client` fails for `pre-established-split`, as on main |
+
+Labs (`tools/regress.py`, peer `openmcx-client:b8a`): new scenarios S95 (in `pre-established`) and S96 (in the new unit
+`pre-protected`: `--protected --xml-protection --integrity-protection --private-services --pre-established`, S1,
+S75, S76, S77, S96). S96 needs the server fix of the server branch `test/b8-android-mcptt` (the participating
+function sent its §6.3.2.1.8.5 re-INVITE for the REFER's Resource-Priority ahead of the first-to-answer key re-INVITE,
+which then failed with an offer pending, and ended the call by Disconnect); the final runs use that server.
+
+| Run | Server | Units, scenarios | Result | Wall clock |
+|---|---|---|---|---|
+| run1 | `openmcx-all:b8a` | `pre-established` S1 S75 S76 S77 S95; `pre-protected` (then with `--priority`) S1 S25 S75 S76 S77 S96 | 5/5; 1/6: the second call over a protected session got no floor (each call restarted the session's SRTCP index), the Connect of a call offered outside a call was not unprotected (S76), S25 and S96 check faults | 20m56s (with lock wait) |
+| run2 | `b8a` | `pre-protected` after the control channel fix | S1 S75 S76 S77 pass; S96 Disconnect (server fault above) | 7m08s |
+| run3 | `b8a` | `pre-protected` without `--priority` | 4/5, S96 Disconnect: the server's priority re-INVITE again (Android's REFER carries the normal Resource-Priority of the service configuration) | 5m08s |
+| run4 | `openmcx-all:b8-android-mcptt` | `pre-established` (13), `pre-protected` (5) | 17/18: `pre-protected` 5/5 (S96 11/11); S79, S85 flaky (pass on the re-run); S95 failed twice after other scenarios (below) | 3m38s |
+| run7 | `b8-android-mcptt` | `pre-established` (S95 second), `pre-protected` | 18/18, 207/207 checks | 2m12s |
+| run8 | `b8-android-mcptt` | `protected` S1 S2 S4 S16; `call-types` S1 S16 S25 | 7/7, 128/128 checks | 1m59s |
+
+Also run by hand on a protected lab (run1, run2): S25 with protected media, both rounds established with the
+answering invitee's PCK (alice's events "first-to-answer PCK … from" each invitee) and speech both ways; only its
+INVITE check, which expects the MCPTT-Info in the clear, fails under XML protection. Server regression of the server
+fix (`tools/regress.py --image openmcx-all:b8-android-mcptt`, debug TCP SIP): pre-established, pre-established-split,
+private-services, first-to-answer, protected-private: 9 passed, 0 failed, 6m56s.
+
+Seen: after S70-S74 and S78, or after S79 and S85, alice's activation of the functional alias incident-commander is
+answered 200 but no NOTIFY makes it active (S95 run after S1 passes); not looked into, S95 runs right after S1.
+
+Not run: the other units, real phones, a protected first-to-answer call over a session in a lab with `--priority`
+against the fixed server.

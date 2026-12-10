@@ -7,6 +7,7 @@ package org.openmcx.client.sip
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -162,6 +163,41 @@ class DigestRegistrationTest {
         val proxy = DigestChallenge.parse(both[1])
         val counts = listOf(registrar, proxy, registrar, proxy, proxy).map { digest.credentials(it, "MESSAGE", "sip:mcx.test").nc }
         assertEquals(listOf("00000001", "00000001", "00000002", "00000002", "00000003"), counts)
+    }
+
+    /**
+     * RFC 7616 §3.4: concurrent requests reach the wire in the order of their nonce counts, though the body protection
+     * of the first takes longer (a proxy checking the count, Kamailio's nonce_count, refuses a lower one as stale).
+     */
+    @Test fun concurrentRequestsReachTheWireInNonceCountOrder() = runBlocking {
+        val proxyChallenge = "Digest realm=\"mcx.test\", nonce=\"proxy-nonce\", algorithm=SHA-256, qop=\"auth\""
+        val registrar = Registrar { request ->
+            if (request.headers["Proxy-Authorization"] == null) reply(request, 407, "Proxy Authentication Required", "Proxy-Authenticate" to proxyChallenge)
+            else reply(request, 200, "OK")
+        }
+        val ua = UserAgent(scope, UaIdentity("sip:alice@mcx.test", "alice", password, realm, "urn:uuid:1"), transactionTimeoutMs = 5_000)
+        val flow = SipFlow(scope, registrar, { ua.receive(it) }, keepaliveMs = 0)
+        ua.flow = flow
+        flow.start()
+        fun message(slow: Boolean) = ua.newRequest("MESSAGE", "sip:bob@mcx.test", NameAddr("sip:bob@mcx.test")).let {
+            it.headers.add("Content-Type", "text/plain")
+            SipRequest(it.method, it.uri, it.headers, (if (slow) "slow" else "fast").toByteArray())
+        }
+        withTimeout(10_000) { ua.send(message(false)) }
+        ua.outgoingBodies = { transmission, parts ->
+            if (String(transmission.message.body) == "slow") Thread.sleep(300)
+            parts
+        }
+        withTimeout(10_000) {
+            val slow = scope.async { ua.send(message(true)) }
+            Thread.sleep(50)
+            val fast = scope.async { ua.send(message(false)) }
+            assertEquals(200, slow.await().status); assertEquals(200, fast.await().status)
+        }
+        val counts = registrar.requests.mapNotNull { it.headers["Proxy-Authorization"] }
+            .map { DigestChallenge.authParams(it.removePrefix("Digest"))["nc"]!!.toInt(16) }
+        assertEquals(listOf(1, 2, 3), counts)
+        flow.close()
     }
 
     /** RFC 7616 §3.5 with the values of §3.9.1: rspauth is the response with A2 = ":" request-uri. */

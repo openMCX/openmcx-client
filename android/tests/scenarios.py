@@ -2874,6 +2874,93 @@ class Lab:
         self.idle_everywhere([A, B, C])
         self.cmd(A, "pre-session-release")
 
+    def s95_pre_conference(self) -> None:
+        # TS 24.379 §10.1.3.2 over the pre-established session: the conference event package of alice's group call over
+        # her session and of bob's leg, received by Connect over his: the SUBSCRIBE goes to the MCPTT session identity
+        # the Connect names (TS 24.380 §8.3.3.2); 2) the notifications list the participants and the functional alias
+        # alice presents in the REFER (§10.1.1.2.2.1 step 13 e)), which the controlling function gives as hers
+        # (§6.3.3.4, the <functional-alias> of §10.1.3.6.1).
+        fa = lambda c: self.status(c)["functional_aliases"]
+        alias = next((x for x in fa(A)["available"] if x.startswith("sip:incident-commander.alias@")), None)
+        if not self.check("alice may use incident-commander (a lab made with --functional-alias)", alias is not None,
+                          available=fa(A)["available"]):
+            return
+        self.release_aliases([A, B])
+        activated = self.cmd(A, "fa", "activate", alias, ok=False)
+        try:
+            self.wait("alice holds incident-commander", lambda: alias in fa(A)["active"], timeout=30)
+        except Failed:
+            self.check("alice holds incident-commander", False, activate=activated, state=fa(A))
+            return
+        self.cmd(A, "fa", "use", alias)
+        try:
+            self.mcptt_pre_establish(A)
+            self.mcptt_pre_establish(B)
+            call = self.cmd(A, "group", GROUP)
+            self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+            got = self.established(B)
+            self.check("bob's leg arrived by Connect over his session", got["pre_established"] and got.get("session_uri"), call=got)
+            self.established(C)
+            everyone = {MCPTT[A], MCPTT[B], MCPTT[C]}
+            for c in (A, B):
+                conference = self.wait(f"{c}'s conference subscription lists the three participants and alice's alias",
+                    lambda c=c: (k := (self.call(c) or {}).get("conference") or {}) and k.get("subscribed")
+                    and everyone <= set(k.get("participants") or {}) and (k.get("participant_aliases") or {}).get(MCPTT[A]) == alias and k,
+                    timeout=20)
+                self.check(f"{c}'s participants", True, conference=conference)
+                uri = (self.call(c) or {}).get("session_uri") or ""
+                subscribe = self.last_sent(c, "SUBSCRIBE ", "Event: conference") or ""
+                self.check(f"{c}'s SUBSCRIBE goes to the call's MCPTT session identity (the Connect's)",
+                           bool(uri) and subscribe.split("\n", 2)[1].startswith(f"SUBSCRIBE {uri.split(';')[0]}"), uri=uri,
+                           start=subscribe.split("\n", 2)[1] if subscribe else None)
+            self.talk_and_verify(A, [B, C])
+            self.hangup(A)
+            self.idle_everywhere([A, B, C])
+        finally:
+            self.cmd(A, "fa", "use", "none", ok=False)
+            self.cmd(A, "fa", "deactivate", alias, ok=False)
+            for c in (A, B):
+                self.cmd(c, "pre-session-release", ok=False)
+
+    def s96_pre_protected_first_to_answer(self) -> None:
+        # TS 24.379 §11.1.1.2.2.1 with TS 33.180 §7.2.4 on a protected lab: alice's first-to-answer call over her session
+        # is a REFER without key material (one entry per invitee); the participating function's re-INVITE in the session
+        # (re-INVITE step 1) a)) brings the I_MESSAGE of the invitee that answered, whose PCK keys the speech both ways
+        # (CS-ID 0 for the caller's streams, TS 33.180 annex E.1.3).
+        # The first-to-answer right of client-a: the private call policy (--private-services or --priority). The server
+        # needs the fix of test/b8-android-mcptt (openmcx-server): before it, a REFER with a Resource-Priority had the
+        # participating function send its §6.3.2.1.8.5 re-INVITE ahead of the key re-INVITE, which then failed (an
+        # offer pending) and ended the call by Disconnect.
+        if not (self.meta.get("priority") or self.needs("private_services", "S96")):
+            return
+        self.mcptt_pre_establish(A)
+        result: dict = {}
+        t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "first-to-answer", MCPTT[B], MCPTT[C], ok=False, timeout=40)))
+        t.start()
+        for c in (B, C):
+            self.ringing(c)
+        # The REFER with the invitees' resource list (its MCPTT-Info encrypted under the CSK, TS 24.379 §6.6.2.1).
+        refer = self.last_sent(A, "REFER ", "<cid:") or ""
+        self.check("alice's first-to-answer call is a REFER over her session, without a=key-mgmt",
+                   bool(refer) and MCPTT[B] in refer and MCPTT[C] in refer and "key-mgmt" not in refer and not self.last_sent(A, "INVITE ", "<session-type>first-to-answer"))
+        self.cmd(B, "answer")
+        t.join()
+        r = (result.get("r") or {}).get("result") or {}
+        self.check("alice's call is established over her session with bob, protected", (result.get("r") or {}).get("ok")
+                   and r.get("pre_established") and r.get("peer") == MCPTT[B] and r.get("protected"), result=result.get("r"))
+        got = self.established(B)
+        self.check("bob's PCK is the one alice took from the re-INVITE", got.get("pck_id") is not None
+                   and (self.call(A) or {}).get("pck_id") == got.get("pck_id"), alice=(self.call(A) or {}).get("pck_id"), bob=got.get("pck_id"))
+        self.check("alice took the PCK from the re-INVITE in her session",
+                   any("first-to-answer PCK" in e for e in self.cmd(A, "events", "200")))
+        self.wait("client-c is no longer ringing", lambda: self.call(C) is None, timeout=10)
+        self.talk_and_verify(A, [B], seconds=2)
+        self.talk_and_verify(B, [A], seconds=2)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(A, "alice's session free after the call")
+        self.cmd(A, "pre-session-release")
+
     def s76_pre_connect(self) -> None:
         # TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement, TS 24.380 §9.2.2.3.2): bob holds a session; alice's
         # on-demand group call reaches him over it; the call's end is a Disconnect (§9.2.2.4.5).
@@ -3720,7 +3807,8 @@ class Lab:
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal, "S93": s93_register_authorisation}
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation,
+                 "S95": s95_pre_conference, "S96": s96_pre_protected_first_to_answer}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.

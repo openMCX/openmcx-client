@@ -46,6 +46,7 @@ import org.openmcx.client.mcptt.Mpea
 import org.openmcx.client.mcptt.PrivatePriorityStates
 import org.openmcx.client.mcptt.LocalMedia
 import org.openmcx.client.mcptt.CallError
+import org.openmcx.client.mcptt.GroupCallRules
 import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.McpttService
@@ -68,7 +69,7 @@ class McpttCallTypesTest {
     private val group = "sip:operations@mcx.test"
     private val psi = "sip:mcptt@mcx.test"
 
-    private fun config(floorPriority: String = "") = ClientConfig.parse("""{
+    private fun config(floorPriority: String = "", security: String = "") = ClientConfig.parse("""{ $security
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -124,11 +125,11 @@ class McpttCallTypesTest {
 
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
-    private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {},
+    private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {}, security: String = "",
                       statusFor: (SipRequest) -> Int? = { null }, headersFor: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
                       answer: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
-        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), cms(adhoc),
+        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority, security), cms(adhoc),
             connector = { _, _ -> FakeSipCore(bodyFor = answer, onAnswer = onAnswer, statusFor = statusFor, headersFor = { r ->
                 // The MCPTT session identity in the 200 (OK)'s Contact (§17.2.5.1.1).
                 (if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList()) +
@@ -138,7 +139,10 @@ class McpttCallTypesTest {
         val service = McpttService(client, codecs, silence)
         client.handlers += service
         client.start()
-        waitFor("ready") { client.status.value.phase == "ready" }
+        // With [security], the test has no KMS: MCPTT's key management fails (TS 33.180 clause 5.1.1 step C-2, MCPTT
+        // refused, the registration kept) and its key client holds no identity keys, so every PCK fails to authenticate.
+        if (security.isEmpty()) waitFor("ready") { client.status.value.phase == "ready" }
+        else waitFor("registered, MCPTT keys refused") { client.status.value.registered && client.status.value.mcptt.refused != null }
         return Lab(client, service, cores.last())
     }
 
@@ -276,6 +280,28 @@ class McpttCallTypesTest {
         assertEquals(carol, call.peer)
         assertTrue(call.firstToAnswer)
         lab.service.hangup(call)
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.1.2.1.1 with protected media (TS 33.180 §7.2.4.2): the first-to-answer offer is RTP/SAVP without key
+     * material; a 200 (OK) whose answer brings no PCK that authenticates (200 step 2) d)) has the call released by a BYE
+     * whose MCPTT-Info gives the <release-reason> "authentication of the MIKEY-SAKE I_MESSAGE failed" (ii) A)).
+     */
+    @Test
+    fun protectedFirstToAnswerWithoutAValidPckIsReleased() = runBlocking {
+        val lab = start(security = """"security": {"kms_uri": "https://kms:8443", "key_parameter_profile": {}, "protect_media": true},""",
+            answer = { r -> ok(r, McpttInfo(sessionType = "first-to-answer", calledPartyId = carol)) })
+        val failed = runCatching { lab.service.firstToAnswerCall(listOf(bob, carol)) }.exceptionOrNull()
+        assertTrue("$failed", failed is CallError && failed.message!!.contains(GroupCallRules.PCK_FAILED))
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val offer = McpttSdp.remote(part(invite, "application/sdp")!!)
+        assertTrue("SRTP offered", offer.protected)
+        assertNull("no key material in the request", offer.keyMgmt)
+        waitFor("the BYE") { lab.core.requests.any { it.method == "BYE" } }
+        val bye = lab.core.requests.last { it.method == "BYE" }
+        assertEquals(GroupCallRules.PCK_FAILED, McpttInfo.parse(String(bye.body)).releaseReason)
+        assertTrue(lab.service.calls.value.isEmpty())
         lab.client.stop()
     }
 

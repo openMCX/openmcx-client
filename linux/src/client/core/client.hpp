@@ -76,6 +76,9 @@ inline void stop_signal(int /*signal_number*/) { stopping = 1; }
 // client uses it, registering the MCData and MCVideo services it is configured for.
 inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
   auto config = sip_config(cfg, disable_tls);
+  // TS 33.180 clause 6.1.1 (TS 33.310 clauses 6.1.1 and 6.1a): the CRL file checks the SIP core's chain as it checks
+  // the HTTPS servers' ("tls.crl_file", read again at each TLS handshake).
+  config.tls.crl_file = crl_file(cfg);
   // TS 24.379 clause 6.2.3.1.1 step 5: the 200 (OK) to an incoming INVITE says refresher=uas.
   config.uas_refresher = true;
   // TS 24.379 clause 6.2.3.1.1 step 2 (automatic commencement; clause 6.2.3.1.2 for group calls, clauses 6.2.3.2.1

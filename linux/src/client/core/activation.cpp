@@ -112,7 +112,8 @@ HttpAddressMap address_map(const nlohmann::json &cfg) {
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): the configuration's CRL file ("tls.crl_file"); empty without one.
+// TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): the configuration's CRL file ("tls.crl_file") of HTTPS and SIP
+// TLS; empty without one.
 std::string crl_file(const nlohmann::json &cfg) {
   return cfg.value("tls", nlohmann::json::object()).value("crl_file", std::string());
 }

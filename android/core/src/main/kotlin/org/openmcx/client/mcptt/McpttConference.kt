@@ -16,7 +16,8 @@ import org.openmcx.client.sip.SipRequest
 /**
  * The subscription to the conference event package of an MCPTT group call (TS 24.379 §10.1.3.2, RFC 4575, RFC 6665):
  * who takes part in the group session. As the Linux client (`subscribe_conference`) and this app's MCVideo calls
- * (TS 24.281 §9.2.3): made once a group call (prearranged, chat or ad hoc, §17.2.2.1.1 2xx step 5) is set up, with
+ * (TS 24.281 §9.2.3): made once a group call (prearranged, chat or ad hoc, §17.2.2.1.1 2xx step 5; on demand or over
+ * the pre-established session) is set up, with
  * `mcptt.conference_auto_subscribe` (on by default), never in a broadcast group call (§10.1.3.2 p1); ended with the
  * call.
  */
@@ -31,11 +32,11 @@ internal class McpttConference(private val service: McpttService) {
 
     /**
      * §10.1.3.2 p1: "when a group call is ongoing and the ongoing group call is not initiated as a broadcast group call";
-     * the group session's identity (the Contact of its 2xx or of the server's INVITE) is the Request-URI (step 2). Not
-     * over the pre-established session, whose calls are announced by the Connect without one.
+     * the group session's identity is the Request-URI (step 2): the Contact of its 2xx or of the server's INVITE, or,
+     * over the pre-established session, the MCPTT Session Identity of the Connect (TS 24.380 §8.3.3.2, §9.2.2.3.2 1 b).
      */
     fun wanted(call: Call): Boolean = service.config.conferenceAutoSubscribe && ConferenceRules.groupSession(call.type, call.broadcast) &&
-        call.sessionUri != null && call.groupId != null && !call.preEstablished && call.state == "established"
+        call.sessionUri != null && call.groupId != null && call.state == "established"
 
     /** Subscribe in the background when [wanted]. */
     fun auto(call: Call) {
@@ -109,8 +110,9 @@ internal class McpttConference(private val service: McpttService) {
 
     /**
      * A NOTIFY of the conference event package: 1) handled according to RFC 6665 (200, or 481 for no subscription of
-     * this client) and RFC 4575; 2) the participants updated from the conference-info (a full document replaces them, a
-     * partial one only as the next version, a gap fetches the full state by a refresh, §4.6). False when it is not one.
+     * this client) and RFC 4575; 2) the participants, and the functional alias each has bound to the group if
+     * available, updated from the conference-info (a full document replaces them, a partial one only as the next
+     * version, a gap fetches the full state by a refresh, §4.6). False when it is not one.
      */
     suspend fun handle(tx: ServerTransaction, calls: List<Call>): Boolean {
         val request = tx.request
@@ -121,7 +123,10 @@ internal class McpttConference(private val service: McpttService) {
             tx.respond(200)
             val info = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == ConferenceInfo.CONTENT_TYPE }
                 ?.let { runCatching { ConferenceInfo.parse(it.text) }.getOrNull() }
-            if (info != null && info.full && fetched.conference == null) fetched.participants = info.applyTo(emptyMap())
+            if (info != null && info.full && fetched.conference == null) {
+                fetched.participants = info.applyTo(emptyMap())
+                fetched.participantAliases = info.aliasesApplied(emptyMap())
+            }
             if (info != null) fetched.conferenceNotifications++
             service.event("call ${fetched.id}: participants fetched ${info?.applyTo(emptyMap())?.keys}")
             service.changed(fetched)
@@ -142,10 +147,12 @@ internal class McpttConference(private val service: McpttService) {
             }
             call.conferenceVersion = info.version
             call.participants = info.applyTo(call.participants)
+            call.participantAliases = info.aliasesApplied(call.participantAliases)
             call.conferenceNotifications++
         }
         if (request.headers["Subscription-State"]?.startsWith("terminated") == true) { call.conference = null; call.conferenceCallId = null }
-        service.event("call ${call.id}: participants ${call.participants.keys}")
+        service.event("call ${call.id}: participants ${call.participants.keys}" +
+            if (call.participantAliases.isEmpty()) "" else ", functional aliases ${call.participantAliases}")
         service.changed(call)
         return true
     }

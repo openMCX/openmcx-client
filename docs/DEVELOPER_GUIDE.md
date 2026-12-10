@@ -104,9 +104,10 @@ clause 7.2.2.1 item 3, taken from the activation package), every HTTP request bu
 TLS tunnel to the proxy, checked against the proxy's name, with the target URI in absolute-form (TS 24.482 annex
 A.2.1.2, RFC 9112 section 3.2.2); the endpoints then name the servers themselves (e.g. `https://cms:8443/xcap-root`).
 `http.tunnel_auth` is `one-way` only (see LIMITATIONS).
-The optional `tls.crl_file` (PEM) holds the CRLs every HTTPS request checks the server's certificate chain against
-(TS 33.180 clause 6.1.1, TS 33.310 clauses 6.1.1 and 6.1a): each certificate of the chain needs a current CRL of its
-issuer there, and a listed or uncovered certificate fails the request.
+The optional `tls.crl_file` (PEM) holds the CRLs every HTTPS request and every SIP TLS handshake check the server's
+certificate chain against (TS 33.180 clause 6.1.1, TS 33.310 clauses 6.1.1 and 6.1a): each certificate of the chain
+needs a current CRL of its issuer there, and a listed or uncovered certificate fails the request or the SIP flow
+(the file is read again each time, so a replaced CRL applies to the next one).
 Group and configuration document changes arrive as SIP NOTIFY with the `xcap-diff` event package through the MCPTT
 server's PSI.
 

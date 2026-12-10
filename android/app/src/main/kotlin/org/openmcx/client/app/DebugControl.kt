@@ -1129,9 +1129,11 @@ class DebugControl(private val context: Context) {
         .put("held", call.held)
         // TS 24.379 §10.1.3.2: the conference event subscription and the participants its notifications list.
         .put("conference", JSONObject().put("subscribed", call.conferenceSubscribed).put("version", call.conferenceVersion ?: JSONObject.NULL)
-            .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants)))
+            .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants))
+            .put("participant_aliases", JSONObject(call.participantAliases)))
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
+        .put("pck_id", call.pckId ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)
         .put("protection_failures", call.media?.protection?.failures ?: JSONObject.NULL)
         .put("bursts", JSONArray(call.media?.bursts?.map { b ->

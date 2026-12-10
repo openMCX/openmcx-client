@@ -43,6 +43,26 @@ class CallProtectionTest {
     }
 
     /**
+     * TS 24.380 clause 13.3.2 step 6 with RFC 3711 section 3.4: the calls over a pre-established session share its
+     * control channel's SRTCP streams: the second call's floor control goes on with the session's index, accepted by
+     * the participating function's one context; a call with streams of its own would restart at index 0, a replay.
+     */
+    @Test fun callsOverASessionShareItsControlStreams() {
+        val rtcp = byteArrayOf(0x80.toByte(), 0xcc.toByte(), 0, 4, 0x12, 0x34, 0x56, 0x78, 'M'.code.toByte(), 'C'.code.toByte(), 'P'.code.toByte(), 'T'.code.toByte(), 1, 2, 3, 4, 5, 6, 7, 8)
+        val server = CallProtection(csk, null, null, mcvideo = false)
+        val session = CallProtection(csk, null, null, mcvideo = false)
+        val first = CallProtection(csk, null, null, mcvideo = false).also { it.shareControl(session) }
+        repeat(2) { assertArrayEquals(rtcp, server.unprotectControl(first.protectControl(rtcp)!!)) }
+        assertArrayEquals(rtcp, server.unprotectControl(session.protectControl(rtcp)!!)) // an Acknowledge between calls
+        val second = CallProtection(csk, null, null, mcvideo = false).also { it.shareControl(session) }
+        assertArrayEquals(rtcp, server.unprotectControl(second.protectControl(rtcp)!!))
+        assertNull(server.unprotectControl(CallProtection(csk, null, null, mcvideo = false).protectControl(rtcp)!!))
+        // Without protected control nothing is shared.
+        val clear = CallProtection(null, null, null, mcvideo = false).also { it.shareControl(session) }
+        assertArrayEquals(rtcp, clear.protectControl(rtcp))
+    }
+
+    /**
      * TS 33.180 clause 9.2.1.4 with RFC 3711 section 3.4: a call's floor control re-keyed to a new CSK goes on with its
      * SRTCP indexes and replay list in both directions; packets under the old CSK are no longer accepted; a stream that
      * starts under the new CSK starts at index 0; the same CSK-ID again changes nothing; a call without protected floor
