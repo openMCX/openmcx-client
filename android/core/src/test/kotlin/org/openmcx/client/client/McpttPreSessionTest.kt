@@ -83,7 +83,7 @@ class McpttPreSessionTest {
 
     @After fun close() { labs.forEach { it.stop() }; serverFloor.close(); serverAudio.close() }
 
-    private fun config() = ClientConfig.parse("""{
+    private fun config(security: String = "") = ClientConfig.parse("""{ $security
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -124,9 +124,9 @@ class McpttPreSessionTest {
 
     /** The core answers the session's INVITE with the session's SDP answer and URI, every REFER 200 (or [referStatus]). */
     private fun start(referStatus: Int? = null, holdFor: (SipRequest) -> Boolean = { false }, referBody: (SipRequest) -> Pair<String, ByteArray>? = { null },
-                      answerSdp: (offer: String, answer: String) -> String = { _, answer -> answer }): Lab {
+                      answerSdp: (offer: String, answer: String) -> String = { _, answer -> answer }, security: String = ""): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
-        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(), noHttp,
+        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(security), noHttp,
             connector = { _, _ -> FakeSipCore(holdFor = holdFor,
                 statusFor = { r -> if (r.method == "REFER" && r.headers["Refer-To"]?.contains("cid:") == true) referStatus else null },
                 headersFor = { r -> if (r.method == "INVITE" && r.uri.endsWith(";mcptt-pre-established")) listOf("Contact" to "<$sessionUri>") else emptyList() },
@@ -139,7 +139,10 @@ class McpttPreSessionTest {
         val service = McpttService(client, codecs, silence)
         client.handlers += service
         client.start()
-        waitFor("ready") { client.status.value.phase == "ready" }
+        // With [security], the test has no KMS: MCPTT's key management fails (TS 33.180 clause 5.1.1 step C-2, MCPTT
+        // refused, the registration kept) and its key client holds no identity keys, so every PCK fails to authenticate.
+        if (security.isEmpty()) waitFor("ready") { client.status.value.phase == "ready" }
+        else waitFor("registered, MCPTT keys refused") { client.status.value.registered && client.status.value.mcptt.refused != null }
         return Lab(client, service, cores.last())
     }
 
@@ -318,6 +321,85 @@ class McpttPreSessionTest {
         assertEquals(McpcType.ACKNOWLEDGE, receiveControl().type)
         waitFor("released") { c.state == "released" }
         assertTrue(lab.service.preSession.usable)
+    }
+
+    private val protectedMedia = """"security": {"kms_uri": "https://kms:8443", "key_parameter_profile": {}, "protect_media": true},"""
+
+    /**
+     * End-to-end security over the session (TS 33.180 §7.2, §7.5): the session's speech is offered RTP/SAVP; a private
+     * call offered by Connect needs the caller's PCK I_MESSAGE (TS 24.380 §8.3.3.10), else the Acknowledge says
+     * 'MIKEY-SAKKE authentication failed' (table 8.3.3.6-1) and no call starts; a private call offered by re-INVITE
+     * whose offer has no PCK that authenticates is refused 488 with warning 136 (TS 24.379 §11.1.1.2.1.2 step 4).
+     */
+    @Test fun protectedCallsOfferedOverTheSessionNeedTheirPck() = runBlocking {
+        val lab = start(security = protectedMedia).also { runBlocking { it.service.preSession.establish() } }
+        assertTrue("the session's speech is SRTP", McpttSdp.remote(String(preInvite(lab).body)).protected)
+        sendControl(lab, connect(McpcSessionType.PRIVATE, from = bob))
+        assertEquals(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, receiveControl().reasonCode)
+        Thread.sleep(200)
+        assertTrue(lab.service.calls.value.isEmpty())
+        assertTrue(lab.service.preSession.usable)
+        val info = McpttInfo(sessionType = "private", callingUserId = bob, requestUri = alice)
+        val offer = McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = "AAAA"))
+        inSession(lab, "INVITE", listOf(Part("application/sdp", offer.toByteArray()), Part(McpttInfo.CONTENT_TYPE, info.encode().toByteArray())))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("136"))
+        assertTrue(lab.service.calls.value.isEmpty())
+    }
+
+    /**
+     * TS 24.379 §11.1.1.2.2.1 with protected media: a first-to-answer call over the session is a REFER without key
+     * material; the participating function's re-INVITE in the session carries the answering invitee's I_MESSAGE
+     * (re-INVITE step 1) a)); one that does not authenticate (iv)) is answered 488 with warning 136, and the
+     * Disconnect that follows ends the call, the session kept.
+     */
+    @Test fun aProtectedFirstToAnswerCallOverTheSessionRefusesAPckThatFails() = runBlocking {
+        val lab = start(security = protectedMedia).also { runBlocking { it.service.preSession.establish() } }
+        val call = async(Dispatchers.Default) { runCatching { lab.service.firstToAnswerCall(listOf(bob, carol)) } }
+        waitFor("REFER") { lab.core.requests.any { it.method == "REFER" } }
+        assertTrue("not an on-demand INVITE", lab.core.requests.none { it.method == "INVITE" && !it.uri.endsWith(";mcptt-pre-established") })
+        val (_, body) = lastEntry(lab, first = true)
+        assertNull("no key material in the request (TS 33.180 §7.2.4.2)", McpttSdp.remote(body.first { it.mediaType == "application/sdp" }.text).keyMgmt)
+        inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = "AAAA")).toByteArray())))
+        val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals(488, refused.status)
+        assertTrue(refused.headers["Warning"]!!.contains("136"))
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 777, ackRequired = true, sessionIdentity = sessionUri, reasonCause = 0))
+        assertEquals(McpcType.ACKNOWLEDGE, receiveControl().type)
+        assertTrue(call.await().isFailure)
+        waitFor("free") { lab.service.preSession.usable }
+    }
+
+    /**
+     * TS 24.379 §10.1.3.2 over the pre-established session: a group call offered by Connect is subscribed to at the
+     * MCPTT session identity the Connect names (TS 24.380 §8.3.3.2), with the group in <mcptt-request-uri>; the
+     * notifications give the participants and the functional alias each has bound to the group (2)).
+     */
+    @Test fun aGroupCallOverTheSessionIsSubscribedToWithTheParticipantsAliases() = runBlocking {
+        val lab = established()
+        sendControl(lab, connect(McpcSessionType.PREARRANGED, group = group, from = bob))
+        assertEquals(McpcReasonCode.ACCEPTED, receiveControl().reasonCode)
+        waitFor("call") { lab.service.calls.value.firstOrNull()?.state == "established" }
+        val c = lab.service.calls.value.single()
+        fun conference(r: SipRequest) = r.method == "SUBSCRIBE" && r.headers["Event"] == "conference"
+        waitFor("SUBSCRIBE") { lab.core.requests.any(::conference) }
+        val subscribe = lab.core.requests.first(::conference)
+        assertEquals(callIdentity, subscribe.uri)
+        assertEquals("conference", subscribe.headers["Event"])
+        assertEquals(group, McpttInfo.parse(String(subscribe.body)).requestUri)
+        waitFor("subscribed") { c.conferenceSubscribed }
+        lab.core.notify(subscribe, "conference", "active;expires=3600", "application/conference-info+xml",
+            "<conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" xmlns:mcpttConfInfo=\"urn:3gpp:ns:mcpttConfInfo:1.0\" " +
+                "entity=\"$group\" version=\"1\" state=\"full\"><users>" +
+                "<user entity=\"$bob\"><endpoint entity=\"$bob\"><status>connected</status>" +
+                "<mcpttConfInfo:functional-alias>sip:dispatcher@mcx.test</mcpttConfInfo:functional-alias></endpoint></user>" +
+                "<user entity=\"$alice\"><endpoint entity=\"$alice\"><status>connected</status></endpoint></user></users></conference-info>")
+        waitFor("participants") { c.participants.keys == setOf(alice, bob) }
+        assertEquals(mapOf(bob to "sip:dispatcher@mcx.test"), c.participantAliases)
+        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 777, ackRequired = true, sessionIdentity = callIdentity))
+        receiveControl()
+        waitFor("released") { c.state == "released" }
     }
 
     @Test fun aPrivateCallOfferedByReInviteIsAnsweredWithinTheSession() = runBlocking {
@@ -632,10 +714,10 @@ class McpttPreSessionTest {
     private fun infoOf(parts: List<Part>) = parts.firstOrNull { it.mediaType == McpttInfo.CONTENT_TYPE }?.let { McpttInfo.parse(it.text) }
     private fun answerInfo(r: org.openmcx.client.sip.SipResponse) = infoOf(Multipart.parse(r.contentType, r.body))
 
-    /** The entry of the last REFER with a resource list: its header fields (unescaped) and its hname "body". */
-    private fun lastEntry(lab: Lab): Pair<Map<String, String>, List<Part>> {
+    /** The entry of the last REFER with a resource list (its first of several with [first]): its header fields (unescaped) and its hname "body". */
+    private fun lastEntry(lab: Lab, first: Boolean = false): Pair<Map<String, String>, List<Part>> {
         val refer = lab.core.requests.last { it.method == "REFER" && it.headers["Refer-To"]?.startsWith("<cid:") == true }
-        val entry = ResourceLists.parse(Multipart.parse(refer.contentType, refer.body).single().text).single()
+        val entry = ResourceLists.parse(Multipart.parse(refer.contentType, refer.body).single().text).let { if (first) it.first() else it.single() }
         val fields = entry.substringAfter('?').split('&').associate { it.substringBefore('=') to
             String(McdataPreSession.unescapeUriHeader(it.substringAfter('=')), Charsets.UTF_8) }
         return fields to McdataPreSession.parseEntryUri(entry).second
@@ -1629,8 +1711,9 @@ class McpttPreSessionTest {
         val c = fta.await()
         assertEquals(goodPck to null, c.keys)
         assertEquals(bob, c.peer)
-        // The invitee initiated the PCK: its speech (CS-ID 0) is opened, this client's under CS-ID 1.
-        val invitee = CallProtection.privateCall(null, goodPck, localInitiator = true, mcvideo = false)
+        // TS 33.180 annex E.1.3: the caller initiates the private call: the invitee's speech (CS-ID 1) is opened, this
+        // client's under CS-ID 0.
+        val invitee = CallProtection.privateCall(null, goodPck, localInitiator = false, mcvideo = false)
         val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
         assertTrue(rtp.contentEquals(c.media!!.protection!!.unprotectRtp(invitee.protectRtp(rtp)!!)))
         function.talk(c)

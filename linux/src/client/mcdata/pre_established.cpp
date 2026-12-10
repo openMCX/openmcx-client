@@ -31,9 +31,11 @@
 // it. An ad hoc request naming only a known ad hoc group goes on demand (steps 8 d) / 9 d) give it only with a list or
 // criteria).
 //
+// The SIP INFO of clause 6.2.8.1.13 within the session's dialog corrects the priority of the communication over it
+// (mcdata_pre_request).
+//
 // Not implemented: ICE connectivity checks (the offer carries the host candidate of the MSRP listener, RFC 8839; a
-// participating function that answers without ICE attributes turns ICE off, RFC 8839 section 4.2.3), the SIP INFO of
-// clause 6.2.8.1.13 within the session.
+// participating function that answers without ICE attributes turns ICE off, RFC 8839 section 4.2.3).
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 4975, RFC 4145, RFC 8839, RFC 3261.
@@ -511,6 +513,21 @@ std::optional<SipResponse> Client::mcdata_pre_request(const SipMessage &message)
     return response;
   }
   if (message.method == "INVITE") return mcdata_pre_reinvite(message);
+  if (message.method == "INFO" && get_header(message.headers, "Info-Package") == "g.3gpp.mcdata-info") {
+    // TS 24.282 clause 6.2.8.1.13 within the session (the participating function's SIP INFO of clause 9.2.5: a
+    // priority re-INVITE of this client corrected, clause 6.3.7.1.10; clause 9.2.5.2.2.1 2xx step 3): the
+    // corrected indications of the communication over the session.
+    if (mcdata_pre_->communication.empty() || asserted_identity(message) != mcdata_service()) {
+      response.status_code = 403;
+      return response;
+    }
+    const auto parts = message.parts.empty() ? parse_body_parts(message.content_type, message.body) : message.parts;
+    for (const auto &part : parts)
+      if (part.content_type == mcdata::info_mime) mcdata_priority_info(mcdata::parse_info(part.body));
+    event("mcdata_pre_priority_info", {});
+    mcdata_pre_status();
+    return response;
+  }
   if (message.method == "UPDATE") {
     // TS 24.282 clause 18.3.4.1.2: 1) an acceptable "m=message" offer, else 488; 2)-3) the 200 (OK) with the answer.
     if (!has_sdp(message)) return response;

@@ -49,4 +49,29 @@ class ConferenceInfoTest {
         assertTrue(runCatching { ConferenceInfo.parse("<presence xmlns=\"urn:ietf:params:xml:ns:pidf\"/>") }.isFailure)
         assertTrue(runCatching { ConferenceInfo.parse(doc("sideways")) }.isFailure)
     }
+
+    /**
+     * TS 24.379 §10.1.3.2 2), §10.1.3.6.1: the functional alias a participant has bound to the group, the
+     * mcpttConfInfo <functional-alias> child of its <endpoint> (as the OpenMCX server writes it, conference.cpp), kept
+     * per participant as the statuses are: a partial document listing the user without one clears it.
+     */
+    @Test fun functionalAliasesOfTheParticipants() {
+        val alice = "sip:alice.mcptt@mcx.test"
+        val bob = "sip:bob.mcptt@mcx.test"
+        fun user(id: String, alias: String?) = "<user entity=\"$id\"><endpoint entity=\"$id\"><status>connected</status>" +
+            (alias?.let { "<mcpttConfInfo:functional-alias>$it</mcpttConfInfo:functional-alias>" } ?: "") + "</endpoint></user>"
+        fun doc(state: String, version: Int, vararg users: String) = "<conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" " +
+            "xmlns:mcpttConfInfo=\"urn:3gpp:ns:mcpttConfInfo:1.0\" entity=\"sip:operations@mcx.test\" version=\"$version\" state=\"$state\">" +
+            "<users>${users.joinToString("")}</users></conference-info>"
+        val full = ConferenceInfo.parse(doc("full", 1, user(alice, "sip:dispatcher@mcx.test"), user(bob, null)))
+        assertEquals("sip:dispatcher@mcx.test", full.users.first { it.id == alice }.alias)
+        assertEquals(null, full.users.first { it.id == bob }.alias)
+        var aliases = full.aliasesApplied(emptyMap())
+        assertEquals(mapOf(alice to "sip:dispatcher@mcx.test"), aliases)
+        aliases = ConferenceInfo.parse(doc("partial", 2, user(bob, "sip:driver@mcx.test"))).aliasesApplied(aliases)
+        assertEquals(mapOf(alice to "sip:dispatcher@mcx.test", bob to "sip:driver@mcx.test"), aliases)
+        aliases = ConferenceInfo.parse(doc("partial", 3, user(alice, null))).aliasesApplied(aliases)
+        assertEquals(mapOf(bob to "sip:driver@mcx.test"), aliases)
+        assertTrue(ConferenceInfo.parse(doc("full", 4)).aliasesApplied(aliases).isEmpty())
+    }
 }

@@ -1031,7 +1031,7 @@ class DebugControl(private val context: Context) {
         .put("state", c.state).put("status", c.status).put("warning", c.warning).put("error", c.error)
         .put("emergency", c.emergency).put("imminent_peril", c.imminentPeril).put("message_id", c.messageId?.toString())
         .put("adhoc", c.adhoc).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
-        .put("key_group", c.securityGroup).put("dppk_id", c.keyId ?: JSONObject.NULL)
+        .put("key_group", c.securityGroup).put("protected", c.keyId != null).put("dppk_id", c.keyId ?: JSONObject.NULL)
         .put("conversation_id", c.conversationId.toString()).put("security", c.security).put("release", c.release)
         .put("msrp_role", c.msrpRole)
         .put("file", c.fileName).put("size", c.fileSize).put("sha256", c.sha256).put("path", c.filePath)
@@ -1255,7 +1255,8 @@ class DebugControl(private val context: Context) {
         .put("held", call.held)
         // TS 24.379 §10.1.3.2: the conference event subscription and the participants its notifications list.
         .put("conference", JSONObject().put("subscribed", call.conferenceSubscribed).put("version", call.conferenceVersion ?: JSONObject.NULL)
-            .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants)))
+            .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants))
+            .put("participant_aliases", JSONObject(call.participantAliases)))
         // TS 24.379 §6.3.3.3: an acknowledged group call that went ahead without all required members (warning 111) or
         // was abandoned (112), the <non-acknowledged-user> list of the SIP INFO and the in-dialog notices.
         .put("acknowledged_call", if (call.acknowledgement == null && call.nonAcknowledgedUsers.isEmpty() && call.acknowledgementNotices == 0) JSONObject.NULL

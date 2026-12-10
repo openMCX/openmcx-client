@@ -282,7 +282,7 @@ std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmissi
         [this](std::uint32_t id) {
           const auto names = [id](const std::optional<keying::KeyMessage> &csk) { return csk && csk->csb_id == id; };
           return names(csk_) || names(mcvideo_csk_) || names(mcdata_csk_) || names(csk_replaced_) ||
-                 names(mcvideo_csk_replaced_);
+                 names(mcvideo_csk_replaced_) || mcdata_replaced_csk(id);
         },
         [](const std::string &type) { return mcptt_xml_part(type) || mcvideo_xml_part(type) || mcdata_xml_part(type); });
   if (!csk_ && !mcvideo_csk_ && !mcdata_csk_) return parts;
@@ -292,6 +292,11 @@ std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmissi
     if (const auto data = mcdata_integrity_key(true); id && data && *id == data->id) {
       require_mcdata_csk_in_use();
       return data;
+    }
+    // The MCData CSK a renewed service authorisation replaces, while it is accepted (mcdata_replaced_csk).
+    if (const auto *replaced = mcdata_replaced_csk(id)) {
+      keying::require_in_use(*replaced, static_cast<std::uint64_t>(std::time(nullptr)));
+      return xmlsec::Key{replaced->key, replaced->csb_id, mcdata_user()};
     }
     return key_for(id);
   };
@@ -334,7 +339,7 @@ std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmissi
       throw std::runtime_error("140 an element of type Encrypted without <EncryptedData>");
     if (!xmlsec::is_protected(part.body)) continue;
     const auto id = xmlsec::key_id(part.body);
-    if (mcdata || (id && mcdata_csk_ && *id == mcdata_csk_->csb_id)) continue;
+    if (mcdata || (id && mcdata_receiving_csk(*id))) continue;
     auto key = key_for(id);
     // TS 24.281 annex F.1.3 3)b) iii) and NOTE 2: without a <KeyInfo> the XPK is "known to sender and the receiver
     // by other means": the CSK of the service the message belongs to (clause 6.6.2.2: the XPK is the CSK).

@@ -22,6 +22,8 @@ import org.openmcx.client.idms.IdmsEndpoints
 import org.openmcx.client.body.Xml
 import org.openmcx.client.body.child
 import org.openmcx.client.body.childText
+import org.openmcx.client.security.CrlRevocation
+import org.openmcx.client.security.HttpCrlFetcher
 import org.openmcx.client.security.Pem
 import java.net.URI
 import java.net.URL
@@ -63,7 +65,10 @@ object Activation {
         key: () -> DeviceKey,
         fetchPackage: (URL, ByteArray) -> String = QrProfile::fetchPinned,
         http: (String, Map<String, String>) -> HttpClient = { caPem, map ->
-            SocketHttpClient(Pem.sslContext(Pem.trustStore(Pem.certificates(caPem)), null), Endpoints.of(map))
+            // TS 33.310 clause 6.3.1: the servers' certificates checked against the CRLs of their distribution points.
+            val endpoints = Endpoints.of(map)
+            SocketHttpClient(Pem.sslContext(Pem.trustStore(Pem.certificates(caPem)), null,
+                revocation = CrlRevocation(HttpCrlFetcher(endpoints))), endpoints)
         },
     ): Result {
         val text = link.trim()

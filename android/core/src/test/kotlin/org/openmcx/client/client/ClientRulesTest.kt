@@ -26,6 +26,17 @@ class ClientRulesTest {
         assertFalse(ClientRules.cskRenewalDue(0, expiry, 120))
     }
 
+    /**
+     * TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+     * replaces is accepted for what is received until the server answers, and for the grace period after its 200 (OK).
+     */
+    @Test fun replacedCskIsAcceptedUntilTheEndOfItsGrace() {
+        val answered = 2_000_000_000L
+        assertTrue(ClientRules.replacedCskAccepted(null, answered))
+        assertTrue(ClientRules.replacedCskAccepted(answered + ClientRules.CSK_REPLACED_GRACE_S, answered + ClientRules.CSK_REPLACED_GRACE_S))
+        assertFalse(ClientRules.replacedCskAccepted(answered + ClientRules.CSK_REPLACED_GRACE_S, answered + ClientRules.CSK_REPLACED_GRACE_S + 1))
+    }
+
     /** RFC 5373 §2: the answer mode is the token before any parameter, without case. */
     @Test fun answerModeIsComparedByToken() {
         assertEquals("auto", ClientRules.answerModeToken("Auto;require"))

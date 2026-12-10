@@ -46,6 +46,7 @@ import org.openmcx.client.mcptt.Mpea
 import org.openmcx.client.mcptt.PrivatePriorityStates
 import org.openmcx.client.mcptt.LocalMedia
 import org.openmcx.client.mcptt.CallError
+import org.openmcx.client.mcptt.GroupCallRules
 import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcptt.McpttSdp
 import org.openmcx.client.mcptt.McpttService
@@ -68,7 +69,7 @@ class McpttCallTypesTest {
     private val group = "sip:operations@mcx.test"
     private val psi = "sip:mcptt@mcx.test"
 
-    private fun config(floorPriority: String = "") = ClientConfig.parse("""{
+    private fun config(floorPriority: String = "", security: String = "") = ClientConfig.parse("""{ $security
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
@@ -127,11 +128,11 @@ class McpttCallTypesTest {
 
     private class Lab(val client: McxClient, val service: McpttService, val core: FakeSipCore)
 
-    private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {},
+    private fun start(floorPriority: String = "", adhoc: Boolean = true, onAnswer: (SipResponse) -> Unit = {}, security: String = "",
                       statusFor: (SipRequest) -> Int? = { null }, headersFor: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
                       answer: (SipRequest) -> Pair<String, ByteArray>? = { null }): Lab {
         val cores = CopyOnWriteArrayList<FakeSipCore>()
-        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority), cms(adhoc),
+        val client = McxClient(CoroutineScope(SupervisorJob() + Dispatchers.Default), config(floorPriority, security), cms(adhoc),
             connector = { _, _ -> FakeSipCore(bodyFor = answer, onAnswer = onAnswer, statusFor = statusFor, headersFor = { r ->
                 // The MCPTT session identity in the 200 (OK)'s Contact (§17.2.5.1.1).
                 (if (r.method == "INVITE" && r.to.tag == null) listOf("Contact" to "<sip:mcptt@127.0.0.1:5061;transport=tls;isfocus>") else emptyList()) +
@@ -141,7 +142,10 @@ class McpttCallTypesTest {
         val service = McpttService(client, codecs, silence)
         client.handlers += service
         client.start()
-        waitFor("ready") { client.status.value.phase == "ready" }
+        // With [security], the test has no KMS: MCPTT's key management fails (TS 33.180 clause 5.1.1 step C-2, MCPTT
+        // refused, the registration kept) and its key client holds no identity keys, so every PCK fails to authenticate.
+        if (security.isEmpty()) waitFor("ready") { client.status.value.phase == "ready" }
+        else waitFor("registered, MCPTT keys refused") { client.status.value.registered && client.status.value.mcptt.refused != null }
         return Lab(client, service, cores.last())
     }
 
@@ -314,7 +318,7 @@ class McpttCallTypesTest {
         assertEquals("established", call.state)
         assertEquals(pck to null, call.keys)
         assertEquals(carol, call.peer)
-        val invitee = org.openmcx.client.mcvideo.CallProtection.privateCall(null, pck, localInitiator = true, mcvideo = false)
+        val invitee = org.openmcx.client.mcvideo.CallProtection.privateCall(null, pck, localInitiator = false, mcvideo = false)
         val rtp = byteArrayOf(0x80.toByte(), 0x60, 0, 1, 0, 0, 1, 0x40, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4)
         assertTrue(rtp.contentEquals(call.media!!.protection!!.unprotectRtp(invitee.protectRtp(rtp)!!)))
         lab.service.hangup(call)
@@ -323,6 +327,28 @@ class McpttCallTypesTest {
         assertTrue("$failure", failure?.message?.contains("PCK refused") == true)
         val bye = lab.core.requests.last { it.method == "BYE" }
         assertTrue(String(bye.body).contains("authentication of the MIKEY-SAKE I_MESSAGE failed"))
+        lab.client.stop()
+    }
+
+    /**
+     * §11.1.1.2.1.1 with protected media (TS 33.180 §7.2.4.2): the first-to-answer offer is RTP/SAVP without key
+     * material; a 200 (OK) whose answer brings no PCK that authenticates (200 step 2) d)) has the call released by a BYE
+     * whose MCPTT-Info gives the <release-reason> "authentication of the MIKEY-SAKE I_MESSAGE failed" (ii) A)).
+     */
+    @Test
+    fun protectedFirstToAnswerWithoutAValidPckIsReleased() = runBlocking {
+        val lab = start(security = """"security": {"kms_uri": "https://kms:8443", "key_parameter_profile": {}, "protect_media": true},""",
+            answer = { r -> ok(r, McpttInfo(sessionType = "first-to-answer", calledPartyId = carol)) })
+        val failed = runCatching { lab.service.firstToAnswerCall(listOf(bob, carol)) }.exceptionOrNull()
+        assertTrue("$failed", failed is CallError && failed.message!!.contains("PCK refused"))
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val offer = McpttSdp.remote(part(invite, "application/sdp")!!)
+        assertTrue("SRTP offered", offer.protected)
+        assertNull("no key material in the request", offer.keyMgmt)
+        waitFor("the BYE") { lab.core.requests.any { it.method == "BYE" } }
+        val bye = lab.core.requests.last { it.method == "BYE" }
+        assertEquals(GroupCallRules.PCK_FAILED, McpttInfo.parse(String(bye.body)).releaseReason)
+        assertTrue(lab.service.calls.value.isEmpty())
         lab.client.stop()
     }
 
@@ -656,6 +682,51 @@ class McpttCallTypesTest {
         assertEquals(GroupPriorityStates(meg = Meg.IN_PROGRESS), lab.service.groupStore.of(group))
         lab.service.hangup(call)
         lab.client.stop()
+    }
+
+    /**
+     * TS 24.379 §6.3.3.3 (the acknowledged group call, what its originator receives): step 1) a) ii), the 200 (OK) with
+     * "the warning text set to "111 group call proceeded without all required group members"" is kept with the call;
+     * the SIP INFO request (g.3gpp.mcptt-info) that follows the ACK, with a <non-acknowledged-user> per invited member
+     * that has not answered (annex F.1.3 n)), is answered 200 (OK) and its MCPTT IDs kept; the group's priority states
+     * are untouched. An INFO without the info package changes nothing; a 2xx without the warning shows nothing.
+     */
+    @Test
+    fun acknowledgedGroupCallOutcome() = runBlocking {
+        val carol = "sip:carol@mcx.test"
+        val lab = start(headersFor = { r -> if (r.method == "INVITE" && r.to.tag == null)
+                listOf("Warning" to "399 mcx.test \"111 group call proceeded without all required group members\"") else emptyList() },
+            answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val call = lab.service.groupCall(group)
+        assertEquals("proceeded-without-required", call.acknowledgement)
+        assertTrue(call.nonAcknowledgedUsers.isEmpty())
+        assertEquals("established", call.state)
+        val invite = lab.core.requests.last { it.method == "INVITE" }
+        val notice = McpttInfo(requestUri = "sip:alice@mcx.test", callingGroupId = group, nonAcknowledgedUsers = listOf(bob, carol))
+        val encoded = notice.encode()
+        assertEquals(2, Regex("<non-acknowledged-user[^>]*><mcpttURI>").findAll(encoded).count())
+        assertEquals(listOf(bob, carol), McpttInfo.parse(encoded).nonAcknowledgedUsers)
+        // Without the info package: answered as any other INFO, the list not taken.
+        fromCore(lab.core, "INFO", invite.callId, McpttInfo.CONTENT_TYPE to encoded.toByteArray(), toTag = invite.from.tag, branch = "z9hG4bKna0")
+        assertEquals(200, lab.core.answer().status)
+        assertTrue(call.nonAcknowledgedUsers.isEmpty())
+        reinviteFromCore(lab, invite, notice, "z9hG4bKna1", "INFO")
+        waitFor("the list") { call.nonAcknowledgedUsers == listOf(bob, carol) }
+        assertEquals("proceeded-without-required", call.acknowledgement)
+        assertEquals(GroupPriorityStates(), lab.service.groupStore.of(group))
+        assertEquals("established", call.state)
+        lab.service.hangup(call)
+        lab.client.stop()
+
+        // Every required member acknowledged: no warning, nothing kept.
+        val plain = start(answer = { r -> ok(r, McpttInfo(sessionType = "prearranged", callingGroupId = group)) })
+        val other = plain.service.groupCall(group)
+        assertNull(other.acknowledgement)
+        plain.service.hangup(other)
+        plain.client.stop()
+        // The warn-code is the first word of the quoted warn-text of a warning-value (clause 4.4).
+        assertEquals("proceeded-without-required", org.openmcx.client.mcptt.AcknowledgedCall.outcome(listOf("399 a \"149 SIP INFO request pending\"", "399 a \"111 group call proceeded\"")))
+        assertNull(org.openmcx.client.mcptt.AcknowledgedCall.outcome(listOf("399 a \"1110 other\"", "399 a \"text 111\"")))
     }
 
     /**

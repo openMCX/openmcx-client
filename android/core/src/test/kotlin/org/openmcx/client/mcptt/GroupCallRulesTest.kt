@@ -197,4 +197,14 @@ class GroupCallRulesTest {
         val regroup = mapOf("sip:rg@x" to Regroup("create", "sip:rg@x", "sip:pre@x", listOf("sip:g@x")))
         assertEquals("sip:pre@x", Regroup.callKeyGroup("sip:rg@x", regroup, listOf("sip:t@x")) { true })
     }
+
+    /** TS 24.379 §11.1.1.2.1.1 (200 (OK)) step 2 a), TS 33.180 §7.2.4.2: the PCK of a first-to-answer call comes from an invitee. */
+    @Test fun firstToAnswerKeyFromAnInvitee() {
+        val invitees = listOf("sip:bob@x", "sip:carol@x")
+        assertTrue(GroupCallRules.firstToAnswerKeySender("sip:carol@x", invitees))
+        assertFalse(GroupCallRules.firstToAnswerKeySender("sip:mallory@x", invitees))
+        assertFalse(GroupCallRules.firstToAnswerKeySender("", invitees))
+        // A call to a functional alias lists no MCPTT IDs: whoever the server selected.
+        assertTrue(GroupCallRules.firstToAnswerKeySender("sip:dave@x", emptyList()))
+    }
 }

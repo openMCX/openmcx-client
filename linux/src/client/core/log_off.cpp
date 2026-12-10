@@ -169,6 +169,7 @@ void Client::drop_service_state() {
   mcvideo_csk_replaced_.reset();
   mcvideo_csk_upload_.clear();
   mcdata_csk_.reset();
+  mcdata_csk_replaced_.reset();
   mcdata_csk_upload_.clear();
   mcdata_csk_accepted_ = false;
   private_keys_.clear();

@@ -6,6 +6,7 @@ package org.openmcx.client.app.security
 
 import android.security.keystore.KeyProperties
 import android.security.keystore.KeyProtection
+import org.openmcx.client.security.CrlRevocation
 import org.openmcx.client.security.Pem
 import java.net.Socket
 import java.security.KeyStore
@@ -14,7 +15,6 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
-import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedKeyManager
 
 /**
@@ -72,14 +72,16 @@ object ClientCredentials {
         store.setKeyEntry(ALIAS, key, null, Pem.certificates(certificatePem).toTypedArray())
     }
 
-    /** A TLS context presenting the Keystore key and trusting only [caPem]. */
-    fun sslContext(caPem: String): SSLContext {
+    /**
+     * A TLS context presenting the Keystore key and trusting only [caPem]; with [revocation], the peer's certificates
+     * are checked against the CRLs of their distribution points too (TS 33.310 clause 6.3.1, TS 33.180 clause 6.1.1).
+     */
+    fun sslContext(caPem: String, revocation: CrlRevocation? = null): SSLContext {
         val store = keyStore()
         val key = store.getKey(ALIAS, null) as? PrivateKey ?: throw IllegalStateException("no client key installed")
         val chain = store.getCertificateChain(ALIAS).map { it as X509Certificate }.toTypedArray()
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            .apply { init(Pem.trustStore(Pem.certificates(caPem))) }
-        return SSLContext.getInstance("TLS").apply { init(arrayOf(KeyManager(key, chain)), tmf.trustManagers, null) }
+        val trust = Pem.trustManagers(Pem.trustStore(Pem.certificates(caPem)), revocation)
+        return SSLContext.getInstance("TLS").apply { init(arrayOf(KeyManager(key, chain)), trust, null) }
     }
 
     private class KeyManager(private val key: PrivateKey, private val chain: Array<X509Certificate>) : X509ExtendedKeyManager() {

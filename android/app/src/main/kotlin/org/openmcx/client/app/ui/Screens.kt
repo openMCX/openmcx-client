@@ -961,10 +961,9 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
             Text(call.title, color = Mcx.Ink, style = CallTitle)
             call.alias?.let { Text(it, color = Mcx.Ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag(Tags.CALL_ALIAS)) }
             // TS 24.379 §6.3.3.3: warning 111, and the <non-acknowledged-user> list of the SIP INFO request.
-            if (call.withoutRequired || call.nonAcknowledged.isNotEmpty())
-                Text("Proceeded without all required members" +
-                    (if (call.nonAcknowledged.isEmpty()) "" else ": not acknowledged by ${call.nonAcknowledged.joinToString { it.short() }}"),
-                    color = Mcx.Muted, style = MaterialTheme.typography.bodyMedium)
+            CallDisplay.acknowledgement(call.withoutRequired, call.nonAcknowledged)?.let {
+                Text(it, color = Mcx.Muted, style = MaterialTheme.typography.bodyMedium)
+            }
             if (call.members.isNotEmpty()) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     call.members.forEach { member ->
@@ -978,7 +977,9 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Box(Modifier.size(7.dp).background(if (on) look.fill else Mcx.Muted, CircleShape))
-                            Text(if (you) "$name (you)" else name, fontSize = 13.sp, color = if (on) look.ink else Mcx.Ink,
+                            // TS 24.379 §10.1.3.2 2): the functional alias the participant has bound to the group, if known.
+                            val shown = call.memberAliases[member]?.let { "$name · ${it.short()}" } ?: name
+                            Text(if (you) "$shown (you)" else shown, fontSize = 13.sp, color = if (on) look.ink else Mcx.Ink,
                                 fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                         }
                     }

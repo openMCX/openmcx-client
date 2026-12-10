@@ -90,9 +90,10 @@ class SignallingProtection(
     /** Unix seconds. */
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
     /**
-     * The MCPTT or MCVideo CSK that a renewal's upload or a key download replaced, until the server answers or the next
+     * The CSK of a service that a renewal's upload or a key download replaced, until the server answers or the next
      * key download (TS 24.379 clause 7.2.2 step 3, TS 33.180 clause 9.2.1.4): received XML under it is still opened
-     * while it may be used (annex E.6.10); never used to send.
+     * while it may be used (annex E.6.10); never used to send. The MCData one (TS 24.282 clause 7.2.2 step 3) opens
+     * received MCData signalling as well, and a short time longer (the owner decides, McxClient.replacedCskOf).
      */
     private val replaced: (McService) -> KeyMessage? = { null },
 ) {
@@ -160,6 +161,13 @@ class SignallingProtection(
         if (runCatching { KeyUse.requireInUse(key, now()) }.isFailure) return null
         return XmlProtection.Key(key.key, key.csbId, userOf(service) ?: return null)
     }
+
+    /**
+     * The CSK that received MCData signalling under the DPPK-ID [id] is opened with: the MCData CSK ([signalling]), or
+     * the one a renewed service authorisation replaced while it is accepted ([replaced]); null for another key.
+     */
+    private fun signallingKeyFor(signalling: KeyMessage, id: Long): KeyMessage? =
+        if (signalling.csbId == id) signalling else replaced(McService.MCDATA)?.takeIf { it.csbId == id }
 
     /** Helper: the service's CSK, required not to be past its Expiry time (TS 33.180 annex E.6.10). */
     private fun requireInUse(service: McService) { csk(service)?.let { KeyUse.requireInUse(it, now()) } }
@@ -395,13 +403,14 @@ class SignallingProtection(
         }
         if (McService.entries.none { csk(it) != null }) return parts
         // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2), or the one of
-        // them a renewal or key download replaced.
+        // them a renewal or key download replaced (for signatures, the replaced MCData CSK too).
         fun keyFor(id: Long?): XmlProtection.Key? = when {
             id == null -> null
             csk(McService.MCPTT)?.csbId == id -> xmlKey(McService.MCPTT)
             csk(McService.MCVIDEO)?.csbId == id -> xmlKey(McService.MCVIDEO)
             else -> replacedKey(McService.MCPTT, id) ?: replacedKey(McService.MCVIDEO, id)
         }
+        fun signingKeyFor(id: Long?): XmlProtection.Key? = keyFor(id) ?: id?.let { replacedKey(McService.MCDATA, it) }
         var out = parts
         // TS 24.379 clause 6.6.1.4 step 1 (TS 24.282 clause 6.5.1.4): the signatures under this client's CSK are
         // verified, then removed. TS 24.282 clause 6.5.3.2: those of the MCData server are under the MCData CSK (also
@@ -411,7 +420,7 @@ class SignallingProtection(
             val key = if (id != null && csk(McService.MCDATA)?.csbId == id) {
                 try { requireInUse(McService.MCDATA) } catch (e: Exception) { throw KeyError("139 ${e.message}") }
                 xmlKey(McService.MCDATA)
-            } else keyFor(id)
+            } else signingKeyFor(id)
             if (key != null) {
                 val bodies = out.filter { it.mediaType != SIGNED }.mapNotNull { part -> contentId(part)?.let { XmlProtection.SignedBody(it, part.text) } }
                 try { XmlProtection.verify(signatures.text, bodies, key) } catch (e: Exception) { throw KeyError("139 ${e.message}") }
@@ -437,7 +446,8 @@ class SignallingProtection(
      * server opened under the CSK (clear signalling while signalling protection is in use is refused: 403); then
      * clause 6.5.2.4: its protected XML content decrypted (failure: 403 with warning 140). The CSK being uploaded in the
      * service authorisation (clause 7.2.2 step 3) also opens them: the server's first protected request can overtake its
-     * 200 (OK) to the authorisation.
+     * 200 (OK) to the authorisation. Signalling and XML that name the CSK a renewed service authorisation replaced are
+     * opened with that one while it is accepted ([replaced]), within its Expiry time.
      */
     private fun mcdataIncoming(transmission: SipTransmission, parts: List<Part>): List<Part> {
         var out = parts
@@ -453,6 +463,9 @@ class SignallingProtection(
             if (!mcdataXmlPart(part.mediaType) || !XmlProtection.isProtected(part.text)) part
             else {
                 if (key == null) throw KeyError("140 encrypted XML without an XPK")
+                val old = XmlProtection.keyId(part.text)?.takeIf { it != key.id }?.let { replacedKey(McService.MCDATA, it) }
+                if (old != null)
+                    return@map part.copy(content = decryptOr140(part.text, old).toByteArray()).also { xmlDecrypted.incrementAndGet() }
                 try { requireInUse(McService.MCDATA) } catch (e: Exception) { throw KeyError("140 ${e.message}") }
                 part.copy(content = decryptOr140(part.text, key).toByteArray()).also { xmlDecrypted.incrementAndGet() }
             }
@@ -464,13 +477,13 @@ class SignallingProtection(
      * F.1.5 (last paragraph): CSK signalling, the one use of DP_AES_256_GCM, accepted as well. The failure is not a
      * "139" or "140" one: the request is refused with 403 without a warning, as the Linux client.
      */
-    private fun openSignalling(body: ByteArray, key: KeyMessage): ByteArray {
+    private fun openSignalling(body: ByteArray, signalling: KeyMessage): ByteArray {
         val wire = profile ?: throw KeyError("MCData signalling refused: no key parameter profile")
         try {
-            // TS 33.180 annex E.6.10: nothing is opened under the CSK past its Expiry time (the message is refused).
-            KeyUse.requireInUse(key, now())
             if (body.isEmpty() || (body[0].toInt() and 0x40) == 0) throw KeyError("clear signalling while signalling protection is in use")
-            if (Mikey.payloadKeyId(body) != key.csbId) throw KeyError("signalling under another key")
+            val key = signallingKeyFor(signalling, Mikey.payloadKeyId(body)) ?: throw KeyError("signalling under another key")
+            // TS 33.180 annex E.6.10: nothing is opened under a CSK past its Expiry time (the message is refused).
+            KeyUse.requireInUse(key, now())
             val opened = Mikey.openPayload(body, key.key, wire, cskSignalling = true)
             if (opened.plain.isEmpty() || (opened.type and 0x3f) != (opened.plain[0].toInt() and 0x3f) || (opened.plain[0].toInt() and 0xc0) != 0)
                 throw KeyError("protected signalling type mismatch")

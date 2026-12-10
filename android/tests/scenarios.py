@@ -1119,11 +1119,12 @@ class Lab:
         """The app's SIP trace (debug builds write every message to files/sip-trace.log)."""
         return self.devices[client].adb("shell", "run-as", PACKAGE, "cat", "files/sip-trace.log", check=False)
 
-    def last_sent(self, client: str, start: str, containing: str = "") -> str | None:
-        """The last message [client] sent whose start line begins with [start] (and that contains [containing]), from
-        its SIP trace."""
+    def last_sent(self, client: str, start: str, containing: str = "", excluding: str = "") -> str | None:
+        """The last message [client] sent whose start line begins with [start] (and that contains [containing], and not
+        [excluding]), from its SIP trace."""
         blocks = [b for b in self.sip_trace(client).split("----- ") if " send\n" in b.split("\n", 1)[0] + "\n"]
-        found = [b for b in blocks if b.split("\n", 1)[1].startswith(start) and containing in b] if blocks else []
+        found = [b for b in blocks if b.split("\n", 1)[1].startswith(start) and containing in b
+                 and not (excluding and excluding in b)] if blocks else []
         return found[-1] if found else None
 
     def procedures(self, client: str) -> dict:
@@ -1317,7 +1318,7 @@ class Lab:
         # §9.2.1.4 negotiated mode: the MESSAGE with the affiliation command, relayed to bob's client (§9.2.2.2.8), the
         # requester named in <mcptt-calling-user-id>; bob declines it (§9.2.1.5) and stays affiliated.
         r = self.cmd(A, "affiliate-remote", MCPTT[B], GROUP, "deaffiliate", "negotiated")
-        message = self.last_sent(A, "MESSAGE ") or ""
+        message = self.last_sent(A, "MESSAGE ", excluding="location-info+xml") or ""
         self.check("the MESSAGE carries the affiliation command naming bob",
                    "application/vnd.3gpp.mcptt-affiliation-command+xml" in message and "<de-affiliate><group>" in message
                    and f"<mcpttURI>{MCPTT[B]}</mcpttURI>" in message, message=message[-1200:])
@@ -1902,7 +1903,7 @@ class Lab:
         self.check("bob may not regroup (403, warning 160)", r["status"] == 403 and "160" in (r["warning"] or ""), result=r)
         r = self.cmd(A, "regroup", "create", rg, self.PRECONF, f"{self.NORTH},{self.SOUTH}")
         self.check("alice's regroup is created", r["status"] == 200, result=r)
-        message = self.last_sent(A, "MESSAGE ") or ""
+        message = self.last_sent(A, "MESSAGE ", excluding="location-info+xml") or ""
         self.check("the request carries the regroup document", "application/vnd.3gpp.mcptt-regroup+xml" in message
                    and "<regroup-action>create</regroup-action>" in message and self.SOUTH in message)
         for c in (A, B, C):
@@ -2250,7 +2251,7 @@ class Lab:
         r = self.cmd(A, "video-affiliate-remote", bob, GROUP, "deaffiliate", "negotiated")
         self.check("the negotiated-mode MESSAGE gets " + ("a 2xx (relayed to bob)" if rights else "a final answer"),
                    (200 <= r["status"] < 300) if rights else r["status"] >= 200, result=r)
-        message = self.last_sent(A, "MESSAGE sip:mcvideo") or ""
+        message = self.last_sent(A, "MESSAGE sip:mcvideo", excluding="location-info+xml") or ""
         self.check("the MESSAGE carries the MCVideo affiliation command" + ("" if self.protected else " naming bob"),
                    "application/vnd.3gpp.mcvideo-affiliation-command+xml" in message and
                    (self.protected or ("<de-affiliate><group>" in message and bob in message)), message=message[-1200:])
@@ -3239,6 +3240,54 @@ class Lab:
         self.idle_everywhere([A, B, C])
         self.cmd(A, "pre-session-release")
 
+    def s95_pre_conference(self) -> None:
+        # TS 24.379 §10.1.3.2 over the pre-established session: the conference event package of alice's group call over
+        # her session and of bob's leg, received by Connect over his: the SUBSCRIBE goes to the MCPTT session identity
+        # the Connect names (TS 24.380 §8.3.3.2); 2) the notifications list the participants and the functional alias
+        # alice presents in the REFER (§10.1.1.2.2.1 step 13 e)), which the controlling function gives as hers
+        # (§6.3.3.4, the <functional-alias> of §10.1.3.6.1).
+        fa = lambda c: self.status(c)["functional_aliases"]
+        alias = next((x for x in fa(A)["available"] if x.startswith("sip:incident-commander.alias@")), None)
+        if not self.check("alice may use incident-commander (a lab made with --functional-alias)", alias is not None,
+                          available=fa(A)["available"]):
+            return
+        self.release_aliases([A, B])
+        activated = self.cmd(A, "fa", "activate", alias, ok=False)
+        try:
+            self.wait("alice holds incident-commander", lambda: alias in fa(A)["active"], timeout=30)
+        except Failed:
+            self.check("alice holds incident-commander", False, activate=activated, state=fa(A))
+            return
+        self.cmd(A, "fa", "use", alias)
+        try:
+            self.mcptt_pre_establish(A)
+            self.mcptt_pre_establish(B)
+            call = self.cmd(A, "group", GROUP)
+            self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+            got = self.established(B)
+            self.check("bob's leg arrived by Connect over his session", got["pre_established"] and got.get("session_uri"), call=got)
+            self.established(C)
+            everyone = {MCPTT[A], MCPTT[B], MCPTT[C]}
+            for c in (A, B):
+                conference = self.wait(f"{c}'s conference subscription lists the three participants and alice's alias",
+                    lambda c=c: (k := (self.call(c) or {}).get("conference") or {}) and k.get("subscribed")
+                    and everyone <= set(k.get("participants") or {}) and (k.get("participant_aliases") or {}).get(MCPTT[A]) == alias and k,
+                    timeout=20)
+                self.check(f"{c}'s participants", True, conference=conference)
+                uri = (self.call(c) or {}).get("session_uri") or ""
+                subscribe = self.last_sent(c, "SUBSCRIBE ", "Event: conference") or ""
+                self.check(f"{c}'s SUBSCRIBE goes to the call's MCPTT session identity (the Connect's)",
+                           bool(uri) and subscribe.split("\n", 2)[1].startswith(f"SUBSCRIBE {uri.split(';')[0]}"), uri=uri,
+                           start=subscribe.split("\n", 2)[1] if subscribe else None)
+            self.talk_and_verify(A, [B, C])
+            self.hangup(A)
+            self.idle_everywhere([A, B, C])
+        finally:
+            self.cmd(A, "fa", "use", "none", ok=False)
+            self.cmd(A, "fa", "deactivate", alias, ok=False)
+            for c in (A, B):
+                self.cmd(c, "pre-session-release", ok=False)
+
     def s76_pre_connect(self) -> None:
         # TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement, TS 24.380 §9.2.2.3.2): bob holds a session; alice's
         # on-demand group call reaches him over it; the call's end is a Disconnect (§9.2.2.4.5).
@@ -4048,6 +4097,12 @@ class Lab:
         return {"id": keys.get("csk_id"), "expiry": keys.get("csk_expiry") or 0, "replaced": service.get("replaced_csk_id"),
                 "confidentiality": service.get("confidentiality"), "refused": keys["xml_protection"]["refused"]}
 
+    def mcdata_csk(self, client: str) -> dict:
+        """The client's MCData CSK (none without MCData signalling or XML protection): its CSK-ID, Expiry time and the
+        CSK it replaced, while still accepted."""
+        service = self.cmd(client, "keys")["xml_protection"]["services"].get("mcdata") or {}
+        return {"id": service.get("csk_id"), "expiry": service.get("csk_expiry") or 0, "replaced": service.get("replaced_csk_id")}
+
     def s92_csk_renewal(self) -> None:
         """CSK renewal on a lab with a two-minute KMS key period (--protected and --xml-protection or
         --integrity-protection, --fixture-arg=--kms-key-period=120), where each CSK expires at the end of the period
@@ -4057,9 +4112,11 @@ class Lab:
            24.379 clause 7.3.7, TS 33.180 clause 9.2.1.4), with integrity protection only by the clients' own renewal
            30 s before the Expiry time (a service authorisation with a new CSK, clause 7.2.2 step 3); the floor control
            of the call goes on under the new CSKs (RFC 3711 section 3.4): both talk again, the floor granted and the
-           speech received;
-        2) a renewal of the access token renews the service authorisation with a new CSK (clause 7.2.2 step 3): the
-           PUBLISH carries an application/mikey body, the server accepts it, and a new protected call works under it;
+           speech received; the MCData CSKs are renewed by the clients' own renewal in both labs (TS 24.282 clause
+           7.2.2 step 3: the MCData server sends no key download), and SDS messages pass both ways under the new ones;
+        2) a renewal of the access token renews the service authorisations with a new CSK each (clause 7.2.2 step 3):
+           the PUBLISH carries an application/mikey body, the server accepts it, and a new protected call and an SDS
+           message work under them;
         no received XML content was refused."""
         if not self.protected:
             print("  [SKIP] needs a lab made with --protected"); return
@@ -4081,6 +4138,7 @@ class Lab:
                 self.wait(f"{c}'s CSK renewed", lambda c=c: renewed(c, old[c]), timeout=lead + 40)
             old = {c: self.mcptt_csk(c) for c in (A, B)}
         time.sleep(max(0.0, old[A]["expiry"] - lead - 20 - time.time()))
+        data_old = {c: self.mcdata_csk(c) for c in (A, B)}
         call = self.cmd(A, "private", MCPTT[B], "auto")
         self.check("alice's protected private call with floor control is established", call["state"] == "established")
         self.established(B)
@@ -4105,13 +4163,50 @@ class Lab:
         self.talk_and_verify(B, [A])
         self.hangup(A)
         self.idle_everywhere([A, B])
+        # The MCData CSKs: renewed by the clients, 30 s before the Expiry time, with the MCData service authorisation.
+        if data_old[A]["id"] is not None:
+            def data_renewed(c):
+                return (k := self.mcdata_csk(c))["id"] not in (None, data_old[c]["id"]) and k["expiry"] > data_old[c]["expiry"] and k
+            for c in (A, B):
+                try:
+                    k = self.wait(f"{c}'s MCData CSK renewed", lambda c=c: data_renewed(c),
+                                  timeout=max(10.0, data_old[c]["expiry"] - time.time() + 10))
+                except Failed:
+                    k = None
+                self.check(f"{c}'s MCData CSK renewed, to one that outlives the old", bool(k),
+                           old=data_old[c], now=self.mcdata_csk(c))
+                events = self.cmd(c, "events", "400")
+                self.check(f"{c} renewed its MCData CSK itself, with the service authorisation",
+                           any("MCDATA CSK" in e and "renewal before its Expiry time" in e for e in events)
+                           and any("MCDATA new CSK" in e for e in events))
+                self.check(f"{c} is still authorised for MCData", self.status(c)["mcdata"]["authorised"])
+            publish = self.last_sent(A, "PUBLISH sip:mcdata", "Event: poc-settings") or ""
+            self.check("the MCData renewal PUBLISH carries an application/mikey body", "application/mikey" in publish)
+            stamp = time.strftime("%H%M%S")
+            for sender, receiver in ((A, B), (B, A)):
+                text = f"After the CSK renewal {sender} {stamp}"
+                sent = self.cmd(sender, "sds", MCDATA[receiver], text)
+                self.check(f"{sender}'s SDS under the new MCData CSK is accepted (202)", sent["status"] == 202, sent=sent)
+                got = self.inbox_message(receiver, text)
+                self.check(f"{receiver} receives it", got["sender"] == MCDATA[sender])
         # 2) The access token renewed: a new CSK with the service authorisation.
         before = self.mcptt_csk(A)
-        # The MCData CSK is not renewed (no new MCData CSK in its renewals): past its Expiry time the MCData renewal
-        # fails, the others go on (docs/CONFORMANCE.md).
+        data_before = self.mcdata_csk(A)
         r = self.cmd(A, "refresh", "token", ok=False, timeout=60)
-        self.check("the token renewal renewed the MCPTT authorisation", r.get("ok") or "MCDATA service" in (r.get("error") or ""), reply=r)
+        self.check("the token renewal renewed the service authorisations", bool(r.get("ok")), reply=r)
         after = self.mcptt_csk(A)
+        if data_before["id"] is not None:
+            data_after = self.mcdata_csk(A)
+            self.check("the renewed MCData service authorisation carries a new MCData CSK, which outlives the old",
+                       data_after["id"] not in (None, data_before["id"]) and data_after["expiry"] >= data_before["expiry"],
+                       before=data_before, after=data_after)
+            self.check("the replaced MCData CSK is still accepted for what is received, for a short time",
+                       data_after["replaced"] == data_before["id"], after=data_after)
+            self.check("alice is still authorised for MCData", self.status(A)["mcdata"]["authorised"])
+            text = f"After the token renewal {time.strftime('%H%M%S')}"
+            sent = self.cmd(B, "sds", MCDATA[A], text)
+            self.check("bob's SDS to alice is accepted (202)", sent["status"] == 202, sent=sent)
+            self.check("alice receives it under her new MCData CSK", self.inbox_message(A, text)["sender"] == MCDATA[B])
         self.check("the renewed service authorisation carries a new MCPTT CSK", after["id"] not in (None, before["id"]),
                    before=before, after=after)
         publish = self.last_sent(A, "PUBLISH sip:mcptt", "Event: poc-settings") or ""
@@ -4315,6 +4410,11 @@ class Lab:
         t.start()
         for c in (B, C):
             self.ringing(c)
+        # TS 33.180 §7.2.4.2: the REFER names the invitees and carries no key material.
+        refer = self.last_sent(A, "REFER ", "<cid:") or ""
+        self.check("alice's first-to-answer call is a REFER over her session, without a=key-mgmt",
+                   bool(refer) and MCPTT[B] in refer and MCPTT[C] in refer and "key-mgmt" not in refer
+                   and not self.last_sent(A, "INVITE ", "<session-type>first-to-answer"))
         self.cmd(B, "answer")
         t.join()
         r = result.get("r") or {}
@@ -4323,7 +4423,9 @@ class Lab:
                    r.get("ok") and fta.get("pre_established") and fta.get("peer") == MCPTT[B] and fta.get("protected") is True, result=r)
         self.check("it is keyed with bob's PCK from the participating function's re-INVITE",
                    fta.get("pck_id") is not None and "first-to-answer key re-INVITE" in " ".join(self.cmd(A, "events", "200")), pck=fta.get("pck_id"))
-        self.established(B)
+        got = self.established(B)
+        self.check("bob's PCK is the one alice took from the re-INVITE", got.get("pck_id") is not None
+                   and fta.get("pck_id") == got.get("pck_id"), alice=fta.get("pck_id"), bob=got.get("pck_id"))
         self.wait("carol is no longer ringing", lambda: self.call(C) is None, timeout=15)
         self.talk_and_verify(A, [B])
         self.talk_and_verify(B, [A])
@@ -4420,7 +4522,7 @@ class Lab:
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal, "S93": s93_register_authorisation,
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation, "S95": s95_pre_conference,
                  "S105": s105_pre_adhoc_after_alert, "S106": s106_gmk_rekey_in_call,
                  "S120": s120_acknowledged_call}
 

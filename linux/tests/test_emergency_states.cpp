@@ -1278,6 +1278,46 @@ void test_emergency_alert_location() {
 
 } // namespace
 
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.1.13 within an MCData pre-established session (clause 9.2.5: the participating function's SIP
+// INFO in the session's dialog, after a priority request of the communication over it was corrected, clauses 6.3.7.1.10
+// and 9.2.5.2.2.1 2xx step 3): 1) 200 (OK); 3) a) an imminent peril communication on a group in the in-progress
+// emergency state goes on at the emergency level: "MDIG 1", "MDIGC 1", "MDEG 2". Outside a communication over the
+// session the INFO is refused.
+void test_mcdata_pre_session_priority_info() {
+  const std::string mcdata_psi = "sip:mcdata@mcx.test";
+  auto c = harness::client([&](mcx::Json &cfg) {
+    cfg["mcdata"] = {{"user_id", "sip:alice.mcdata@mcx.test"},
+                     {"client_id", "urn:uuid:ca7d82f8-ad0c-403d-b9cf-0f9bee86cb3d"},
+                     {"service_uri", mcdata_psi},
+                     {"group_id", "sip:operations@mcx.test"}};
+  });
+  c->mcdata_pre_ = std::make_unique<mcx::Client::McdataPreSession>();
+  c->mcdata_pre_->dialog = "mcdata-pre-1";
+  c->mcdata_pre_->state = "established";
+  mcx::mcdata::Info info;
+  info.imminent_peril = false;
+  info.emergency = true;
+  mcx::SipMessage m;
+  m.method = "INFO";
+  m.request_uri = "sip:alice@mcx.test";
+  m.from_uri = mcdata_psi;
+  m.to_uri = "sip:alice@mcx.test";
+  m.dialog_id = "mcdata-pre-1";
+  m.source_address = "127.0.0.1";
+  m.headers = {{"P-Asserted-Identity", "<" + mcdata_psi + ">"}, {"Info-Package", "g.3gpp.mcdata-info"}};
+  m.content_type = mcx::mcdata::info_mime;
+  m.body = mcx::mcdata::info_xml(info);
+  m.parts = {{m.content_type, m.body}};
+  check(c->incoming_clear(m).status_code == 403, "TS 24.282 9.2.5: no communication over the session, no correction");
+  c->mcdata_pre_->communication = "established";
+  c->mdigc_ = 3;
+  c->mdig_ = 2;
+  check(c->incoming_clear(m).status_code == 200, "TS 24.282 6.2.8.1.13 1): 200 (OK) within the session's dialog");
+  check(c->mdig_ == 1 && c->mdigc_ == 1 && c->mdeg_ == 2,
+        "TS 24.282 6.2.8.1.13 3)a): MDIG 1, MDIGC 1, MDEG 2 (the communication over the session corrected)");
+}
+
 int main() {
   test_emergency_group_call_request_granted();
   test_emergency_alert_location();
@@ -1318,5 +1358,6 @@ int main() {
   test_emergency_alert_cancel_refused();
   test_emergency_notification_call_states();
   test_combined_cancel_outside_call_outcomes();
+  test_mcdata_pre_session_priority_info();
   return harness::finish("emergency_states");
 }

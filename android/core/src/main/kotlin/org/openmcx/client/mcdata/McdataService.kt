@@ -150,6 +150,9 @@ class McdataService(private val client: McxClient) : ServiceHandler {
         return SipRequest(request.method, request.uri, request.headers, body)
     }
 
+    /** How the ad hoc group requests of Adhoc.kt are sent (the user agent's transaction; a unit test's server). */
+    internal var transact: suspend (SipRequest) -> org.openmcx.client.sip.SipResponse = { ua.send(it) }
+
     /** The last ad hoc group determination's outcome (TS 24.282 §24.2.7.2), for the status. */
     @Volatile var lastDetermination: AdhocDetermination? = null
 

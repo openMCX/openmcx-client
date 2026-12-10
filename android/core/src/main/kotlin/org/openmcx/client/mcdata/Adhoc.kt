@@ -117,7 +117,7 @@ suspend fun McdataService.determineAdhoc(to: AdhocTarget): AdhocDetermination {
         participantCriteria = to.criteria)
     val parts = mutableListOf(Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()))
     parts += to.resourceLists()
-    val response = mcxClient.ua.send(determinationMessage(parts))
+    val response = transact(determinationMessage(parts))
     if (!response.isSuccess) {
         val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
         mcxClient.event("mcdata: ad hoc group determination for ${to.label}: ${response.status}$warning")
@@ -186,7 +186,7 @@ suspend fun McdataService.sendAdhoc(to: AdhocTarget, text: String, disposition: 
         payload = protection.seal(payload, key); dppk = key.csbId
     }
     parts += Part(McdataService.PAYLOAD, protection?.sign(payload) ?: payload)
-    val response = mcxClient.ua.send(message(parts))
+    val response = transact(message(parts))
     if (!response.isSuccess) {
         val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
         throw SdsError("${response.status} ${response.reason}$warning", response.status)

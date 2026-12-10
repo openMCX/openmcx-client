@@ -23,6 +23,18 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   their group calls, priority and emergency alerts are received, one call at a time, without protected media. A refused service authorisation that can be transient (403, 408, 480, 500, 503) is retried after a
   growing delay (5, 10, 20, then every 60 s, or the Retry-After of a 500 or 503). With `mcptt.authorise_by_register`
   each service's authorisation is carried in a REGISTER of its own (clause 7.2.1) instead of the poc-settings PUBLISH.
+- **SIP digest** (TS 33.203 annex N, RFC 7616; the SIP engine of the server repository, `src/sip`): of the challenges
+  of a 401 or 407 the first supported one is answered (the SIP core lists SHA-256 before MD5), with qop "auth" when
+  offered. The 2xx to a REGISTER answered with qop "auth" has to carry the home network's response digest
+  (Authentication-Info, clauses N.2.1.1 and N.2.2.2): without a valid one the registration fails ("SIP registration:
+  403", the engine's "Network authentication failed") and is not refreshed. A registrar that offers no qop (an
+  OpenMCX 1.0.0 SIP core) is accepted as before. The client's TLS certificate is sent only where the SIP core asks
+  for it (the default; not with the site's `"client_certificates": "none"`, annex O.2.1).
+- **Certificate revocation** (TS 33.310 clauses 6.1a, 6.3.1, 7.1 and 7.6, TS 33.180 clause 6.1.1; `mcx/crl.hpp` of
+  the server repository): the HTTPS servers' and the SIP core's certificates that name a CRL distribution point are
+  checked against its CRL, fetched over plain HTTP and cached. With `tls.crl_file` (PEM) every certificate of those
+  chains needs a current CRL of its issuer in the file, which is read again for each request and each SIP TLS
+  handshake, and a current CRL there spares the fetch. Not checked: the MSRP TLS (`msrps`).
 - **Media**: AMR-WB speech over RTP (RFC 4867), H.264 video (RFC 6184); floor control (TS 24.380) and transmission and
   reception control (TS 24.581). Another participant's transmission is announced by the Media Transmission
   Notification (clause 6.2.5.3.2): with automatic reception the client receives at once, with manual reception it
@@ -40,11 +52,14 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   `media.server_source` `port` accepts the server's packets from a rewritten address.
 - **Location** (TS 24.379 clause 13, TS 24.282 clause 17, TS 24.281 clause 18): configurations, triggers, reports and
   requests, for each service.
-- **Key management** (TS 33.180): the KMS, key material and group keys from the GMS. Each MCPTT and MCVideo service
-  authorisation, the renewals with a new access token included, uploads a new CSK (TS 24.379 and TS 24.281 clause
-  7.2.2 step 3); a CSK key download from the server replaces the CSK (TS 33.180 clause 9.2.1.4, the floor control of the
+- **Key management** (TS 33.180): the KMS, key material and group keys from the GMS. Each MCPTT, MCVideo and MCData
+  service authorisation, the renewals with a new access token included, uploads a new CSK (TS 24.379, TS 24.281 and
+  TS 24.282 clause 7.2.2 step 3); a CSK key download from the server replaces the CSK (TS 33.180 clause 9.2.1.4, the floor control of the
   calls kept re-keyed), and a CSK the server has not renewed 30 s before its Expiry time is replaced by a renewed
-  service authorisation (integrity protection only, where TS 24.379 clause 7.3.7 lets the server send no key download).
+  service authorisation (integrity protection only, where TS 24.379 clause 7.3.7 lets the server send no key download;
+  always for MCData, whose server sends none). The MCData CSK replaced still opens what is received, within its Expiry
+  time, until the server answers and for 30 s after its 200 (OK) (OpenMCX's choice; no specification gives a grace
+  period).
 
 Everything the OpenMCX servers offer, as their [feature list](https://github.com/openMCX/openmcx-server/blob/main/docs/FEATURES.md)
 has it: the lab scenarios run each server feature through this client.
@@ -175,7 +190,9 @@ has it: the lab scenarios run each server feature through this client.
 - Pre-established session for SDS (TS 24.282 clauses 18.3 and 9.2.5, TS 24.582 clause 12): `mcdata-pre-establish`,
   `mcdata-pre-release`; while it is established, standalone SDS over the media plane and SDS sessions (one-to-one and
   group, normal priority) go over it by REFER, the participating function's re-INVITE reporting or offering the
-  communication; released by REFER "BYE" or the server's re-INVITE. Not built: ICE connectivity checks (the offer
+  communication; released by REFER "BYE" or the server's re-INVITE; a re-INVITE without SDP answered with the session's
+  offer in the 2xx (TS 24.282 clause 9.2.5.1.2); the participating function's SIP INFO in the session's dialog that
+  corrects the priority of the communication over it taken (clause 6.2.8.1.13). Not built: ICE connectivity checks (the offer
   carries the MSRP listener's host candidate), emergency and imminent peril communications over the session
 - Functional aliases (status subscription, outcome by NOTIFY, take-over once offered), message store (storage control, object search with the OMA NMS selection criteria, folder content by `listFilter`, and notification channels), location
 - End-to-end protected payloads and signalling
@@ -191,8 +208,8 @@ has it: the lab scenarios run each server feature through this client.
   group, or none, ends the communication with nothing sent. A recipient uses the group named in the SDS or the
   invitation, keeps it for its replies to the ad hoc group, and does not render a payload in the clear on such a group.
   A client configured with `mcdata.adhoc_security_groups` sends no ad hoc group SDS in the clear; without the setting
-  (and without a group learned for the ad hoc group) ad hoc group communications stay in the clear, as before. Not
-  built: the same on Android. Status: `mcdata_adhoc_security`, `mcdata_adhoc_key_ids`, `key_group` of the sent and
+  (and without a group learned for the ad hoc group) ad hoc group communications stay in the clear, as before. The
+  Android client does the same (android/docs/CONFORMANCE.md). Status: `mcdata_adhoc_security`, `mcdata_adhoc_key_ids`, `key_group` of the sent and
   received messages
 
 ### MCVideo (TS 24.281, TS 24.581)

@@ -869,7 +869,7 @@ class McdataMediaService(
         hangUp(c, listOf("Reason" to "SIP;cause=200;text=\"transmission succeeded\""))
         event("communication ${c.id}: SDS ${signalling.messageId} sent, session released")
         return SentSds(signalling.messageId, conversationId, target, group, text, disposition, c.status ?: 200, dppkId = c.key?.csbId, inReplyTo = inReplyTo,
-            plane = if (c.preEstablished) "pre-established" else "media").also { sds.recordSent(it) }
+            plane = if (c.preEstablished) "pre-established" else "media", keyGroup = c.securityGroup.takeIf { c.adhoc }).also { sds.recordSent(it) }
     }
 
     /**
@@ -981,7 +981,7 @@ class McdataMediaService(
         val target = s.group ?: s.peer ?: ""
         return SentSds(signalling.messageId, signalling.conversationId, target, s.group != null, text, disposition, 200, dppkId = s.key?.csbId,
             inReplyTo = ids.inReplyTo,
-            plane = if (s.preEstablished) "pre-established-session" else "session").also { sds.recordSent(it) }
+            plane = if (s.preEstablished) "pre-established-session" else "session", keyGroup = s.securityGroup.takeIf { s.adhoc }).also { sds.recordSent(it) }
     }
 
     /** TS 24.582 §6.1.2.5.3: an SDS NOTIFICATION in the session, a SEND of the signalling body alone. */

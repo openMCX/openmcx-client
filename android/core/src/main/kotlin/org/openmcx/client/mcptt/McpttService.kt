@@ -135,7 +135,10 @@ class Call internal constructor(
     @Volatile var adhocParticipants: List<String> = emptyList()
     /** A protected incoming call's keys, opened before it is answered: its PCK (private) or GMK (group). */
     internal var keys: Pair<org.openmcx.client.security.KeyMessage?, org.openmcx.client.security.KeyMessage?> = null to null
-    /** The CSB-ID of the PCK an offered private call is keyed with (TS 33.180 §7.2.1), if any. */
+    /**
+     * The CSB-ID of the PCK an offered private call is keyed with (TS 33.180 §7.2.1), or this client's first-to-answer
+     * call's, from the invitee that answered (§7.2.4), if any.
+     */
     val offeredPckId: Long? get() = keys.first?.csbId
     /** Why the PCK of the invitee that answered this client's protected first-to-answer call was refused ([McpttService.answerKey]). */
     @Volatile internal var answerKeyRefusal: String? = null
@@ -195,6 +198,8 @@ class Call internal constructor(
      * RFC 4575; [McpttConference]); the version of the last notification applied (§4.6), the notifications applied.
      */
     @Volatile var participants: Map<String, String> = emptyMap()
+    /** §10.1.3.2 2): the functional alias each participant has bound to the group, where the notifications give one. */
+    @Volatile var participantAliases: Map<String, String> = emptyMap()
     @Volatile var conferenceVersion: Long? = null
     @Volatile var conferenceNotifications: Int = 0
     /** The conference subscription: its Call-ID (a NOTIFY may beat its 2xx) and, once answered, its dialog. */
@@ -610,14 +615,15 @@ class McpttService(
      * TS 24.379 §11.1.1.2.1.1 (200 (OK) step 2) and §11.1.1.2.2.1 (re-INVITE step 1) a) i)-v)), as the Linux client's
      * answer_private_key: this client's protected first-to-answer [call] takes the PCK of [keyMgmt], the I_MESSAGE of
      * the invitee that answered: its sender from the initiator field (IDRi), one of the invitees, the signature
-     * validated as that user's (TS 33.180 §7.2.1). The call's speech is then under it, the invitee its initiator.
+     * validated as that user's (TS 33.180 §7.2.1). The call's speech is then under it, this client (the caller)
+     * the initiator of the private call for its CS-IDs (TS 33.180 annex E.1.3), as the Linux client.
      * Throws (the reason kept in [Call.answerKeyRefusal]) when there is none or it does not authenticate.
      */
     internal suspend fun answerKey(call: Call, keyMgmt: String?): KeyMessage {
         try {
             val encoded = keyMgmt ?: throw CallError("no PCK in the answer")
             val sender = runCatching { pckSender(encoded) }.getOrElse { throw CallError("unreadable I_MESSAGE") }
-            if (call.invitees.isNotEmpty() && sender !in call.invitees) throw CallError("PCK from $sender, who was not invited")
+            if (!GroupCallRules.firstToAnswerKeySender(sender, call.invitees)) throw CallError("PCK from $sender, who was not invited")
             val key = pckAcceptor(sender, encoded)
             call.keys = key to null
             call.peer = sender
@@ -684,7 +690,7 @@ class McpttService(
      * The call's packet keys (MCPTT CS-IDs, TS 33.180 annex E): floor control under the CSK (9.4), a private call's
      * speech under its [pck] (7.4), a group call's under its [gmk] (7.3).
      */
-    private fun protection(pck: KeyMessage?, localInitiator: Boolean, gmk: KeyMessage?, call: Call): CallProtection? {
+    internal fun protection(pck: KeyMessage?, localInitiator: Boolean, gmk: KeyMessage?, call: Call): CallProtection? {
         val csk = client.cskOf(McService.MCPTT).takeIf { protectedFloor }
         if (protectedFloor && csk == null) throw CallError("no MCPTT CSK for protected floor control")
         return when {
@@ -1257,7 +1263,7 @@ class McpttService(
             // answered, from the answer's a=key-mgmt (its IDRi one of the invitees, authenticated); failing that the
             // call is released, the BYE saying why (2) d)).
             if (firstToAnswer && protectedMedia) {
-                try { answerKey(call, remote.keyMgmt) } catch (e: CallError) {
+                val key = try { answerKey(call, remote.keyMgmt) } catch (e: CallError) {
                     val bye = ua.inDialog(dialog, "BYE")
                     val reason = McpttInfo(releaseReason = MIKEY_RELEASE_REASON).encode().toByteArray()
                     val (t, b) = McpttInfo.CONTENT_TYPE to reason
@@ -1265,7 +1271,9 @@ class McpttService(
                     runCatching { withTimeoutOrNull(5_000) { ua.send(SipRequest(bye.method, bye.uri, bye.headers, b), dialog) } }
                     throw e
                 }
-                media.protection = offeredProtection(call)
+                // TS 33.180 annex E.1.3: the caller keys its streams with CS-ID 0 as the initiator of the private call
+                // (the invitee initiates only the I_MESSAGE, TS 24.379 §11.1.1.2.1.2 step 5 NOTE 4), as the Linux client.
+                media.protection = protection(key, localInitiator = true, gmk = null, call = call)
             }
             if (remote.floorControl != floorControl) throw CallError("floor control not negotiated as offered")
             // TS 24.380 §14.3.3: the Floor Request priority is the one negotiated.
@@ -1606,8 +1614,10 @@ class McpttService(
         // §6.2.1 item 2c: the listened-to user's speech sendonly, the listening user's recvonly.
         val local = floored.copy(protected = remote.protected, direction = when (call.ambientRole) {
             "listened-to" -> "sendonly"; "listening" -> "recvonly"; else -> "sendrecv" })
-        // A first-to-answer invitee is the initiator of its own PCK (§11.1.1.2.1.2 step 5 NOTE 4).
-        val protection = try { protection(call.keys.first, localInitiator = call.firstToAnswer, gmk = call.keys.second, call = call)
+        // TS 33.180 annex E.1.3: CS-ID 0 for the streams of the initiator of the private call, the caller, also in a
+        // first-to-answer call, whose invitee initiates only the I_MESSAGE (TS 24.379 §11.1.1.2.1.2 step 5 NOTE 4), as
+        // the Linux client.
+        val protection = try { protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call)
                 .let { if (handed != null) preSession.continued(it) else it } }
             catch (e: CallError) { ports.close(); tx.respond(480); release(call, e.message ?: "no keys"); return handed != null }
         val media = newMedia(call, ports, local)

@@ -191,6 +191,9 @@ default: `mcdata.protect_payload` (one-to-one SDS and files under a PCK, group S
 the group key subscriptions of protected media), `mcdata.protect_signalling` (MCData signalling with the MCData server
 under the MCData CSK), `mcdata.authenticate_payload` (payloads signed with the user's ECCSI key) and
 `mcdata.pck_lifetime_s` (how long a PCK context with a peer is used, 3600 s by default, or until the PCK's expiry).
+`mcdata.adhoc_security_groups` (with `protect_payload`) lists the preconfigured groups whose GMK protects the payloads
+of ad hoc group data communications (TS 24.282 clause 24.1): subscribed to from the start, the first expected for a new
+ad hoc group; with it no ad hoc group payload goes in the clear.
 `security.key_parameter_profile.algorithm_256` names the profile's code of DP_AES_256_GCM, accepted only for MCData
 signalling under the CSK. Settings shows "Signalling protection" and, with payload protection, "Message protection";
 the debug command `keys` reports `xml_protection` and `mcdata_protection` counters.

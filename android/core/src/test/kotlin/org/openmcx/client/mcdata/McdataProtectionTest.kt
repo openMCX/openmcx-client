@@ -127,7 +127,9 @@ class McdataProtectionTest {
         val linux = Mikey.sealPayload(McdataProtection.PROTECTED_FILE_TYPE, unix, 7, 0, pck.key, pck.csbId, file.copyOfRange(0, 1000), profile) +
             Mikey.sealPayload(McdataProtection.PROTECTED_FILE_TYPE, unix, 7, 1, pck.key, pck.csbId, file.copyOfRange(1000, 1500), profile)
         assertArrayEquals(file.copyOfRange(0, 1500), bob.openFile(linux, aliceId, null))
-        // Out of order, or empty, is refused.
+        // Cut inside a message, starting past the first message, out of order, or empty, is refused.
+        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(0, first + 40), aliceId, null) }.isFailure)
+        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(first, sealed.size), aliceId, null) }.isFailure)
         val swapped = linux.copyOfRange(linux.size - (35 + 500 + 16), linux.size) + linux.copyOfRange(0, linux.size - (35 + 500 + 16))
         assertTrue(runCatching { bob.openFile(swapped, aliceId, null) }.isFailure)
         assertTrue(runCatching { bob.openFile(ByteArray(0), aliceId, null) }.isFailure)

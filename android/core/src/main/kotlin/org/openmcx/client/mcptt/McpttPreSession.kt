@@ -813,6 +813,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         svc.event("call ${c.id}: established over the pre-established session (${c.sessionUri})")
         svc.changed(c)
         publish()
+        // TS 24.379 §10.1.3.2: a group call's conference event package subscription, to the MCPTT session identity the
+        // Connect names (TS 24.380 §9.2.2.3.2 1 b).
+        svc.conference.auto(c)
     }
 
     // The participating function's requests in the session's dialog.
@@ -860,7 +863,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 svc.scope.launch { runCatching { leave(c, releaseReason = svc.MIKEY_RELEASE_REASON) }; waiting?.complete(null) }
                 return true
             }
-            c.media?.let { it.protection = continued(svc.offeredProtection(c)) }
+            // TS 33.180 annex E.1.3: the caller's streams under CS-ID 0, the initiator of the private call's.
+            c.media?.let { it.protection = continued(svc.protection(key, localInitiator = true, gmk = null, call = c)) }
             val (type, body) = namedAnswer(answer(offer, (c.media?.local ?: local!!)), null, d)
             tx.respond(200, body = body, contentType = type,
                 extra = listOf("Contact" to svc.client.sessionContact(McService.MCPTT)) + timerHeaders)

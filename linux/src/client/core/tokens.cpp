@@ -271,12 +271,13 @@ bool Client::csk_renewal_due(const std::optional<keying::KeyMessage> &csk, const
 
 //------------------------------------------------------------------------------
 // TS 33.180 clause 9.2.1.4 lets the server renew a CSK by a key download, "due to CSK revocation or expiry" (TS 24.379
-// and TS 24.281 clause 7.3.7: only with confidentiality protection enabled); annex E.6.10: past its Expiry time the
+// and TS 24.281 clause 7.3.7: only with confidentiality protection enabled; the MCData server sends none, TS 24.282
+// clause 7.3.7 step 5 having no coding for its signalling algorithm); annex E.6.10: past its Expiry time the
 // CSK "shall no longer be used", and XML protection under it stops. A CSK the server has not renewed by
 // client_rules::csk_renewal_margin_s before its Expiry time (integrity protection only, or a server that does not
 // renew) is replaced by the client: its service authorisation is renewed with the access token it holds and a new CSK
-// (TS 24.379 and TS 24.281 clause 7.2.2 step 3), one that outlives the CSK it replaces (KeyClient::make_csk). Once per
-// CSK: the upload is pending until the server answers.
+// (TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3), one that outlives the CSK it replaces
+// (KeyClient::make_csk). Once per CSK: the upload is pending until the server answers.
 void Client::csk_renewal_tick() {
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
   // The Expiry times of the CSKs held (0: none, or none set), for the status file.
@@ -285,6 +286,11 @@ void Client::csk_renewal_tick() {
   };
   status_["csk_expiry"] = expiry(csk_);
   status_["mcvideo_csk_expiry"] = expiry(mcvideo_csk_);
+  status_["mcdata_csk_expiry"] = expiry(mcdata_csk_);
+  if (mcdata_csk_)
+    status_["mcdata_csk_id"] = mcdata_csk_->csb_id;
+  else
+    status_.erase("mcdata_csk_id");
   if (logged_off_ || token_.empty() || now < csk_renewal_retry_at_) return;
   try {
     if (authorized_ && mcptt_csk_required() && csk_upload_.empty() && csk_renewal_due(csk_, keys_.get(), now)) {
@@ -295,6 +301,12 @@ void Client::csk_renewal_tick() {
         csk_renewal_due(mcvideo_csk_, mcvideo_keys_.get(), now)) {
       event("csk_renewal", {{"service", "mcvideo"}, {"csk_id", mcvideo_csk_->csb_id}});
       mcvideo_authorize({}, mcvideo_csk_->properties->expiry_unix_seconds);
+    }
+    // TS 24.282 clause 7.2.2 step 3: the MCData CSK likewise (the MCData server sends no key download).
+    if (mcdata_enabled() && mcdata_authorized_ && mcdata_needs_csk() && mcdata_csk_upload_.empty() &&
+        csk_renewal_due(mcdata_csk_, mcdata_keys_.get(), now)) {
+      event("csk_renewal", {{"service", "mcdata"}, {"csk_id", mcdata_csk_->csb_id}});
+      mcdata_authorize(mcdata_csk_->properties->expiry_unix_seconds);
     }
   } catch (const std::exception &error) {
     failure(std::string("CSK renewal: ") + error.what());

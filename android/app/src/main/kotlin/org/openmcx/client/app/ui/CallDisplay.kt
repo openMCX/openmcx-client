@@ -14,6 +14,17 @@ object CallDisplay {
     data class Shown(val title: String, val subtitle: String?)
 
     /**
+     * TS 24.379 §6.3.3.3: what the originator of an acknowledged group call is shown when it went ahead without all its
+     * required members (the 2xx's warning 111), with the members of the SIP INFO request ([missing]) once received;
+     * null for a call every required member acknowledged.
+     */
+    fun acknowledgement(proceeded: Boolean, missing: List<String>): String? = when {
+        missing.isNotEmpty() -> "Not acknowledged by " + missing.joinToString(", ") { it.short() }
+        proceeded -> "Proceeded without all required members"
+        else -> null
+    }
+
+    /**
      * A functional alias as a role: the user part of its URI without the lab's `.alias` or `.fa` suffix, words split at
      * `-`, `_` and `.`, the first letter capital ("sip:duty-officer.alias@mcx.test" is "Duty officer").
      */

@@ -34,6 +34,8 @@ import org.openmcx.client.client.McxClient
 import org.openmcx.client.http.Endpoints
 import org.openmcx.client.http.SocketFileHttpClient
 import org.openmcx.client.http.SocketHttpClient
+import org.openmcx.client.security.CrlRevocation
+import org.openmcx.client.security.HttpCrlFetcher
 import org.openmcx.client.mcdata.ClientFdPeer
 import org.openmcx.client.mcdata.FdPolicy
 import org.openmcx.client.mcdata.FdRecord
@@ -175,12 +177,15 @@ object Engine {
         serverAddress = ServerAddress(Provisioning.hostOf(config), Provisioning.hostOf(provisioning.importedConfig()),
             provisioning.serverAddress != null)
         appContext = context.applicationContext
-        val ssl = provisioning.sslContext()
+        val endpoints = Endpoints.of(config.endpoints)
+        // TS 33.310 clauses 6.3.1, 7.1 and 7.6 (TS 33.180 clause 6.1.1): every TLS peer certificate that names a CRL
+        // distribution point is checked against its CRL, fetched over plain HTTP and cached (CrlRevocation).
+        val revocation = CrlRevocation(HttpCrlFetcher(endpoints), events = { kind, uri, detail -> log.add("$kind $uri: $detail") })
+        val ssl = provisioning.sslContext(revocation)
         val trace = File(context.filesDir, "sip-trace.log").also { traceFile = it }
         log.tracer = { direction, message ->
             runCatching { trace.appendText("----- ${java.time.Instant.now()} $direction\n$message\n") }
         }
-        val endpoints = Endpoints.of(config.endpoints)
         if (config.endpoints.isNotEmpty()) log.add("endpoints: ${config.endpoints}")
         // The functional aliases of this user's last user profile, so that Settings shows them while the servers cannot be
         // reached (the profile read at sign-in replaces them).
@@ -193,7 +198,7 @@ object Engine {
         val c = McxClient(scope, config, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy),
             SocketConnector(config.sip.transport, ssl, endpoints = endpoints),
             log, browser = customTabBrowser(context.applicationContext), knownAliases = known,
-            idmsHttp = SocketHttpClient(provisioning.idmsSslContext(), endpoints),
+            idmsHttp = SocketHttpClient(provisioning.idmsSslContext(revocation), endpoints),
             // security.kms_via_proxy: through the home HTTP proxy (the test system's reading); direct otherwise.
             kmsHttp = SocketHttpClient(ssl, endpoints, proxy = config.httpProxy.takeIf { config.security?.kmsViaProxy == true }),
             // How to reach the SIP core, decided at each initial registration: IMS AKA with the card, SIP digest, or none.
