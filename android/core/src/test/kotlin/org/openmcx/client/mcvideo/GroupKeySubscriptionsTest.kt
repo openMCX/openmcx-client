@@ -51,6 +51,23 @@ class GroupKeySubscriptionsTest {
         assertEquals(setOf("sip:operations@mcx.test"), subscriptions.groupsSubscribed())
     }
 
+    @Test fun `the subscriptions of a replaced registration are ended, answered, and no longer count`() {
+        val subs = GroupKeySubscriptions()
+        subs.sent("c1", "sip:g1@mcx.test"); subs.accepted(dialog("c1"), 3600)
+        subs.sent("c2", "sip:g2@mcx.test") // no 2xx yet
+        assertEquals(listOf("c1"), subs.retire().map { it.callId })
+        assertTrue(subs.groupsSubscribed().isEmpty())
+        assertTrue(subs.isRetired("c1") && subs.isRetired("c2"))
+        assertEquals("sip:g1@mcx.test", subs.group("c1")) // its final NOTIFY is still answered
+        subs.accepted(dialog("c2"), 3600) // a late 2xx is not kept
+        assertTrue(subs.takeDialogs().isEmpty())
+        assertNull(subs.nextRefresh())
+        subs.sent("c3", "sip:g1@mcx.test")
+        assertEquals(setOf("sip:g1@mcx.test"), subs.groupsSubscribed())
+        subs.ended("c1")
+        assertNull(subs.group("c1"))
+    }
+
     @Test fun `a refused or terminated subscription leaves nothing to end`() {
         val subs = GroupKeySubscriptions()
         subs.sent("c1", "sip:g1@mcx.test"); subs.ended("c1")

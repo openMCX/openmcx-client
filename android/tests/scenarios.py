@@ -2961,6 +2961,52 @@ class Lab:
         self.mcptt_pre_free(A, "alice's session free after the call")
         self.cmd(A, "pre-session-release")
 
+    def s98_pre_protected_first_to_answer_key_failure(self) -> None:
+        # TS 24.379 §11.1.1.2.2.1 (re-INVITE) step 1) a) iv) on a protected lab: the I_MESSAGE of the invitee that answered
+        # alice's first-to-answer call over her session does not authenticate (bob's answer altered by the debug
+        # control's test aid). D) alice releases the call by the REFER "BYE" of §11.1.3.1.2.1 (§6.2.5.2), the session
+        # kept, with I) the MCPTT-Info <release-reason> "authentication of the MIKEY-SAKE I_MESSAGE failed" as its body,
+        # which the participating function reads for its BYE (§6.3.2.1.7 step 6) c)); II) the re-INVITE is not accepted
+        # (488, warning 136), after the REFER. The call never connects; bob's leg is released, client-c stops ringing.
+        if not (self.meta.get("priority") or self.needs("private_services", "S98")):
+            return
+        self.mcptt_pre_establish(A)
+        reason = "authentication of the MIKEY-SAKE I_MESSAGE failed"
+        leaves_before = len(self.server_events("pre_session_leave_requested"))
+        self.cmd(B, "tamper-next-pck")
+        try:
+            result: dict = {}
+            t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "first-to-answer", MCPTT[B], MCPTT[C], ok=False, timeout=40)))
+            t.start()
+            for c in (B, C):
+                self.ringing(c)
+            self.cmd(B, "answer")
+            t.join(45)
+            r = result.get("r") or {}
+            self.check("alice's call fails: the PCK of the re-INVITE does not authenticate", not r.get("ok") and reason in (r.get("error") or ""), result=r)
+            self.check("alice refused the PCK of the re-INVITE in her session",
+                       any("first-to-answer PCK refused" in e for e in self.cmd(A, "events", "200")))
+            trace = self.sip_trace(A)
+            sent = [b for b in trace.split("----- ") if " send\n" in b.split("\n", 1)[0] + "\n"]
+            # The last of each: the trace holds the earlier scenarios' messages too.
+            at = lambda pred: next((i for i in reversed(range(len(sent))) if pred(sent[i].split("\n", 1)[1])), None)
+            bye = at(lambda m: m.startswith("REFER ") and ";method=BYE>" in m)
+            refused = at(lambda m: m.startswith("SIP/2.0 488") and "136" in m)
+            refer_bye = sent[bye] if bye is not None else ""
+            self.check("alice's REFER BYE names her session and carries an MCPTT-Info body", bool(refer_bye)
+                       and "application/vnd.3gpp.mcptt-info+xml" in refer_bye and "mcptt-pre-session" in refer_bye.split("Refer-To:", 1)[-1].split("\n", 1)[0],
+                       refer=refer_bye[:1500])
+            self.check("the re-INVITE is answered 488 with warning 136, after the REFER BYE", refused is not None and bye is not None and bye < refused,
+                       bye=bye, refused=refused)
+            leaves = [e for e in self.server_events("pre_session_leave_requested")[leaves_before:] if e.get("user_id") == MCPTT[A]]
+            self.check("the participating function read the <release-reason> of alice's REFER BYE",
+                       any(e.get("release_reason") == reason for e in leaves), events=leaves)
+            self.idle_everywhere([A, B, C])
+            self.mcptt_pre_free(A, "alice's session free after the released call")
+        finally:
+            self.cmd(B, "tamper-next-pck", "off", ok=False)
+            self.cmd(A, "pre-session-release", ok=False)
+
     def s76_pre_connect(self) -> None:
         # TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement, TS 24.380 §9.2.2.3.2): bob holds a session; alice's
         # on-demand group call reaches him over it; the call's end is a Disconnect (§9.2.2.4.5).
@@ -3779,6 +3825,46 @@ class Lab:
             self.check(f"{c} refused no received XML content", self.mcptt_csk(c)["refused"] == refused[c],
                        before=refused[c], now=self.mcptt_csk(c)["refused"])
 
+    def s97_group_keys_new_registration(self) -> None:
+        """TS 24.481 §6.3.13.2.1, TS 33.180 §5.7: the GKTP subscriptions belong to a SIP registration. Alice's flow is
+        dropped (as after a failed start-up, batch 8): in the new registration MCPTT and MCVideo subscribe to the group's
+        GMK anew once authorised, the subscriptions of the old registration are ended in their dialogs (RFC 6665
+        §4.1.2.3), the GMK comes again, and a protected group call keyed with it reaches bob and client-c."""
+        if not self.protected:
+            print("  [SKIP] S97 needs a lab made with --protected")
+            self.skipped_parts.append("S97 (no --protected)")
+            return
+        self.ready(A)
+        old = self.status(A)["flow"]
+        self.cmd(A, "drop-flow")
+        s = self.wait("alice on a new flow", lambda: (s := self.status(A))["phase"] == "ready" and s["flow"] != old and s, timeout=90)
+        self.check("alice re-registered on a new flow", s["flow"] != old, old=old, new=s["flow"])
+        marker = "dropped by the debug endpoint"
+        for service in ("mcptt", "mcvideo"):
+            def after(service=service):
+                events = self.events_after(A, marker) or []
+                mine = [e for e in events if f" {service}: group key" in e]
+                done = any(f"group key subscription for {GROUP}: 200" in e for e in mine) and \
+                    any(f"group key for {GROUP}: GMK" in e for e in mine)
+                return mine if done else None
+            try:
+                mine = self.wait(f"alice's {service} GKTP subscription in the new registration", after, timeout=30)
+            except Failed:
+                mine = [e for e in (self.events_after(A, marker) or []) if f" {service}: group key" in e]
+            self.check(f"alice's {service.upper()} subscribed to the GMK of {GROUP} anew in the new registration and received it",
+                       any(f"group key subscription for {GROUP}: 200" in e for e in mine) and any(f"group key for {GROUP}: GMK" in e for e in mine),
+                       events=mine[-8:])
+            self.check(f"alice's {service.upper()} ended the subscription of the old registration in its dialog (RFC 6665 §4.1.2.3)",
+                       any("of the previous registration for" in e and " ended: " in e for e in mine), events=mine[-8:])
+        self.cmd(A, "group", GROUP)
+        for c in (B, C):
+            got = self.established(c)
+            self.check(f"{c} joins alice's protected group call keyed with the GMK", got.get("protected") is True and bool(got.get("gmk_id")),
+                       call={k: got.get(k) for k in ("protected", "gmk_id")})
+        self.talk_and_verify(A, [B, C], seconds=2)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+
     SCENARIOS = {"S1": s1_startup, "S2": s2_private_automatic, "S3": s3_private_manual, "S4": s4_group, "S5": s5_adhoc, "S6": s6_sds,
                  "S7": s7_refresh_and_recovery, "S8": s8_lifecycle, "S9": s9_impaired, "S10": s10_latency,
                  "S11": s11_product, "S12": s12_private_no_floor, "S13": s13_location,
@@ -3808,7 +3894,9 @@ class Lab:
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
                  "S92": s92_csk_renewal, "S93": s93_register_authorisation,
-                 "S95": s95_pre_conference, "S96": s96_pre_protected_first_to_answer}
+                 "S95": s95_pre_conference, "S96": s96_pre_protected_first_to_answer,
+                 "S97": s97_group_keys_new_registration,
+                 "S98": s98_pre_protected_first_to_answer_key_failure}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.

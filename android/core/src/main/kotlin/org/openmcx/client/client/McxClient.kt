@@ -156,6 +156,11 @@ data class ServiceState(val authorised: Boolean = false, val affiliations: Map<S
 data class ClientStatus(
     val phase: String = "idle",
     val registered: Boolean = false,
+    /**
+     * The initial SIP registrations made (one per flow, after a lost one, a failed start-up or a log-on), so that what
+     * belongs to a registration (the GKTP subscriptions, TS 24.481 §6.3.13.2.1) is made again in the next one.
+     */
+    val registrations: Int = 0,
     val mcptt: ServiceState = ServiceState(),
     val mcdata: ServiceState = ServiceState(),
     val mcvideo: ServiceState = ServiceState(),
@@ -564,6 +569,7 @@ class McxClient(
                     // goes with its flow (a start-up that failed after the registration left it in place).
                     regCancel()
                     dropDocumentSubscriptions()
+                    dropAliasSubscriptions()
                     allProcedures.forEach { it.drop() }
                     // Back off, unless told to reconnect now (a new network, or the user's Retry now).
                     if (!reconnectNow.isCompleted) withTimeoutOrNull(backoff) { reconnectNow.await() }
@@ -814,7 +820,7 @@ class McxClient(
                 register(config.sip.registerExpires)
             }
         }
-        _status.update { it.copy(registered = true, networkDeregistered = null) }
+        _status.update { it.copy(registered = true, registrations = it.registrations + 1, networkDeregistered = null) }
         // TS 24.229 §5.1.1.3: subscribe "upon receipt of a 2xx response to the initial registration" (and on a new
         // flow, whose registration binds a new flow, the subscription of the old one being gone); not awaited.
         scope.launch { regSubscribe() }
@@ -841,6 +847,7 @@ class McxClient(
         regCancel()
         dropDocumentSubscriptions()
         subscriptions.clear()
+        dropAliasSubscriptions()
         allProcedures.forEach { it.drop() }
         handlers.forEach { runCatching { it.flowLost() } }
         throw IllegalStateException("flow closed: ${cause?.message ?: "locally"}")
@@ -1361,11 +1368,7 @@ class McxClient(
      * registration), the MCVideo CSK with them (TS 33.180 §9: a new CSK with the new authorisation).
      */
     private fun dropServiceState() {
-        for (channel in aliasChannels.values) {
-            channel.request?.callId?.let(endingSubscriptions::add)
-            channel.dialog = null; channel.request = null
-            channel.state.update { it.copy(subscribed = false) }
-        }
+        dropAliasSubscriptions()
         for (subscription in subscriptions.values) endingSubscriptions.add(subscription.request.callId)
         subscriptions.clear()
         allProcedures.forEach { it.drop() }
@@ -1933,6 +1936,20 @@ class McxClient(
         channel.dialog = Dialog.fromResponse(ua.lastSent[request.callId] ?: request, response)
         channel.state.update { it.copy(subscribed = true) }
         event("${service.name} functional alias status subscribed")
+    }
+
+    /**
+     * The functional alias status subscriptions forgotten with the flow or the service authorisation they were made on
+     * (as the affiliation subscriptions): the next service authorisation subscribes anew (§9A.2.1.1), its first NOTIFY
+     * giving the state. Kept, the dialog's remote target would stay the Contact of the lost flow and
+     * [subscribeAliases] would not replace it, so the NOTIFY reporting a later status change (§9A.2.1.3) never came.
+     */
+    private fun dropAliasSubscriptions() {
+        for (channel in aliasChannels.values) {
+            channel.request?.callId?.let(endingSubscriptions::add)
+            channel.dialog = null; channel.request = null
+            channel.state.update { it.copy(subscribed = false) }
+        }
     }
 
     private suspend fun refreshAliasSubscriptions() {

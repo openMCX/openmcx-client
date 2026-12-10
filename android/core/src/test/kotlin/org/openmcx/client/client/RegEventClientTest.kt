@@ -17,6 +17,7 @@ import org.openmcx.client.body.RegInfo
 import org.openmcx.client.http.HttpClient
 import org.openmcx.client.http.HttpResponse
 import org.openmcx.client.idms.Tokens
+import org.openmcx.client.mcptt.FunctionalAliasPidf
 import org.openmcx.client.sip.Connection
 import org.openmcx.client.sip.Framed
 import org.openmcx.client.sip.Headers
@@ -34,14 +35,14 @@ import java.util.concurrent.atomic.AtomicInteger
 private typealias Core = FakeSipCore
 
 class RegEventClientTest {
-    private fun config() = ClientConfig.parse("""{
+    private fun config(aliases: String = "") = ClientConfig.parse("""{
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
                 "proxy": "sip-core", "proxy_port": 5061, "transport": "TLS", "register_expires": 3600},
         "idms": {"issuer": "https://idms", "client_id": "mcx-client", "redirect_uri": "http://127.0.0.1:8901/callback"},
         "cms": "https://cms", "gms": "https://gms",
         "mcptt": {"user_id": "sip:alice.mcptt@mcx.test", "psi": "sip:mcptt@mcx.test", "groups": [],
-                  "answer_mode": "automatic", "session_expires": 1800, "manual_answer_timeout": 20},
+                  "answer_mode": "automatic", "session_expires": 1800, "manual_answer_timeout": 20$aliases},
         "media": {"port_range": [20000, 20400], "amr_wb_mode": 2}}""")
 
     private val noHttp = object : HttpClient {
@@ -189,6 +190,44 @@ class RegEventClientTest {
         waitFor("ready on the new flow", 30) { client.status.value.phase == "ready" }
         waitFor("reg subscription on the new flow") { cores[1].requests.any { it.method == "SUBSCRIBE" && it.headers["Event"] == "reg" } }
         assertTrue(client.status.value.regSubscribed)
+        client.stop()
+    }
+
+    /**
+     * TS 24.379 §9A.2.1.1: the functional alias status subscription goes with the flow it was made on, as the
+     * affiliation subscription: after a lost flow the next service authorisation subscribes anew on the new flow, and a
+     * status change is reported by that subscription's NOTIFY. (The subscription kept, the server's NOTIFYs went to the
+     * Contact of the lost flow and an activation was answered 200 but never reported active: Android lab S95 after S74.)
+     */
+    @Test
+    fun theAliasStatusIsSubscribedAgainOnANewFlow() = runBlocking {
+        val alias = "sip:incident-commander.alias@mcx.test"
+        val cores = CopyOnWriteArrayList<Core>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = McxClient(scope, config(""", "functional_aliases": ["$alias"]"""), noHttp,
+            connector = { _, _ -> Core().also { cores += it } })
+        client.tokens = tokens()
+        client.serviceProtection = mapOf("mcptt" to (false to false))
+        client.start()
+        val isAliasSubscribe = { r: SipRequest -> r.method == "SUBSCRIBE" && r.headers["Event"] == "presence" &&
+            String(r.body).contains("functional-alias-status-determination") }
+        waitFor("alias status subscribed on the first flow") { cores.isNotEmpty() && cores[0].requests.any(isAliasSubscribe) }
+        waitFor("subscribed") { client.aliases.value.subscribed }
+        val first = cores[0].requests.first(isAliasSubscribe)
+        client.reconnect("test")
+        waitFor("a new flow", 30) { cores.size >= 2 }
+        waitFor("alias status subscribed on the new flow", 30) { cores[1].requests.any(isAliasSubscribe) }
+        val again = cores[1].requests.first(isAliasSubscribe)
+        assertNotEquals(first.callId, again.callId)
+        assertEquals(cores[1].contact(), again.headers["Contact"]!!.substringAfter('<').substringBefore('>'))
+        waitFor("subscribed again") { client.aliases.value.subscribed }
+        // The activation's outcome comes by the new subscription's NOTIFY.
+        cores[1].notify(again, "presence", "active;expires=3600", FunctionalAliasPidf.CONTENT_TYPE,
+            "<?xml version=\"1.0\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" xmlns:fa=\"${FunctionalAliasPidf.NAMESPACE}\" " +
+            "entity=\"sip:alice.mcptt@mcx.test\"><tuple id=\"urn:uuid:1\"><status>" +
+            "<fa:functionalAlias functionalAliasID=\"$alias\" status=\"activated\"/></status></tuple></presence>")
+        assertEquals(200, cores[1].answer().status)
+        waitFor("alias active") { alias in client.aliases.value.active }
         client.stop()
     }
 }

@@ -6,8 +6,6 @@ package org.openmcx.client.mcvideo
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +18,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.body.McService
 import org.openmcx.client.body.Multipart
@@ -205,26 +202,32 @@ class McvideoService(
     /** Each group's GMKs (TS 33.180 5.7), their CSB-IDs the GMK-IDs; from the GKTP subscriptions. */
     private val groupKeys = GroupKeys()
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
-    /** The GKTP subscriptions: their groups by Call-ID, and their dialogs. */
-    private val keySubscriptions = GroupKeySubscriptions()
+    /** The GKTP subscriptions (TS 24.481 §6.3.13.2.1), kept up from each service authorisation to the log-off. */
+    private val keySubscriber = GroupKeySubscriber(scope, ua, ::groupKeySubscribe,
+        refreshHeaders = { it.headers.add("Contact", client.contactFor(McService.MCVIDEO)) },
+        endHeaders = { commonHeaders(it) },
+        token = { client.tokens?.accessToken },
+        // §22.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
+        wanted = { org.openmcx.client.mcptt.AdhocSecurity.keyGroups(config.groups + config.chatGroups, config.adhocSecurityGroups) },
+        event = ::event, firstRetryMs = client.config.recovery.firstRetryMs, lastRetryMs = client.config.recovery.lastRetryMs)
+    private val keySubscriptions get() = keySubscriber.subscriptions
 
     init {
         // TS 24.484 §9.3.1A: the MCVideo user profile, of the profile index in use, once authorised.
         scope.launch {
             client.status.map { it.mcvideo.authorised }.distinctUntilChanged().collect { authorised -> if (authorised) readProfile() }
         }
-        // TS 24.281 4.7.1: once authorised, subscribe to each group's GMK at the MCVideo server; each subscription is
-        // refreshed in its dialog before it expires (TS 24.481 §6.3.13.2.1 re-SUBSCRIBE, RFC 6665 §4.1.2.2).
+        // TS 24.281 4.7.1: at each service authorisation, subscribe to each group's GMK at the MCVideo server: all of
+        // them in a new SIP registration (the subscriptions of the old one are void), the ones without a subscription
+        // otherwise; kept up by [GroupKeySubscriber] (refreshes in the dialogs, TS 24.481 §6.3.13.2.1 re-SUBSCRIBE,
+        // RFC 6665 §4.1.2.2; refusals and terminations followed by new subscriptions).
         if (client.config.security?.protectMedia == true) scope.launch {
-            client.status.map { it.mcvideo.authorised }.distinctUntilChanged().collect { authorised ->
-                keyRefresh?.cancel()
-                if (!authorised) { keyRefresh = null; return@collect }
-                // A round of SUBSCRIBEs is not cut short, so each accepted subscription has its dialog to end it with.
-                keyRefresh = scope.launch { withContext(NonCancellable) { subscribeGroupKeys() }; refreshGroupKeys() }
+            client.status.map { it.mcvideo.authorised to it.mcvideo.authorisations }.distinctUntilChanged().collect { (authorised, _) ->
+                if (!authorised) keySubscriber.notAuthorised()
+                else keySubscriber.authorised(client.status.value.registrations)
             }
         }
     }
-    private var keyRefresh: Job? = null
 
     /** Read the MCVideo user profile (TS 24.484 §9.3.1A); one of another user is not taken. */
     suspend fun readProfile(): McvideoProfile? {
@@ -283,25 +286,17 @@ class McvideoService(
         else requireRight(it, "allow-activate-adhoc-group-emergency-alert", "ad hoc group emergency alert")
     }
 
-    private suspend fun subscribeGroupKeys() {
-        val token = client.tokens?.accessToken ?: return
-        // §22.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
-        for (group in org.openmcx.client.mcptt.AdhocSecurity.keyGroups(config.groups + config.chatGroups, config.adhocSecurityGroups))
-            subscribeGroupKey(group, token)
-    }
-
     /**
      * The GMK of [group], the preconfigured group an ad hoc call names (§22.2.2.1.1 2xx step 3, §22.2.2.1.2 step 8):
      * subscribed to now unless it is already (TS 24.481 §6.3.13.2.1), then awaited.
      */
     private suspend fun adhocGroupKey(group: String): KeyMessage {
-        if (groupKeys.active(group) == null && group !in keySubscriptions.groupsSubscribed())
-            client.tokens?.accessToken?.let { token -> kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { subscribeGroupKey(group, token) } }
+        if (groupKeys.active(group) == null) keySubscriber.obtain(group)
         return awaitGroupKey(group)
     }
 
     /** TS 24.481 §6.3.13.2.1: the initial SIP SUBSCRIBE request for [group]'s <GKTPs>. */
-    private suspend fun subscribeGroupKey(group: String, token: String) {
+    private fun groupKeySubscribe(group: String, token: String): SipRequest {
         val request = ua.newRequest("SUBSCRIBE", config.psi, NameAddr(config.psi))
         commonHeaders(request)
         request.headers.add("Event", GroupKeySubscriptions.EVENT).add("Accept", GroupKeySubscriptions.ACCEPT)
@@ -310,68 +305,15 @@ class McvideoService(
             Part(McvideoInfo.CONTENT_TYPE, McvideoInfo(accessToken = token, requestUri = group, clientId = client.config.clientId).encode().toByteArray()),
             Part(ResourceLists.CONTENT_TYPE, KmsDocuments.gktpResourceList(group).toByteArray())))
         request.headers.add("Content-Type", contentType)
-        val subscribe = SipRequest(request.method, request.uri, request.headers, body)
-        keySubscriptions.sent(subscribe.callId, group)
-        val response = runCatching { ua.send(subscribe) }.getOrNull()
-        val expires = response?.headers?.get("Expires")?.let { ", $it s" } ?: ""
-        event("group key subscription for $group: ${response?.status}$expires")
-        if (response == null || !response.isSuccess) { keySubscriptions.ended(subscribe.callId); return }
-        runCatching { Dialog.fromResponse(ua.lastSent[subscribe.callId] ?: subscribe, response) }.getOrNull()
-            ?.let { keySubscriptions.accepted(it, GroupKeySubscriptions.granted(response)) }
-    }
-
-    /**
-     * RFC 6665 §4.1.2.2: each GKTP subscription is refreshed in its dialog when its refresh is due
-     * (GroupKeySubscriptions.accepted); a refresh is not cut short, so the dialog's state stays whole for log-off.
-     */
-    private suspend fun refreshGroupKeys() {
-        while (true) {
-            val next = keySubscriptions.nextRefresh() ?: return
-            delay((next - System.currentTimeMillis()).coerceAtLeast(0))
-            for ((dialog, group) in keySubscriptions.due())
-                withContext(NonCancellable) { refreshGroupKey(dialog, group) }
-        }
-    }
-
-    /**
-     * TS 24.481 §6.3.13.2.1: the SIP re-SUBSCRIBE request for [group] in [dialog], with the g.3gpp.icsi-ref media
-     * feature tag in Contact. A refused or failed refresh ends that subscription (RFC 6665 §4.1.2.2); a new initial
-     * SUBSCRIBE takes its place.
-     */
-    private suspend fun refreshGroupKey(dialog: Dialog, group: String) {
-        val request = GroupKeySubscriptions.refresh(ua, dialog, group)
-        request.headers.add("Contact", client.contactFor(McService.MCVIDEO))
-        val response = runCatching { ua.send(request, dialog) }.getOrNull()
-        event("group key subscription for $group refreshed: ${response?.status}")
-        if (response != null && response.isSuccess) {
-            keySubscriptions.accepted(dialog, GroupKeySubscriptions.granted(response))
-            return
-        }
-        keySubscriptions.ended(dialog.callId)
-        client.tokens?.accessToken?.let { subscribeGroupKey(group, it) }
-    }
-
-    /**
-     * End every GKTP subscription in its dialog (RFC 6665 §4.1.2.3, SUBSCRIBE with Expires 0): before the SIP
-     * de-REGISTER the UE releases all dialogs that use the contact address (TS 24.229 §5.1.1.6.1). The renewal stops first.
-     */
-    private suspend fun endGroupKeySubscriptions() {
-        keyRefresh?.cancelAndJoin()
-        keyRefresh = null
-        for (dialog in keySubscriptions.takeDialogs()) {
-            val group = keySubscriptions.group(dialog.callId)
-            val request = GroupKeySubscriptions.unsubscribe(ua, dialog)
-            commonHeaders(request)
-            val response = runCatching { ua.send(request, dialog) }.getOrNull()
-            event("group key subscription for $group ended: ${response?.status}")
-        }
+        return SipRequest(request.method, request.uri, request.headers, body)
     }
 
     /** A GKTP NOTIFY (xcap-diff): open the group's GMK, authenticated as from the GMS. */
     private suspend fun keyNotify(group: String, tx: ServerTransaction) {
         val request = tx.request
-        if (request.headers["Subscription-State"]?.startsWith("terminated") == true) {
-            tx.respond(200); keySubscriptions.ended(request.callId); return
+        val state = request.headers["Subscription-State"]?.trim() ?: ""
+        if (state.startsWith("terminated")) {
+            tx.respond(200); keySubscriber.terminated(request.callId, state); return
         }
         val security = client.config.security
         val keys = client.videoKeys
@@ -1492,7 +1434,7 @@ class McvideoService(
         _calls.value.forEach { call -> runCatching { hangup(call) }.onFailure { release(call, "logged off") } }
         for (group in gddDialogs.keys.toList()) runCatching { refreshGdd(group, resubscribe = false) }
         settingsEtag = null
-        endGroupKeySubscriptions()
+        keySubscriber.end()
     }
 
     companion object {

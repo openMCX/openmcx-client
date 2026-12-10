@@ -255,6 +255,8 @@ class DebugControl(private val context: Context) {
         "forward" -> resultJson(mcptt().services.forward(args[0], toAlias = args.getOrNull(1) == "fa"))
         "call-services" -> callServicesJson()
         "answer" -> mcptt().answer()
+        // Test aid: the next first-to-answer answer's I_MESSAGE is altered, its caller's authentication fails.
+        "tamper-next-pck" -> { mcptt().tamperNextPck.set(args.firstOrNull() != "off"); "ok" }
         "reject" -> mcptt().reject()
         "hangup" -> { mcptt().hangup(); "released" }
         // floor [release|queue] [wav]: press or release PTT; `queue` requests without holding PTT, so a queued grant waits

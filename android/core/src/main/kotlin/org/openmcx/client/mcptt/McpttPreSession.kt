@@ -53,7 +53,8 @@ import java.net.InetSocketAddress
 // End-to-end security (TS 33.180 §7.2, §7.3), as the Linux client: the session's speech is RTP/SAVP when media are
 // protected; this client's private call carries its PCK in the REFER entry's SDP (§11.1.1.2.2.1 step 8) c) i)), its
 // group call is keyed with the group's GMK, its first-to-answer call with the PCK of the participating function's
-// re-INVITE in the session (§11.1.1.2.2.1, re-INVITE step 1)); a private call offered by Connect brings the caller's
+// re-INVITE in the session (§11.1.1.2.2.1, re-INVITE step 1); one that fails authentication: the call released by
+// REFER "BYE" with the <release-reason>, the re-INVITE refused 488); a private call offered by Connect brings the caller's
 // PCK in the PCK I_MESSAGE field (TS 24.380 §8.3.3.10; refused 'MIKEY-SAKKE authentication failed' when it does not
 // authenticate), a group call offered by Connect takes its group's GMK ('Not Accepted' without it); a call offered by
 // re-INVITE is keyed as an on-demand INVITE (the PCK of its offer, the group's GMK, an ad hoc call's preconfigured
@@ -62,9 +63,7 @@ import java.net.InetSocketAddress
 // call's floor control goes on with the session's index as the participating function's context of the user's CSK.
 //
 // Not implemented: ICE connectivity checks; the ad hoc REFER following an emergency alert (§17.2.2.2.1 9)); the
-// location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)); the <release-reason> of a first-to-answer call over
-// the session whose PCK fails (§11.1.1.2.2.1 re-INVITE 1) a) iv) D) I): the re-INVITE is answered 488 and the
-// participating function ends the call by Disconnect).
+// location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 5368, RFC 3891, RFC 8445, RFC 8839, RFC 4028.
@@ -111,6 +110,8 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     @Volatile private var pending: CompletableDeferred<McpcMessage?>? = null
     @Volatile private var calls = 0
     @Volatile private var lastControl: String? = null
+    /** Why this client released its call before the Connect (the first-to-answer PCK refused): the REFER's error. */
+    @Volatile private var keyFailure: String? = null
     @Volatile private var refreshes = 0
     @Volatile private var modified = 0
     @Volatile private var resumed = 0
@@ -416,7 +417,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val waiting = CompletableDeferred<McpcMessage?>()
         mutex.withLock {
             if (!usable) throw CallError("the pre-established session is in use")
-            call = c; pending = waiting
+            call = c; pending = waiting; keyFailure = null
             c.preEstablished = true; c.dialog = d
             publish()
         }
@@ -440,6 +441,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val connect = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { waiting.await() }
         if (connect == null) {
             if (call === c) free(c)
+            keyFailure?.let { keyFailure = null; throw CallError(it) }
             throw CallError(if (lastControl?.startsWith("Disconnect") == true) "refused (Disconnect)" else "no Connect for the call over the pre-established session")
         }
         return connect to response
@@ -451,22 +453,36 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
      * (steps 2-10); its 2xx: 'U: Pre-established session not in use' (TS 24.380 §9.2.2.4.6) and the call ends.
      */
     internal suspend fun leave(c: Call, releaseAll: Boolean = false) {
-        val d = dialog
-        val session = uri
-        if (d != null && session != null) {
-            val identity = c.sessionUri ?: session
-            val request = svc.ua.newRequest("REFER", session, NameAddr(preUri))
-            request.headers.add("Refer-To", "<$identity;method=BYE>").add("Refer-Sub", "false").add("Supported", "norefersub")
-                .add("Target-Dialog", targetDialog(d)).add("P-Preferred-Service", Icsi.MCPTT)
-                .add("Contact", svc.client.sessionContact(McService.MCPTT))
-            // §17.2.3.2.1 1): the originator's release of its ad hoc group session for all (§6.2.5.2) says so.
-            if (releaseAll) request.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
-            val response = runCatching { withTimeoutOrNull(5_000) { svc.ua.send(request) } }.getOrNull()
-            event("call ${c.id}: REFER BYE${if (releaseAll) " (release for all)" else ""}: ${response?.status}")
-            if (response?.isSuccess == true) control.leaveAccepted()
-        }
+        if (referBye(c, releaseAll)?.isSuccess == true) control.leaveAccepted()
         free(c)
         svc.release(c, "released")
+    }
+
+    /**
+     * The REFER "BYE" of [leave] (TS 24.379 §6.2.5.2 steps 2 to 9); its response, null when none came (or no session).
+     * [releaseAll]: §17.2.3.2.1 1). [releaseReason]: §11.1.1.2.2.1 (re-INVITE) 1) a) iv) D) I), the <release-reason>
+     * "in the SIP BYE request": the BYE is the participating function's, which copies the REFER's MCPTT-Info into it
+     * (§6.3.2.1.7 step 6) c)), so the MCPTT-Info is the REFER's body (protected under the CSK as any, §6.6.2.1). A call
+     * released before its Connect (the first-to-answer call's re-INVITE comes first) has no MCPTT session identity
+     * yet: the Refer-To names the pre-established session's (as the Linux client).
+     */
+    private suspend fun referBye(c: Call, releaseAll: Boolean = false, releaseReason: String? = null): SipResponse? {
+        val d = dialog ?: return null
+        val session = uri ?: return null
+        val identity = c.sessionUri ?: session
+        val request = svc.ua.newRequest("REFER", session, NameAddr(preUri))
+        request.headers.add("Refer-To", "<$identity;method=BYE>").add("Refer-Sub", "false").add("Supported", "norefersub")
+            .add("Target-Dialog", targetDialog(d)).add("P-Preferred-Service", Icsi.MCPTT)
+            .add("Contact", svc.client.sessionContact(McService.MCPTT))
+        // §17.2.3.2.1 1): the originator's release of its ad hoc group session for all (§6.2.5.2) says so.
+        if (releaseAll) request.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
+        val body = releaseReason?.let {
+            request.headers.add("Content-Type", McpttInfo.CONTENT_TYPE)
+            McpttInfo(releaseReason = it).encode().toByteArray()
+        } ?: ByteArray(0)
+        val response = runCatching { withTimeoutOrNull(5_000) { svc.ua.send(SipRequest("REFER", request.uri, request.headers, body)) } }.getOrNull()
+        event("call ${c.id}: REFER BYE${if (releaseAll) " (release for all)" else ""}${releaseReason?.let { " ($it)" } ?: ""}: ${response?.status}")
+        return response
     }
 
     /** The call left the session (released, refused): the session is free again, its media kept. */
@@ -671,12 +687,20 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         if (request.method == "INVITE" && c != null && offer != null) {
             // §11.1.1.2.2.1 (re-INVITE) step 1) a) with §6.3.2.1.8.7: during this client's protected first-to-answer call
             // over the session, before the Connect, the offer carries the I_MESSAGE of the invitee that answered: its
-            // PCK keys the call (TS 33.180 §7.2.4); one that fails authentication (iv)) is answered 488 with warning
-            // 136, and the participating function ends the call (Disconnect in place of the Connect).
+            // PCK keys the call (TS 33.180 §7.2.4). One that fails authentication (iv)): D) the call is released as
+            // §11.1.3.1.2.1 says (§6.2.5.2: the REFER "BYE", the session kept) with I) the <release-reason> for the BYE
+            // (referBye), and II) the remaining steps skipped: the re-INVITE is not accepted (488 with warning 136, RFC
+            // 4567 section 5.1, as the on-demand INVITE's). The REFER goes first: the participating function ends the
+            // call on the 488 (Disconnect), after which a REFER "BYE" would name no call (481) and its reason be lost.
+            // A) to C), the emergency private call states, go with the refused call (McpttService.originate).
             if (c.outgoing && c.firstToAnswer && svc.protectedMedia && offer.keyMgmt != null && c.keys.first == null) {
                 val pck = try { svc.firstToAnswerKey(c, offer.keyMgmt) } catch (e: Exception) {
                     event("call ${c.id}: first-to-answer PCK refused: ${e.message}")
+                    keyFailure = "first-to-answer call: ${GroupCallRules.PCK_FAILED} (${e.message})"
+                    val response = referBye(c, releaseReason = GroupCallRules.PCK_FAILED)
                     tx.respond(488, extra = listOf("Warning" to "399 ${svc.ua.sentBy} \"136 ${GroupCallRules.PCK_FAILED}\""))
+                    if (response?.isSuccess == true) control.leaveAccepted()
+                    if (call === c) pending?.let { pending = null; it.complete(null) }
                     return true
                 }
                 c.media?.protection = svc.protection(pck, localInitiator = true, gmk = null, call = c)?.also { it.shareControl(sessionKeys()) }

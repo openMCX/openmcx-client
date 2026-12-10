@@ -1151,3 +1151,109 @@ answered 200 but no NOTIFY makes it active (S95 run after S1 passes); not looked
 
 Not run: the other units, real phones, a protected first-to-answer call over a session in a lab with `--priority`
 against the fixed server.
+
+## Group key subscriptions kept up after a failed start-up or a lost flow (branch `test/b9-android-gmk-resub`, 2026-12-10)
+
+Found in batch 8: a start-up that failed after MCPTT was authorised (a 407 on the affiliation PUBLISH) left
+`status.mcptt.authorised` true through the next registration, so MCPTT (and MCVideo likewise) never subscribed to the
+group keys again and every protected group call failed with "no group key for <group> yet". The GKTP subscriptions
+(TS 24.481 §6.3.13.2.1) are now kept by `GroupKeySubscriber`, shared by MCPTT and MCVideo: they follow each service
+authorisation (`authorisations`) and each SIP registration (`ClientStatus.registrations`): in a new registration every
+group is subscribed to anew and the old subscriptions are ended in their dialogs; a refused SUBSCRIBE is sent again
+after a growing delay (or a 500/503's Retry-After); a terminated NOTIFY is followed as RFC 6665 §4.1.3 says.
+
+| Unit tests | Result |
+|---|---|
+| Core (`:core:test`) | 800 passed (new: `GroupKeySubscriberTest` 7, `GroupKeySubscriptionsTest` retire), 2.0 min |
+| App unit tests (`:app:testDebugUnitTest`) | 16 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 15 of 16 and OK: `test_peer_units_name_the_reference_client` fails for `pre-established-split`, as on main |
+
+Labs (`tools/regress.py --server-image openmcx-all:b9dev --peer-image openmcx-client:b9dev`, server tree of main): new
+scenario S97 in `protected` (alice's flow dropped; in the new registration MCPTT and MCVideo subscribe anew, end the
+old subscriptions, receive the GMK, and a protected group call keyed with it reaches bob and client-c).
+
+| Run | APK | Units, scenarios | Result | Wall clock |
+|---|---|---|---|---|
+| lab1 | this branch | `protected` S1 S4 S97 | 3/3, 51/51 checks; events: both services "group key subscriptions renewed for a new registration", SUBSCRIBE 200 per group, the old ones "ended: 200", GMK received | 1.4 min |
+| lab2 | main (61d7597) | `protected` S1 S97 | S97 fails 7/11: no SUBSCRIBE after the new registration (the call still works with the GMK held from before) | 2.1 min |
+| lab3 | this branch | `protected` (26, S97 last), `pre-protected`, `register-auth-prot`, `mcdata-adhoc-protected`, `csk-renewal`, `csk-renewal-integrity`, `regroup-protected`, `--jobs 2` | 42/42, 630/630 checks, no flake | 9.9 min |
+
+Not run in the lab: a key SUBSCRIBE refused by the server and then accepted (the OpenMCX server refuses one only for a
+non-member or a malformed request; covered by `GroupKeySubscriberTest`), the other units, real phones. Seen: the
+OpenMCX server ends a key subscription with `terminated;reason=noresource` both when the user's binding has expired and
+when the GMS answers a poll with an error; the client does not subscribe again after noresource (RFC 6665 §4.1.3), so a
+transient GMS error ends the key subscription until the GMK is next needed or the next authorisation. The Linux client
+does not retry a refused key SUBSCRIBE of its selected group (only `last_error`) nor re-subscribe after a terminated
+NOTIFY; not changed here.
+
+## The functional alias status subscription after a lost flow; S95 back in its order (branch `test/b9-s95-flake`, 2026-12-10)
+
+S95 (`pre-established`) failed whenever it ran after S74 or S79 (and so was run right after S1): alice's activation of
+incident-commander was answered 200, but no NOTIFY ever made it active. Cause, in a lab with main's APK (S1, S74, S95):
+S74 drops alice's flow (`drop-flow`); she registers again on a new flow and her MCPTT service is authorised again, but
+`McxClient` kept her functional alias status subscription (TS 24.379 §9A.2.1.1) and, a dialog standing, did not make a
+new one. The server kept that subscription too (the service authorisation never ended) and sent the activation's
+NOTIFY (§9A.2.1.3) in it, to the Contact of the lost flow: the SIP core answered `430 Flow Failed for NOTIFY to
+sip:alice@…;ob via 172.18.0.16:46650` (her new flow was on port 59776). Fix: the alias status subscriptions of every
+service are forgotten with the flow (and with a start-up that failed after the registration, as on a network
+deregistration before), like the affiliation subscriptions, and the next service authorisation subscribes anew on the
+new flow; its first NOTIFY gives the state. S95 runs last in `pre-established` again (numeric order).
+
+| Unit tests | Result |
+|---|---|
+| Core (`:core:test`) | 793 passed (new: `RegEventClientTest.theAliasStatusIsSubscribedAgainOnANewFlow`) |
+| App unit tests (`:app:testDebugUnitTest`) | 16 passed (both with the APK: 7m54s) |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 23 of 24: `test_peer_units_name_the_reference_client` fails for `pre-established-split`, as on main |
+
+Labs (`tools/regress.py --select =pre-established --no-rerun`, server `openmcx-all:b9dev`, peer `openmcx-client:b9dev`,
+server tree of main), the unit in order S1 S70-S79 S85 S95:
+
+| Run | APK | Result | Wall clock |
+|---|---|---|---|
+| repro1 | main | S1 S74 S95: S95 fails, "alice holds incident-commander" | 1m26s |
+| fix1 | this branch | 13/13, 134/134 checks | 1m50s |
+| fix2 | this branch | 13/13, 134/134 checks | 3m11s (with lock wait) |
+| fix3 | this branch | 13/13, 134/134 checks | 3m55s (with lock wait) |
+| main1 | main | 12/13, 122/123 checks: S95 fails as before | 13m07s (with lock wait) |
+
+By hand with this branch's APK (S1, S74, S95, all checks passed): the server logs a second
+`functional_alias_subscribed` for alice after her second `service_authorized`, and the activation's NOTIFY goes in both
+subscriptions; the new one reaches her, the old one still gets 430 at the SIP core (below).
+
+Not done: the server keeps a status subscription whose NOTIFY failed (430 here) until it expires (Expires 4294967295,
+in practice for good): one dead subscription per lost flow of a client, each later status change notified into it
+again. Ending a subscription whose NOTIFY gets 408, 430 or 481 (RFC 6665 §4.2.2) is server work, not done here. The
+Linux client was not checked for the same fault.
+
+## The release of a protected first-to-answer call over the session whose PCK fails (branch `test/b9-android-fta-release`, 2026-12-10)
+
+TS 24.379 §11.1.1.2.2.1 (re-INVITE) step 1) a) iv): when the I_MESSAGE of the participating function's re-INVITE in
+the session does not authenticate, the caller releases the call by the REFER "BYE" of §11.1.3.1.2.1 (§6.2.5.2) whose
+MCPTT-Info body has the `<release-reason>` "authentication of the MIKEY-SAKE I_MESSAGE failed" (copied into the
+participating function's BYE, §6.3.2.1.7 step 6) c)), then refuses the re-INVITE 488 with warning 136. Before, the
+re-INVITE was refused and the participating function ended the call by Disconnect, without a release reason. The
+server branch `test/b9-android-fta-release` reads the REFER "BYE"'s MCPTT-Info (event `pre_session_leave_requested`,
+`release_reason`; the BYE of a relayed call carries it).
+
+| Unit tests | Result |
+|---|---|
+| Core (`:core:test`) | 792 passed (changed: `McpttPreSessionTest.aProtectedFirstToAnswerCallOverTheSessionRefusesAPckThatFails`: the REFER "BYE" with the `<release-reason>` before the 488) |
+| App unit tests (`:app:testDebugUnitTest`) | 16 passed |
+| `tests/test_regress.py`, `tests/test_androidlab.py` | 23 of 24: `test_peer_units_name_the_reference_client` fails for `pre-established-split`, as on main |
+
+Labs (`tools/regress.py`, server `openmcx-all:b9-android-fta-release`, peer `openmcx-client:b9dev`): new scenario S98
+in `pre-protected` (bob's answer altered by the debug control's `tamper-next-pck`; checks alice's call fails with the
+reason, her REFER "BYE" names her session with an MCPTT-Info body and goes before the 488 with warning 136, and the
+server's event shows the `<release-reason>`).
+
+| Run | Units, scenarios | Result | Wall clock |
+|---|---|---|---|
+| run1 | `pre-protected` S1 S75 S76 S77 S96 S98 | 5 passed, 1 flaky: S98's REFER check took the first REFER "BYE" of alice's whole SIP trace (an earlier scenario's); passed on the re-run; check fixed (the last one) | 2.5 min of labs, 14m47s with the lab lock wait |
+| run2 | `pre-established` (13), `pre-protected` (6) | 19/19, 213/213 checks | 2m36s |
+
+Server log of S98 (run1 re-run): `pre_session_leave_requested` with `release_reason` "authentication of the MIKEY-SAKE
+I_MESSAGE failed" for alice, then alice's leg left (200), client-c's 487, bob's leg released (BYE, 200); no Disconnect.
+
+Server regression of the server change (`tools/regress.py --images b9-android-fta-release --client-image openmcx-client:b9dev`, the pre-established labs (MCPTT, ad hoc, MCData; combined and split), first-to-answer, protected-private): debug TCP SIP 14 passed, TLS SIP 9 passed, 0 failed, 10m16s.
+
+Not run: real phones; the other units (the change is confined to the pre-established session's REFER "BYE"). The Linux client (`Client::answer_private_key`, `pre_session_leave`) answers the re-INVITE 488 first and sends its REFER "BYE" with the `<release-reason>` afterwards, which by the OpenMCX server's code (not run in a lab) is answered 481, the call having ended on the 488: its release reason does not reach the server; not changed here.

@@ -21,6 +21,8 @@ internal class GroupKeySubscriptions(private val clock: () -> Long = System::cur
     private val groups = ConcurrentHashMap<String, String>()
     private val dialogs = ConcurrentHashMap<String, Dialog>()
     private val refreshAt = ConcurrentHashMap<String, Long>()
+    /** Subscriptions of a previous SIP registration ([retire]): still answered, no longer counted as subscribed. */
+    private val retired = ConcurrentHashMap.newKeySet<String>()
 
     /** A SUBSCRIBE for [group] is sent with [callId]. */
     fun sent(callId: String, group: String) { groups[callId] = group }
@@ -31,14 +33,14 @@ internal class GroupKeySubscriptions(private val clock: () -> Long = System::cur
      * RFC 6665 4.1.2.2 (any time before expiry).
      */
     fun accepted(dialog: Dialog, grantedSeconds: Long) {
-        if (!groups.containsKey(dialog.callId)) return
+        if (!groups.containsKey(dialog.callId) || dialog.callId in retired) return
         dialogs[dialog.callId] = dialog
         if (grantedSeconds > 0) refreshAt[dialog.callId] = clock() + grantedSeconds * 900
         else refreshAt.remove(dialog.callId)
     }
 
     /** It was refused, or a NOTIFY ended it (Subscription-State terminated). */
-    fun ended(callId: String) { groups.remove(callId); dialogs.remove(callId); refreshAt.remove(callId) }
+    fun ended(callId: String) { groups.remove(callId); dialogs.remove(callId); refreshAt.remove(callId); retired.remove(callId) }
 
     /** When the next refresh is due (milliseconds of [clock]), or null when none is. */
     fun nextRefresh(): Long? = refreshAt.values.minOrNull()
@@ -53,8 +55,21 @@ internal class GroupKeySubscriptions(private val clock: () -> Long = System::cur
         }
     }
 
-    /** The groups subscribed to (sent or accepted). */
-    fun groupsSubscribed(): Set<String> = groups.values.toSet()
+    /** The groups subscribed to (sent or accepted), those of [retire]d subscriptions not. */
+    fun groupsSubscribed(): Set<String> = groups.filterKeys { it !in retired }.values.toSet()
+
+    /**
+     * The subscriptions of a SIP registration that has been replaced: each one's dialog taken out to be ended (as
+     * [takeDialogs]), and every one, answered or not, no longer counted as subscribed; their groups stay known by
+     * Call-ID so that their final NOTIFYs are still answered.
+     */
+    fun retire(): List<Dialog> {
+        retired += groups.keys
+        return takeDialogs()
+    }
+
+    /** The subscription with [callId] belongs to a replaced registration ([retire]). */
+    fun isRetired(callId: String): Boolean = callId in retired
 
     /** The group of the subscription with [callId], if it is one of these. */
     fun group(callId: String): String? = groups[callId]

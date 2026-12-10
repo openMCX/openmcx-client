@@ -118,6 +118,7 @@ Debug builds listen on the abstract socket `@mcxclient-control` for one JSON req
 | `events [N]` | The last N client events, including the SIP start lines |
 | `private <mcptt-id> [auto\|manual\|force] [no-floor] [emergency [alert]] [implicit\|explicit] [granted] [<wav>]`, `group [<group>] [emergency\|imminent] [implicit\|explicit] [granted] [<wav>]`, `adhoc <id> <id>…` | Place a call; `implicit` requests the floor in the INVITE (TS 24.380 §14.2.5), `granted` adds `mc_granted` (§14.2.4), the WAV is the burst sent once granted; without either, `mcptt.implicit_floor_request` and `mcptt.offer_granted` decide |
 | `answer`, `reject`, `hangup` | Call control |
+| `tamper-next-pck [off]` | Test aid: the next first-to-answer answer's I_MESSAGE is altered, so that the caller's authentication of it fails (TS 24.379 §11.1.1.2.1.1 200 (OK) step 2) d), §11.1.1.2.2.1 re-INVITE step 1) a) iv)) |
 | `first-to-answer <mcptt-id> <mcptt-id>… [emergency] [no-floor]` | First-to-answer call (TS 24.379 §11.1.1.2.1.1) |
 | `chat [<group>] [emergency\|imminent]`, `rejoin [chat\|adhoc]` | Join a chat group call (§10.1.2.2.1.1), leave with `hangup`; join again, or rejoin the ad hoc call left (§17.2.5.1.1) |
 | `broadcast [<group>] [emergency\|imminent]` | Broadcast group call (§6.2.8.2) |

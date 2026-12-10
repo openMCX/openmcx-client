@@ -338,8 +338,10 @@ class McpttPreSessionTest {
     /**
      * TS 24.379 §11.1.1.2.2.1 with protected media: a first-to-answer call over the session is a REFER without key
      * material; the participating function's re-INVITE in the session carries the answering invitee's I_MESSAGE
-     * (re-INVITE step 1) a)); one that does not authenticate (iv)) is answered 488 with warning 136, and the
-     * Disconnect that follows ends the call, the session kept.
+     * (re-INVITE step 1) a)); one that does not authenticate (iv)) releases the call by D) the REFER "BYE" of
+     * §11.1.3.1.2.1 (§6.2.5.2), the session kept, whose MCPTT-Info has the <release-reason> (I), for the participating
+     * function's BYE, §6.3.2.1.7 step 6) c)) and names the session (no Connect yet, so no MCPTT session identity); the
+     * re-INVITE is then refused (II), 488 with warning 136), after the REFER: the call fails with that reason.
      */
     @Test fun aProtectedFirstToAnswerCallOverTheSessionRefusesAPckThatFails() = runBlocking {
         val lab = start(security = protectedMedia).also { runBlocking { it.service.preSession.establish() } }
@@ -350,12 +352,20 @@ class McpttPreSessionTest {
         assertNull("no key material in the request (TS 33.180 §7.2.4.2)", McpttSdp.remote(body.first { it.mediaType == "application/sdp" }.text).keyMgmt)
         inSession(lab, "INVITE", listOf(Part("application/sdp", McpttSdp.offer(serverMedia.copy(protected = true, keyMgmt = "AAAA")).toByteArray())))
         val refused = lab.core.answers.poll(5, java.util.concurrent.TimeUnit.SECONDS)!!
+        // The REFER "BYE" went before the 488 (the participating function ends the call on the 488).
+        val leave = lab.core.requests.last { it.method == "REFER" }
+        assertEquals("<$sessionUri;method=BYE>", leave.headers["Refer-To"])
+        assertEquals(sessionUri, leave.uri)
+        assertEquals(McpttInfo.CONTENT_TYPE, leave.headers["Content-Type"])
+        assertEquals(org.openmcx.client.mcptt.GroupCallRules.PCK_FAILED, McpttInfo.parse(String(leave.body)).releaseReason)
+        assertTrue(lab.core.requests.none { it.method == "BYE" })
         assertEquals(488, refused.status)
         assertTrue(refused.headers["Warning"]!!.contains("136"))
-        sendControl(lab, McpcMessage(McpcType.DISCONNECT, 777, ackRequired = true, sessionIdentity = sessionUri, reasonCause = 0))
-        assertEquals(McpcType.ACKNOWLEDGE, receiveControl().type)
-        assertTrue(call.await().isFailure)
+        val failure = call.await().exceptionOrNull()
+        assertTrue("$failure", failure?.message?.contains(org.openmcx.client.mcptt.GroupCallRules.PCK_FAILED) == true)
         waitFor("free") { lab.service.preSession.usable }
+        assertEquals("not-in-use", lab.service.preSession.status.value!!.control)
+        assertEquals(null, lab.service.calls.value.firstOrNull { it.state != "released" })
     }
 
     /**
