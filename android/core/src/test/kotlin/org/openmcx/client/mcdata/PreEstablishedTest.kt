@@ -97,6 +97,13 @@ class PreEstablishedTest {
         var inviteStatus = 200
         /** The function answers the session "a=setup:active" and connects to the client for each communication. */
         var active = false
+        /**
+         * Active: the function connects when it handles the REFER, before its "establish-success" re-INVITE (as
+         * openmcx-server's pre_session_attach does), rather than after it.
+         */
+        var connectEarly = false
+        /** Active, to an msrps session: the function connects as the TLS client of this context (RFC 4975 §14). */
+        var tls: javax.net.ssl.SSLContext? = null
         var referStatus = 200
         var reinviteStatus = 200
         var sessionExpires: String? = null
@@ -114,7 +121,9 @@ class PreEstablishedTest {
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts to headers
             if (inviteStatus >= 300) return SipResponse(inviteStatus, "Forbidden", Headers().add("Warning", "399 mcdata \"226 function not allowed\"")) to null
-            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.text(), if (active) "active" else "passive", "sendrecv").encode()
+            val secure = MsrpMedia.parse(parts.first { it.mediaType == "application/sdp" }.text).secure
+            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.copy(secure = secure).text(), if (active) "active" else "passive",
+                "sendrecv", secure = secure).encode()
             val headersOut = Headers().add("Contact", "<$sessionUri>;+g.3gpp.mcdata.sds").add("Content-Type", "application/sdp")
             sessionExpires?.let { headersOut.add("Session-Expires", it) }
             return SipResponse(200, "OK", headersOut, answer.toByteArray()) to dialog()
@@ -140,10 +149,11 @@ class PreEstablishedTest {
                 return SipResponse(200, "OK", out, McdataInfo(callingGroupId = adhocGroup).encode().toByteArray())
             }
             val state = if (leave) "terminated" else outcome
+            if (active && connectEarly && state == "establish-success") endpoint.connect(media.preSession.local!!.uri, ssl = tls)
             if (state != null) scope.launch {
                 delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>")
                 // TS 24.582 §6.1.1.2.1 2.b: the active function connects to the session's MSRP URI and binds.
-                if (active && state == "establish-success") endpoint.connect(media.preSession.local!!.uri)
+                if (active && !connectEarly && state == "establish-success") endpoint.connect(media.preSession.local!!.uri, ssl = tls)
             }
             return SipResponse(200, "OK", Headers().add("Refer-Sub", "false"))
         }
@@ -181,10 +191,11 @@ class PreEstablishedTest {
 
     private fun dialog() = Dialog("pre@x", "lt", "rt", NameAddr(alice), NameAddr("sip:mcdata@mcx.test"), sessionUri, emptyList(), 1)
 
-    private fun services(function: Function): Pair<McdataService, McdataMediaService> {
+    private fun services(function: Function, acceptor: org.openmcx.client.msrp.MsrpAcceptor = org.openmcx.client.msrp.SocketMsrpAcceptor()):
+        Pair<McdataService, McdataMediaService> {
         val client = McxClient(scope, config(), noHttp, connector = { _, _ -> throw IllegalStateException("offline") })
         val sds = McdataService(client)
-        val media = McdataMediaService(scope, function, sds, SocketMsrpConnector())
+        val media = McdataMediaService(scope, function, sds, SocketMsrpConnector(), acceptor = acceptor)
         sds.media = media
         function.media = media
         return sds to media
@@ -262,6 +273,59 @@ class PreEstablishedTest {
         // Released, the session closes its listener.
         media.preSession.release()
         assertTrue(runCatching { java.net.Socket("127.0.0.1", port).close() }.isFailure)
+    }
+
+    @Test fun anMsrpsSessionAnsweredActiveTakesTheFunctionsTlsConnectionsMadeBeforeTheOutcome() = runBlocking {
+        // RFC 4975 §14 with TS 24.582 §12.1, §6.1.1.2.1 2.b: this client asks for TLS: the session's offer is
+        // TCP/TLS/MSRP, an msrps URI and the certificate's a=fingerprint, its listener a TLS server. The function answers
+        // "active" and, for each communication, connects as the TLS client, here before its "establish-success"
+        // re-INVITE (openmcx-server pre_session_attach): the connection waits on the listener and is taken for the
+        // communication; the communication's data go on it.
+        val function = Function().apply { active = true; connectEarly = true; tls = org.openmcx.client.http.TestTls.context }
+        val (sds, media) = services(function, org.openmcx.client.msrp.SocketMsrpAcceptor(org.openmcx.client.http.TestTls.context))
+        media.msrps = true
+        media.fingerprint = "sha-256 AB:CD"
+        media.preSession.establish()
+        val offer = MsrpMedia.parse(function.invites.single().first.first { it.mediaType == "application/sdp" }.text)
+        assertTrue(offer.secure)
+        assertTrue(offer.uri.secure)
+        assertEquals("sha-256 AB:CD", offer.fingerprint)
+        assertEquals("actpass", offer.setup)
+        assertTrue(media.preSession.listening!!.secure)
+        assertEquals("active", media.preSession.status.value!!.setup)
+        val sent = sds.send(bob, "x".repeat(500), group = false)
+        assertEquals(200, endpoint.next().status)
+        val bodies = endpoint.next().let { Multipart.parse(it.contentType, it.body) }
+        assertEquals(sent.messageId, SdsSignalling.decode(bodies[0].content).messageId)
+        assertTrue(endpoint.socket is javax.net.ssl.SSLSocket)
+        waitFor("terminated") { media.preSession.status.value!!.terminated == 1 }
+        // The next communication: a new TLS connection to the same listener.
+        sds.send(group, "y".repeat(500), group = true)
+        assertEquals(200, endpoint.next().status)
+        assertEquals("SEND", endpoint.next().method)
+        media.preSession.release()
+        Unit
+    }
+
+    @Test fun aCommunicationOfferedOverAnActiveSessionTakesTheFunctionsConnection() = runBlocking {
+        // TS 24.282 §9.2.5.2.1.2 with TS 24.582 §12.1: the function, answered the session "active", offers bob's SDS
+        // session by the re-INVITE "establish-request" with its own media "a=setup:active" (the session's SDP) and
+        // connects to the session's MSRP URI before it (openmcx-server media_deliver, pre_session_attach): this client
+        // answers "passive" and takes that connection.
+        val function = Function().apply { active = true }
+        val (_, media) = services(function)
+        media.preSession.establish()
+        endpoint.connect(media.preSession.local!!.uri)
+        val activeSdp = Part("application/sdp", MsrpMedia("127.0.0.1", 9, endpoint.uri.text(), "active", "sendrecv").encode().toByteArray())
+        val answer = function.send("establish-request", McdataInfo(requestType = "one-to-one-sds-session", callingUserId = bob),
+            contact = "<$focus>;isfocus", sdp = activeSdp)
+        assertEquals(200, answer.status)
+        assertEquals("passive", answer.sdp.setup)
+        assertEquals(media.preSession.local!!.path, answer.sdp.path)
+        val c = media.communications.value.single()
+        waitFor("open") { c.open }
+        assertEquals(200, endpoint.next().status)
+        assertEquals("passive", c.msrpRole)
     }
 
     @Test fun aRefusedSessionIsReported() = runBlocking {

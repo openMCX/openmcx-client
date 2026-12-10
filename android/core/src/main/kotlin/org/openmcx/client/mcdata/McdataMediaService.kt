@@ -336,6 +336,18 @@ class McdataMediaService(
     /** Where received files are kept (TS 24.582 §7.1.3.2); null: not stored, only given to [MediaListener.file]. */
     @Volatile var fileDirectory: java.io.File? = null
 
+    /**
+     * RFC 4975 §14 (TS 24.282 §9.2.3.2.2 1)b)): this client's own offers (on demand and of the pre-established session)
+     * ask for MSRP over TLS, "TCP/TLS/MSRP" with an msrps URI. Off: TCP/MSRP. An answer follows the offer either way.
+     */
+    @Volatile var msrps: Boolean = false
+
+    /**
+     * RFC 4975 §14.4 with RFC 8122 §5: the fingerprint of this client's certificate ("sha-256 AB:CD:..."), put in its
+     * msrps media so that the peer can check the certificate this client presents (as TLS server or client); null: none.
+     */
+    @Volatile var fingerprint: String? = null
+
     /** Where received emergency alerts take the phone's position from (TS 24.282 §6.2.8.1.1 3)b)); null: none. */
     @Volatile var alertLocation: suspend () -> org.openmcx.client.mcvideo.EmergencyLocation? = { null }
 
@@ -380,17 +392,18 @@ class McdataMediaService(
      * (none could be opened) offers port 9 and can then only connect.
      */
     private fun localMedia(direction: String, setup: String = "actpass", acceptTypes: List<String> =
-        listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), secure: Boolean = false, listening: MsrpListening? = null): MsrpMedia {
+        listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), secure: Boolean = msrps, listening: MsrpListening? = null): MsrpMedia {
         val address = peer.localAddress()
         val session = MsrpMessage.newIdent()
-        if (setup == "active") return MsrpMedia.local(address, session, setup, direction, acceptTypes, secure = secure)
+        val print = fingerprint.takeIf { secure }
+        if (setup == "active") return MsrpMedia.local(address, session, setup, direction, acceptTypes, secure = secure).copy(fingerprint = print)
         val l = listening ?: listen(secure)?.also { l ->
             listeners[session] = l
             // An offer that never gets as far as its answer (refused before the INVITE) does not keep the port.
             scope.launch { kotlinx.coroutines.delay(LISTEN_LIMIT_MS); listeners.remove(session)?.close() }
         }
         if (l == null && setup == "passive") throw SdsError("no MSRP listening endpoint for a=setup:passive")
-        return MsrpMedia.local(address, session, setup, direction, acceptTypes, port = l?.port ?: 9, secure = secure)
+        return MsrpMedia.local(address, session, setup, direction, acceptTypes, port = l?.port ?: 9, secure = secure).copy(fingerprint = print)
     }
 
     /** A new listening endpoint (msrps when [secure]); null when it cannot be opened. */
@@ -1403,6 +1416,8 @@ class McdataMediaService(
         suspend fun protect(c: MediaCommunication, media: MsrpMedia, target: String, group: Boolean) = this@McdataMediaService.protect(c, media, target, group)
         fun localMedia(direction: String, setup: String = "actpass", acceptTypes: List<String>) = this@McdataMediaService.localMedia(direction, setup, acceptTypes)
         fun listen(secure: Boolean = false) = this@McdataMediaService.listen(secure)
+        val msrps get() = this@McdataMediaService.msrps
+        val fingerprint get() = this@McdataMediaService.fingerprint
         fun headers(feature: String, level: String? = null) = this@McdataMediaService.headers(feature, level)
         fun requestInfo(requestType: String, target: String, group: Boolean, emergency: Boolean = false, imminent: Boolean = false, alert: Boolean? = null) =
             this@McdataMediaService.requestInfo(requestType, target, group, emergency, imminent, alert)

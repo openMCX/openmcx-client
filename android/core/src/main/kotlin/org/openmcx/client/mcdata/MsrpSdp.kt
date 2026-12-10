@@ -26,6 +26,11 @@ data class MsrpMedia(
     val fileDescription: String? = null,
     /** ICE attribute lines of the media section, each ending with CRLF (TS 24.282 §18.3.2.1 step 10, RFC 8839). */
     val ice: String? = null,
+    /**
+     * RFC 4975 §14.4 with RFC 8122 §5: "a=fingerprint" of a TCP/TLS/MSRP endpoint, its certificate's fingerprint
+     * ("sha-256 AB:CD:..."), which the peer checks the certificate of the TLS connection against.
+     */
+    val fingerprint: String? = null,
 ) {
     val uri: MsrpUri get() = MsrpUri.parse(path)
 
@@ -38,6 +43,7 @@ data class MsrpMedia(
         append("a=accept-types:${acceptTypes.joinToString(" ")}\r\n")
         append("a=$direction\r\n")
         ice?.let { append(it) }
+        fingerprint?.let { append("a=fingerprint:$it\r\n") }
         fileSelector?.let { append("a=file-selector:$it\r\n") }
         fileTransferId?.let { append("a=file-transfer-id:$it\r\n") }
         fileDate?.let { append("a=file-date:$it\r\n") }
@@ -54,6 +60,13 @@ data class MsrpMedia(
             listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), port: Int = 9, secure: Boolean = false) =
             MsrpMedia(address, port, MsrpUri(address, port, session, secure = secure).text(), setup, direction, acceptTypes, secure)
 
+        /**
+         * RFC 8122 §5 (RFC 4975 §14.4): the "a=fingerprint" value of a DER certificate, SHA-256, upper-case hex octets
+         * separated by colons: "sha-256 AB:CD:...".
+         */
+        fun fingerprint(der: ByteArray): String = "sha-256 " +
+            java.security.MessageDigest.getInstance("SHA-256").digest(der).joinToString(":") { "%02X".format(it.toInt() and 0xff) }
+
         /** The first "m=message" section of [sdp] with TCP/MSRP or TCP/TLS/MSRP, or an [McdataCodecError]. */
         fun parse(sdp: String): MsrpMedia {
             val description = SessionDescription.parse(sdp)
@@ -68,7 +81,9 @@ data class MsrpMedia(
             return MsrpMedia(description.address(m) ?: throw McdataCodecError("SDP without a connection address"), m.port,
                 path.trim().split(' ').last(), setup, m.direction, m.attribute("accept-types")?.trim()?.split(' ')?.filter { it.isNotEmpty() } ?: emptyList(),
                 m.proto == "TCP/TLS/MSRP", keyMgmt, m.attribute("file-selector"), m.attribute("file-transfer-id"),
-                m.attribute("file-date"), m.attribute("file-description"))
+                m.attribute("file-date"), m.attribute("file-description"),
+                // RFC 8122 §5: the media's own, else the session-level fingerprint.
+                fingerprint = (m.attribute("fingerprint") ?: description.attributes.firstOrNull { it.first == "fingerprint" }?.second)?.trim())
         }
     }
 }

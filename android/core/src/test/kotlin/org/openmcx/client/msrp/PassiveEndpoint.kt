@@ -37,8 +37,23 @@ internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : A
      * The active endpoint: connect to [client] (its port on loopback), bind with an empty SEND whose To-Path is [toPath]
      * (the client's session unless a test names another) unless [bind] is false, then serve the connection.
      */
-    fun connect(client: MsrpUri, toPath: MsrpUri = client, bind: Boolean = true): Socket {
-        val s = Socket(InetAddress.getLoopbackAddress(), client.port)
+    fun connect(client: MsrpUri, toPath: MsrpUri = client, bind: Boolean = true, ssl: javax.net.ssl.SSLContext? = null): Socket {
+        val plain = Socket(InetAddress.getLoopbackAddress(), client.port)
+        if (ssl != null) {
+            // msrps (RFC 4975 §14): this endpoint the TLS client, presenting the certificate of [ssl]. The handshake waits
+            // for the client to accept the connection, which may be after this call returns: it goes on in a thread.
+            Thread {
+                val s = (ssl.socketFactory.createSocket(plain, client.host, client.port, true) as javax.net.ssl.SSLSocket)
+                    .apply { useClientMode = true; runCatching { startHandshake() } }
+                socket = s
+                clientUri = client
+                if (bind) runCatching { send(MsrpMessage(MsrpMessage.newIdent(), method = "SEND", toPath = listOf(toPath), fromPath = listOf(uri),
+                    messageId = MsrpMessage.newIdent())) }
+                serve(s)
+            }.also { it.isDaemon = true; it.start() }
+            return plain
+        }
+        val s = plain
         socket = s
         clientUri = client
         if (bind) send(MsrpMessage(MsrpMessage.newIdent(), method = "SEND", toPath = listOf(toPath), fromPath = listOf(uri),
@@ -54,9 +69,10 @@ internal class PassiveEndpoint(val refuse: (MsrpMessage) -> Int? = { null }) : A
             val n = runCatching { s.getInputStream().read(buffer) }.getOrDefault(-1)
             if (n < 0) break
             for (m in decoder.feed(buffer, n)) {
+                // The client's URI before the message is handed over: a test reads it as soon as next() returns.
+                if (m.method == "SEND" && clientUri == null) clientUri = m.fromPath.first()
                 received.put(m)
                 if (m.method == "SEND") {
-                    if (clientUri == null) clientUri = m.fromPath.first()
                     val status = refuse(m) ?: 200
                     if (m.failureReport != "no") send(m.response(status, if (status == 200) "OK" else "Refused", uri))
                 }

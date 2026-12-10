@@ -114,8 +114,9 @@ UNITS = [
     unit("acknowledged", ["mcptt", "failure"], ["--fixture-arg=--acknowledged-groups"], ["S1", "S120"], also=["S1"]),
     # MCData media plane, IP connectivity, enhanced status, message store and functional aliases; S67 talks to the
     # Linux reference client as client-d (--peer-image); S68 has the MCData server connect to the phone (its lab hook
-    # msrp-active, --mcdata-lab-hooks).
-    unit("mcdata", ["mcdata", "media-plane", "peer"], PM + ["--mcdata-lab-hooks"], ["S1", "S6"] + keys("S", (60, 68), (80, 82), 84),
+    # msrp-active, --mcdata-lab-hooks), S69 the same and the server's listener over TLS (msrps), S89 the server connect
+    # to the phone's pre-established session (msrp-active-pre), plain and msrps.
+    unit("mcdata", ["mcdata", "media-plane", "peer"], PM + ["--mcdata-lab-hooks"], ["S1", "S6"] + keys("S", (60, 69), (80, 82), 84, 89),
          also=["S1", "S6"]),
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
     # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103

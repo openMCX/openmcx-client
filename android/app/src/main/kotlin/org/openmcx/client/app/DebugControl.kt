@@ -406,6 +406,12 @@ class DebugControl(private val context: Context) {
         "fd-media-answer" -> media().answerFile(args[0], args.getOrNull(1)?.toInt())
         "fd-media-policy" -> { val p = args[0]; require(p in setOf("ask", "accept", "decline")); media().fileDecision = { p }; p }
         "mcdata-media" -> JSONArray(media().communications.value.map(::mediaJson))
+        // RFC 4975 §14: mcdata-msrps [on|off]: this phone's own MCData media offers ask for MSRP over TLS (TCP/TLS/MSRP,
+        // its certificate's a=fingerprint); without an argument, the setting.
+        "mcdata-msrps" -> {
+            args.firstOrNull()?.let { require(it in setOf("on", "off")) { "on|off" }; media().msrps = it == "on" }
+            JSONObject().put("msrps", media().msrps).put("fingerprint", media().fingerprint ?: JSONObject.NULL)
+        }
         // TS 24.282 §18.3 (the Linux client's commands): mcdata-pre-establish | mcdata-pre-release | mcdata-pre-session;
         // while established, sds-media and sds-session go over it by REFER (§9.2.5).
         // TS 24.379 §8 (the Linux client's commands): pre-establish [implicit] | pre-session-modify [implicit|explicit]
