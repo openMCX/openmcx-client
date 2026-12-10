@@ -958,6 +958,7 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
                 "imminent" -> PriorityBanner("IMMINENT PERIL", Mcx.Peril, Color.Black)
             }
             Text(call.title, color = Mcx.Ink, style = CallTitle)
+            call.acknowledgement?.let { Text(it, color = Mcx.Muted, style = MaterialTheme.typography.bodyMedium) }
             call.alias?.let { Text(it, color = Mcx.Ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag(Tags.CALL_ALIAS)) }
             if (call.members.isNotEmpty()) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -972,7 +973,9 @@ fun CallPanel(call: CallItem, actions: UiActions, user: String = "", speaker: Bo
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Box(Modifier.size(7.dp).background(if (on) look.fill else Mcx.Muted, CircleShape))
-                            Text(if (you) "$name (you)" else name, fontSize = 13.sp, color = if (on) look.ink else Mcx.Ink,
+                            // TS 24.379 §10.1.3.2 2): the functional alias the participant has bound to the group, if known.
+                            val shown = call.memberAliases[member]?.let { "$name · ${it.short()}" } ?: name
+                            Text(if (you) "$shown (you)" else shown, fontSize = 13.sp, color = if (on) look.ink else Mcx.Ink,
                                 fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                         }
                     }

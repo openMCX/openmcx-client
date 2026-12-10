@@ -119,9 +119,12 @@ class McdataProtectionTest {
         val sealed = alice.sealFile(file, pck)
         assertEquals(McdataProtection.PROTECTED_FILE_TYPE, sealed[0].toInt() and 0xff)
         assertArrayEquals(file, bob.openFile(sealed, aliceId, null))
-        // A series missing its last message, or empty, is refused.
+        // The series is the data alone, as the shared core's (no length field: the file selector's size and hash, checked
+        // on what was transferred, tell an incomplete one); a series cut inside a message, or reordered, is refused.
         val first = 35 + (((sealed[33].toInt() and 0xff) shl 8) or (sealed[34].toInt() and 0xff))
-        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(0, first), aliceId, null) }.isFailure)
+        assertArrayEquals(file.copyOfRange(0, 60000), bob.openFile(sealed.copyOfRange(0, first), aliceId, null))
+        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(0, first + 40), aliceId, null) }.isFailure)
+        assertTrue(runCatching { bob.openFile(sealed.copyOfRange(first, sealed.size), aliceId, null) }.isFailure)
         assertArrayEquals(ByteArray(0), bob.openFile(alice.sealFile(ByteArray(0), pck), aliceId, null))
     }
 

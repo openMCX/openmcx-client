@@ -62,6 +62,14 @@ data class McdataInfo(
     val storeSpecificGroup: String? = null,
     /** In `<anyExt>`: the participant criteria of an ad hoc group communication (§9.2.2.2.1 step 3A, §24.2.2.1.1). */
     val participantCriteria: String? = null,
+    /**
+     * In `<anyExt>`, the end-to-end security of an ad hoc group data communication (§24.1): <end-to-end-security>
+     * "true" in the request of a client that needs it (§24.2.2.1.1 steps 5 e) ii) C), 6 e) ii) C), 7 c) iii)), and the
+     * <preconfigured-group-id> whose security related information protects the payloads (the 2xx, step 3; the
+     * invitation, §24.2.2.1.2 step 6; the determination's 200, §24.2.7.2; an ad hoc group SDS, §9.2.2.2.1 3A) a) iv) A)).
+     */
+    val endToEndSecurity: Boolean? = null,
+    val preconfiguredGroupId: String? = null,
 ) {
     fun encode(): String = Xml.document("mcdatainfo", NAMESPACE) {
         element("mcdata-Params") {
@@ -79,7 +87,8 @@ data class McdataInfo(
                 emergencyAlertArea != null || groupGeoArea != null || callToFunctionalAlias != null || functionalAlias != null ||
                 calledFunctionalAlias != null || preEstablishedSession != null || communicationState != null ||
                 storeAllPrivate != null || storeAllGroup != null || storeSpecificPrivate != null ||
-                storeSpecificGroup != null || participantCriteria != null) element("anyExt") {
+                storeSpecificGroup != null || participantCriteria != null || endToEndSecurity != null ||
+                preconfiguredGroupId != null) element("anyExt") {
                 leaf("emergency-ind", emergency?.toString())
                 leaf("imminentperil-ind", imminentPeril?.toString())
                 leaf("alert-ind-rcvd", alertReceived?.toString())
@@ -94,6 +103,8 @@ data class McdataInfo(
                 leaf("pre-established-session-ind", preEstablishedSession?.toString())
                 leaf("mcdata-communication-state", communicationState)
                 leaf("comn-participants-criteria", participantCriteria)
+                leaf("end-to-end-security", endToEndSecurity?.toString())
+                leaf("preconfigured-group-id", preconfiguredGroupId)
                 leaf("store-all-private-comms-in-msgstore", storeAllPrivate?.toString())
                 leaf("store-all-group-comms-in-msgstore", storeAllGroup?.toString())
                 leaf("store-specific-private-comms-in-msgstore", storeSpecificPrivate)
@@ -152,6 +163,9 @@ data class McdataInfo(
                 storeSpecificPrivate = ext("store-specific-private-comms-in-msgstore"),
                 storeSpecificGroup = ext("store-specific-group-comms-in-msgstore"),
                 participantCriteria = ext("comn-participants-criteria"),
+                endToEndSecurity = flag("end-to-end-security"),
+                // <preconfigured-group> is the name §9.2.2.2.1 3A) a) iv) A) uses for the element of annex D.1.
+                preconfiguredGroupId = (ext("preconfigured-group-id") ?: ext("preconfigured-group"))?.ifEmpty { null },
             )
         }
     }

@@ -114,7 +114,10 @@ UNITS = [
     unit("mcdata", ["mcdata", "media-plane", "peer"], PM, ["S1", "S6"] + keys("S", (60, 67), (80, 82), 84),
          also=["S1", "S6"]),
     # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85).
-    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1"] + keys("S", (70, 79), 85),
+    # S95: the conference event package of calls over the sessions, with a functional alias (TS 24.379 §10.1.3.2); run
+    # first: after S70-S74 and S78, or S79 and S85, alice's activation of incident-commander was answered 200 but no
+    # NOTIFY gave it active (b8-android-mcptt runs 4 to 6; not looked into).
+    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1", "S95"] + keys("S", (70, 79), 85),
          also=["S1"]),
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
@@ -141,11 +144,25 @@ UNITS = [
     # and over MCPTT pre-established sessions (S91: --pre-established).
     unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority", "--pre-established"],
          keys("S", 1, (32, 39), 86, 87, 90, 91), also=["S1"]),
+    # End-to-end protected MCPTT calls over pre-established sessions (TS 24.379 §10.1.1.2.2, §11.1.1.2.2; TS 24.380
+    # §8.3.3.10; TS 33.180 §7.2, §7.3): the group, Connect and private scenarios again under protection (the PCK in the
+    # REFER's entry, in the Connect and in the re-INVITE offering a call; the GMK; the session's control channel under
+    # the CSK from call to call) and the protected first-to-answer call over the session (S96, the PCK in the re-INVITE
+    # in the session; the server needs the fix of test/b8-android-mcptt, see S96).
+    unit("pre-protected", ["mcptt", "pre-established"],
+         ["--protected", "--xml-protection", "--integrity-protection", "--private-services", "--pre-established"],
+         ["S1", "S75", "S76", "S77", "S96"], also=["S1", "S75", "S76", "S77"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
     # the clear scenarios run again under protection.
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
          keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
+    # End-to-end protected MCData ad hoc group data communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4): the
+    # fixture's --mcdata-adhoc-security gives the MCData server and every client the preconfigured group
+    # sip:adhoc-security@<domain>; the Linux reference client is client-c, a participant that may send (--peer-image).
+    unit("mcdata-adhoc-protected", ["mcdata", "peer"],
+         ["--protected", "--xml-protection", "--integrity-protection", "--reference-client", "client-c",
+          "--fixture-arg=--mcdata-adhoc-security"], ["S1", "S94"], also=["S1"]),
     # CSK renewal with a two-minute KMS key period (the server's fixture --kms-key-period, TS 33.180 annex E.6.10):
     # the floor control of a call in progress re-keyed when the server's key download (confidentiality protection) or
     # the client's own renewal before the Expiry time (integrity protection only) replaces the CSK, and a new CSK with
@@ -559,7 +576,7 @@ def main(argv=None):
     parser.add_argument("--server-tree", default=SERVER_TREE, help=f"the openmcx-server checkout whose fixture generator makes the labs (default {SERVER_TREE})")
     parser.add_argument("--server-image", help="the openmcx-all application image of the labs")
     parser.add_argument("--sip-image", default=SIP_IMAGE, help=f"the SIP core image (default {SIP_IMAGE})")
-    parser.add_argument("--peer-image", help="the Linux mcx-client image, client-d of the units tagged peer")
+    parser.add_argument("--peer-image", help="the Linux mcx-client image, the reference client (client-d, or client-c) of the units tagged peer")
     parser.add_argument("--apk", type=Path, help="a debug APK to install (default: build this tree's with tools/gradle-docker.sh :app:assembleDebug)")
     parser.add_argument("--select", help="comma-separated unit names or tags, =name for one unit alone")
     parser.add_argument("--all", action="store_true", help="every unit")

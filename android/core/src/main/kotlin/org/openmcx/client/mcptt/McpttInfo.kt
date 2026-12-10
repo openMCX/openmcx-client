@@ -97,6 +97,11 @@ data class McpttInfo(
      * empty list without an <entry>; null for any other call.
      */
     val forwardingLists: ForwardingLists? = null,
+    /**
+     * In `<anyExt>` (annex F.1.2, F.1.3 n)): one <non-acknowledged-user> per invited member of an acknowledged group
+     * call that has not sent a SIP 200 (OK) (§6.3.3.3), its MCPTT ID in <mcpttURI>.
+     */
+    val nonAcknowledgedUsers: List<String> = emptyList(),
     val extra: Map<String, String> = emptyMap(),
 ) {
     fun encode(): String = Xml.document("mcpttinfo", NAMESPACE) {
@@ -119,7 +124,8 @@ data class McpttInfo(
                 adhocAlertReceived != null || adhocEmergency != null || adhocEmergencyAlertGroup != null || functionalAlias != null || calledFunctionalAlias != null ||
                 callToFunctionalAlias != null || requestType != null || forwardingSequenceNumber != null || releaseReason != null ||
                 preconfiguredGroupId != null || ambientListeningType != null || service.isNotEmpty() ||
-                remotelyInitiatedCallRequest != null || endToEndSecurity != null || forwardingLists != null || emergencyReceived != null) element("anyExt") {
+                remotelyInitiatedCallRequest != null || endToEndSecurity != null || forwardingLists != null || emergencyReceived != null ||
+                nonAcknowledgedUsers.isNotEmpty()) element("anyExt") {
                 leaf("ambient-listening-type", ambientListeningType)
                 leaf("call-participants-criterias", participantCriteria)
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())
@@ -138,6 +144,7 @@ data class McpttInfo(
                 for (name in SERVICE_ELEMENTS) leaf(name, if (name == "forwarding-sequence-number") forwardingSequenceNumber?.toString() else service[name])
                 leaf("release-reason", releaseReason)
                 wrapped("preconfigured-group-id", preconfiguredGroupId, "mcpttURI")
+                for (user in nonAcknowledgedUsers) wrapped("non-acknowledged-user", user, "mcpttURI")
                 remotelyInitiatedCallRequest?.let { wrapped("remotely-initiated-call-request-ind", it.toString(), "mcpttBoolean") }
                 forwardingLists?.let { lists ->
                     for ((name, entries) in listOf("forwarding-immediate-list" to lists.immediate, "forwarding-other-list" to lists.other))
@@ -234,6 +241,8 @@ data class McpttInfo(
                     val immediate = list("forwarding-immediate-list"); val other = list("forwarding-other-list")
                     if (immediate == null && other == null) null else ForwardingLists(immediate.orEmpty(), other.orEmpty())
                 },
+                nonAcknowledgedUsers = params.child("anyExt")?.children("non-acknowledged-user").orEmpty()
+                    .map { (it.child("mcpttURI") ?: it).text().trim() }.filter { it.isNotEmpty() },
                 extra = params.children().filter { it.localName !in known }.associate { it.localName to it.text() },
             )
         }

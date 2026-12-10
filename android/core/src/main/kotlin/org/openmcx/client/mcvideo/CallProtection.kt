@@ -37,7 +37,7 @@ open class CallProtection(
     @Volatile var csk: KeyMessage? = csk
         private set
     @Volatile private var floor: SecurityMaterial? = csk?.let { SrtpKeys.floorControl(it, mcvideo = mcvideo) }
-    private val floors = HashMap<Long, SecureStream>()
+    @Volatile private var floors = HashMap<Long, SecureStream>()
     private val sent = HashMap<Long, SecureStream>()
     private val received = HashMap<Long, SecureStream>()
     @Volatile var failures = 0
@@ -92,6 +92,17 @@ open class CallProtection(
 
     fun unprotectControl(packet: ByteArray): ByteArray? = synchronized(floors) {
         floor?.let { if (!inUse(csk)) null else on(floors, it, packet, 4) { s -> s.unprotectRtcp(packet) } } ?: packet.takeIf { floor == null }
+    }
+
+    /**
+     * TS 24.380 clause 13.3.2 step 6 with RFC 3711 section 3.4: a call over a pre-established session uses the
+     * session's media plane control channel, whose SRTCP streams under the CSK ([session]'s, one per SSRC) go on from
+     * call to call, their index never restarted, as the participating function's context of the user's floor key.
+     * This call's floor or transmission control shares them. Nothing changes without protected control.
+     */
+    fun shareControl(session: CallProtection?) {
+        if (session == null || session === this || floor == null || session.floor == null) return
+        floors = session.floors
     }
 
     /**

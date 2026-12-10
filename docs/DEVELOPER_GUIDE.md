@@ -104,9 +104,10 @@ clause 7.2.2.1 item 3, taken from the activation package), every HTTP request bu
 TLS tunnel to the proxy, checked against the proxy's name, with the target URI in absolute-form (TS 24.482 annex
 A.2.1.2, RFC 9112 section 3.2.2); the endpoints then name the servers themselves (e.g. `https://cms:8443/xcap-root`).
 `http.tunnel_auth` is `one-way` only (see LIMITATIONS).
-The optional `tls.crl_file` (PEM) holds the CRLs every HTTPS request checks the server's certificate chain against
-(TS 33.180 clause 6.1.1, TS 33.310 clauses 6.1.1 and 6.1a): each certificate of the chain needs a current CRL of its
-issuer there, and a listed or uncovered certificate fails the request.
+The optional `tls.crl_file` (PEM) holds the CRLs every HTTPS request and every SIP TLS handshake check the server's
+certificate chain against (TS 33.180 clause 6.1.1, TS 33.310 clauses 6.1.1 and 6.1a): each certificate of the chain
+needs a current CRL of its issuer there, and a listed or uncovered certificate fails the request or the SIP flow
+(the file is read again each time, so a replaced CRL applies to the next one).
 Group and configuration document changes arrive as SIP NOTIFY with the `xcap-diff` event package through the MCPTT
 server's PSI.
 
@@ -613,7 +614,7 @@ subdirectory).
 | MCPTT XML confidentiality | CSK as XPK | `protect_outgoing`, `protect_incoming` (`core/xml_protection.cpp`), installed with `SipEngine::set_body_filters` | `<confidentiality-protection>` of the MCPTT service configuration document (absent: enabled) | TS 24.379 clause 6.6.2, TS 33.180 clause 9.3.4 |
 | MCPTT XML integrity | CSK | same, `signable_part` (every XML MIME body, Canonical XML 1.0) | `<integrity-protection>` of the same document (absent: enabled) | TS 24.379 clause 6.6.3, TS 33.180 clause 9.3.5 |
 | CSK key download | the new CSK in a MIKEY-SAKKE I_MESSAGE from the participating function | `csk_key_download` (`core/sip_dispatch.cpp`): 200, or 488 with Warning 136 | — | TS 24.379, TS 24.281, TS 24.282 clause 7.2.5; TS 33.180 clause 9.2.1.4 |
-| CSK renewal | a new MCPTT or MCVideo CSK in each service authorisation (renewals included); the replaced CSK accepted for received XML until the server answers; the client's own renewal 30 s before the Expiry time of a CSK the server has not renewed | `new_csk_upload`, `reauthorize`, `mcvideo_authorize`, `csk_renewal_tick` (`core/tokens.cpp`), `client_rules::csk_renewal_due` | with key provisioning | TS 24.379, TS 24.281 clause 7.2.2 step 3; TS 33.180 clauses 9.2.1.2, 9.2.1.4, annex E.6.10 |
+| CSK renewal | a new MCPTT, MCVideo or MCData CSK in each service authorisation (renewals included); the replaced CSK accepted for received XML until the server answers (the MCData one, for signalling too, 30 s longer after a 200); the client's own renewal 30 s before the Expiry time of a CSK the server has not renewed | `new_csk_upload`, `reauthorize`, `mcvideo_authorize`, `mcdata_authorize`, `mcdata_replaced_csk`, `csk_renewal_tick` (`core/tokens.cpp`), `client_rules::csk_renewal_due`, `replaced_csk_accepted` | with key provisioning | TS 24.379, TS 24.281, TS 24.282 clause 7.2.2 step 3; TS 33.180 clauses 9.2.1.2, 9.2.1.4, annex E.6.10 |
 | MCVideo XML protection | MCVideo CSK | `mcvideo_protect_outgoing` | the MCVideo service configuration document's elements | TS 24.281 clauses 6.6.2.3.1, 6.6.3.3.1 |
 | Refusal of bad XML | — | `Client::incoming` (`core/sip_dispatch.cpp`): 403 with Warning 139 or 140 | — | TS 24.379 clauses 6.6.2.4.2, 6.6.3.4.2 |
 | Group media | GMK from the GKTP document | `subscribe_keys`, `group_key_notify`; `ProtectedCall::set_group` | `security.protect_media` | TS 24.481 clause 6.3.13.2.1, TS 33.180 clause 5.7 |

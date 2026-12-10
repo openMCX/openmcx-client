@@ -50,10 +50,21 @@ import java.net.InetSocketAddress
 // Lifecycle: as the MCData session (mcdata/PreEstablished.kt): the refresh on the wall clock (Doze), the dialog kept
 // across a lost flow and refreshed with the new Contact, or made anew, on the next MCPTT authorisation.
 //
-// Not implemented: ICE connectivity checks; protected calls over the session (the PCK I_MESSAGE of a Connect, the key
-// re-INVITE of a first-to-answer call: such calls are refused 'Not Accepted' and go on demand; a protected ad hoc
-// group call offered by re-INVITE, §17.2.2.2.2, is refused 488); the ad hoc REFER following an emergency alert
-// (§17.2.2.2.1 9)); the location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)).
+// End-to-end security (TS 33.180 §7.2, §7.3), as the Linux client: the session's speech is RTP/SAVP when media are
+// protected; this client's private call carries its PCK in the REFER entry's SDP (§11.1.1.2.2.1 step 8) c) i)), its
+// group call is keyed with the group's GMK, its first-to-answer call with the PCK of the participating function's
+// re-INVITE in the session (§11.1.1.2.2.1, re-INVITE step 1)); a private call offered by Connect brings the caller's
+// PCK in the PCK I_MESSAGE field (TS 24.380 §8.3.3.10; refused 'MIKEY-SAKKE authentication failed' when it does not
+// authenticate), a group call offered by Connect takes its group's GMK ('Not Accepted' without it); a call offered by
+// re-INVITE is keyed as an on-demand INVITE (the PCK of its offer, the group's GMK, an ad hoc call's preconfigured
+// group's GMK, §17.2.2.2.2; else 488). With protected floor control the session's media plane control channel is under
+// the CSK in and out of calls, its SRTCP streams the session's (TS 24.380 §13.3.2 step 6, RFC 3711 §3.4), so that a
+// call's floor control goes on with the session's index as the participating function's context of the user's CSK.
+//
+// Not implemented: ICE connectivity checks; the ad hoc REFER following an emergency alert (§17.2.2.2.1 9)); the
+// location of the REFER (§11.1.1.2.2.1 step 13, §17.2.2.2.1 13)); the <release-reason> of a first-to-answer call over
+// the session whose PCK fails (§11.1.1.2.2.1 re-INVITE 1) a) iv) D) I): the re-INVITE is answered 488 and the
+// participating function ends the call by Disconnect).
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
 // RFC 5366, RFC 5368, RFC 3891, RFC 8445, RFC 8839, RFC 4028.
@@ -122,11 +133,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
             ports?.audioPort, ports?.floorPort)
     }
 
-    /**
-     * An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it. Not for a
-     * protected call (the PCK of TS 24.380 §8.3.3.10 is not handled), but for a protected ad hoc one (its GMK named by
-     * the REFER's 2xx, TS 24.379 §17.2.2.2.1 2xx 2)).
-     */
+    /** An established session, not in use (TS 24.380 §9.2.2.3), its media negotiated: calls go over it, protected or not. */
     val usable: Boolean get() = phase == "established" && call == null && remote != null && ports != null &&
         control.state == PreSessionControlState.NOT_IN_USE
 
@@ -151,7 +158,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     }
 
     private suspend fun establishLocked() {
-        phase = "establishing"; error = null; releaseReason = null; call = null
+        phase = "establishing"; error = null; releaseReason = null; call = null; controlKeys = null
         val flow = svc.ua.flow ?: throw CallError("not connected")
         val address = flow.connection.localHost
         ports?.close()
@@ -160,8 +167,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         bound.audio.soTimeout = SOCKET_TIMEOUT_MS
         bound.floor.soTimeout = SOCKET_TIMEOUT_MS
         ports = bound
+        // TS 24.379 §6.2.1 with TS 33.180 §7.5: speech protected end-to-end is offered RTP/SAVP, as in every call.
         local = LocalMedia(address, bound.audioPort, bound.floorPort, McpttSdp.newFloorSsrc(), queueing = svc.client.mcpttFloorQueue,
-            implicitRequest = implicit)
+            implicitRequest = implicit, protected = svc.protectedMedia)
         publish()
         val request = svc.ua.newRequest("INVITE", preUri, NameAddr(preUri))
         svc.commonHeaders(request, initialInvite = true)
@@ -474,6 +482,27 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
 
     // The media plane control channel (TS 24.380 §4.1.2.1, §9.2.2).
 
+    /**
+     * TS 24.380 clause 13.3.2 step 6: the session's media plane control channel is protected under the user's CSK
+     * when floor control is (as the participating function protects it, in and out of calls): its SRTCP streams are
+     * the session's, kept from call to call (RFC 3711 section 3.4: the index never restarts), and re-keyed when the
+     * CSK changes. Null without protected floor control.
+     */
+    @Volatile private var controlKeys: org.openmcx.client.mcvideo.CallProtection? = null
+
+    private fun sessionKeys(): org.openmcx.client.mcvideo.CallProtection? {
+        val csk = svc.floorCsk() ?: return null
+        val held = controlKeys ?: return org.openmcx.client.mcvideo.CallProtection(csk, null, null, mcvideo = false).also { controlKeys = it }
+        if (held.csk?.csbId != csk.csbId) runCatching { held.rekeyControl(csk) }.onFailure { event("control channel: re-key: ${it.message}") }
+        return held
+    }
+
+    /** The protection of the control channel now: the call's, its control streams the session's, else the session's. */
+    private fun channelKeys(): org.openmcx.client.mcvideo.CallProtection? {
+        val session = sessionKeys()
+        return call?.media?.protection?.also { it.shareControl(session) } ?: session
+    }
+
     private fun startReader() {
         reader?.cancel()
         val socket = ports?.floor ?: return
@@ -484,7 +513,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
                 try { socket.receive(packet) } catch (e: java.net.SocketTimeoutException) { continue } catch (e: Exception) { break }
                 val raw = buffer.copyOf(packet.length)
                 val media = call?.media
-                val clear = media?.protection?.let { it.unprotectControl(raw) } ?: raw
+                val clear = channelKeys()?.let { it.unprotectControl(raw) } ?: raw
                 runCatching {
                     if (McpcMessage.isMcpc(clear)) McpcMessage.decode(clear)?.let { control(it) }
                     else media?.floorPacket(clear)
@@ -497,8 +526,12 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val r = remote ?: return
         val data = message.encode()
         val media = call?.media
+        val keys = channelKeys()
         if (media != null) media.sendControl(data, r.address, r.floorPort)
-        else withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(data, data.size, InetSocketAddress(r.address, r.floorPort))) }
+        else {
+            val out = keys?.let { it.protectControl(data) ?: return event("control → $message not sent: no usable floor key") } ?: data
+            withContext(Dispatchers.IO) { ports?.floor?.send(DatagramPacket(out, out.size, InetSocketAddress(r.address, r.floorPort))) }
+        }
         event("control → $message")
     }
 
@@ -506,7 +539,9 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
      * TS 24.380 §9.2.2.3.2, §9.2.2.4.2, §9.2.2.3.4, §9.2.2.4.5: a Connect or Disconnect, acknowledged as the state
      * machine says. A Connect to this client's own REFER (or re-INVITE answer) confirms its call (§4.1.2.2); one without
      * a call of this client offers one (automatic commencement, TS 24.379 §6.3.2.2.5.3): accepted, unless the user is in
-     * another call ('Busy') or it would need end-to-end keys ('Not Accepted'); a Disconnect ends the call over the session.
+     * another call ('Busy'); with protected media a private call's PCK I_MESSAGE (TS 24.380 §8.3.3.10) must authenticate
+     * as from the inviting user (TS 24.379 §11.1.1.2.1.2 step 4; 'MIKEY-SAKKE authentication failed', table 8.3.3.6-1)
+     * and a group call's GMK be held ('Not Accepted' otherwise); a Disconnect ends the call over the session.
      */
     private suspend fun control(message: McpcMessage) {
         lastControl = message.toString()
@@ -514,16 +549,26 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         when (message.type) {
             McpcType.CONNECT -> {
                 val own = call != null && pending != null
-                val answer = when {
+                var answer = when {
                     own -> McpcReasonCode.ACCEPTED
                     call != null || svc.active != null -> McpcReasonCode.BUSY
-                    message.pckIMessage != null || svc.protectedMedia -> McpcReasonCode.NOT_ACCEPTED
                     else -> McpcReasonCode.ACCEPTED
+                }
+                var keys: McpttService.OfferedKeys? = null
+                if (!own && answer == McpcReasonCode.ACCEPTED && svc.protectedMedia) {
+                    if (message.sessionType == McpcSessionType.PRIVATE) {
+                        keys = runCatching { svc.offeredPrivateKey(message.invitingUser, message.pckIMessage?.let { java.util.Base64.getEncoder().encodeToString(it) }) }
+                            .onFailure { event("private call Connect from ${message.invitingUser}: PCK refused: ${it.message}") }.getOrNull()
+                        if (keys == null) answer = McpcReasonCode.MIKEY_AUTHENTICATION_FAILED
+                    } else {
+                        keys = svc.offeredGroupKey(message.groupIdentity)
+                        if (keys == null) { answer = McpcReasonCode.NOT_ACCEPTED; event("group call Connect on ${message.groupIdentity}: no GMK") }
+                    }
                 }
                 val outcome = control.connect(message, answer)
                 outcome.acknowledge?.let { send(it) }
                 if (own) { val w = pending; pending = null; w?.complete(message) }
-                else if (outcome.callStarted && answer == McpcReasonCode.ACCEPTED) offeredByConnect(message)
+                else if (outcome.callStarted && answer == McpcReasonCode.ACCEPTED) offeredByConnect(message, keys)
             }
             McpcType.DISCONNECT -> {
                 val outcome = control.disconnect(message)
@@ -546,7 +591,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
     }
 
     /** TS 24.380 §9.2.2.3.2 1 b-d with TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement): the call takes the session's media. */
-    private suspend fun offeredByConnect(connect: McpcMessage) {
+    private suspend fun offeredByConnect(connect: McpcMessage, keys: McpttService.OfferedKeys?) {
         val type = when (connect.sessionType) { McpcSessionType.PRIVATE -> CallType.PRIVATE; McpcSessionType.CHAT -> CallType.CHAT; else -> CallType.PREARRANGED }
         val noControl = connect.controlChannel == 0
         val c = Call(svc.ids.incrementAndGet(), type, false, connect.invitingUser, connect.groupIdentity?.takeIf { type != CallType.PRIVATE })
@@ -559,17 +604,23 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         svc._calls.value = svc._calls.value + c
         svc.event("call ${c.id}: ${type.sessionType} call from ${c.peer}${c.groupId?.let { " on $it" } ?: ""} over the pre-established session (Connect)")
         svc.listener?.incoming(c)
-        startCall(c, connect, implicitOffered = false)
+        startCall(c, connect, implicitOffered = false, keys = keys)
     }
 
-    /** The call over the session is established: its media the session's (TS 24.380 §9.2.2.3.2 1 b-d, §4.1.2.2). */
-    internal suspend fun startCall(c: Call, connect: McpcMessage, implicitOffered: Boolean, media: MediaSession? = null) {
+    /**
+     * The call over the session is established: its media the session's (TS 24.380 §9.2.2.3.2 1 b-d, §4.1.2.2), a call
+     * offered by Connect protected with its [keys]; once established, the conference event package subscription
+     * (TS 24.379 §10.1.3.2) of a group call, to the MCPTT session identity the Connect names (§9.2.2.3.2 1 b).
+     */
+    internal suspend fun startCall(c: Call, connect: McpcMessage, implicitOffered: Boolean, media: MediaSession? = null,
+                                   keys: McpttService.OfferedKeys? = null) {
         val (sessionPorts, sessionLocal) = media()
         val noControl = connect.controlChannel == 0 || !c.floorControl
         val callLocal = if (noControl) sessionLocal.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc()) else sessionLocal
-        val m = media ?: svc.newMedia(c, sessionPorts, callLocal)
+        val m = media ?: svc.newMedia(c, sessionPorts, callLocal).also { it.protection = svc.offeredProtection(c, keys) }
         m.keepPorts = true
         m.externalFloor = true
+        m.protection?.shareControl(sessionKeys())
         c.media = m
         c.sessionUri = connect.sessionIdentity ?: c.sessionUri
         // TS 24.379 §17.2.2.2.1 (2xx 3)): an ad hoc call's group identity, when the REFER's 2xx did not give it.
@@ -584,6 +635,7 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         svc.event("call ${c.id}: established over the pre-established session (${c.sessionUri})")
         svc.changed(c)
         publish()
+        svc.conference.auto(c)
     }
 
     // The participating function's requests in the session's dialog.
@@ -617,7 +669,19 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val timerHeaders = request.headers["Session-Expires"]?.let { listOf("Session-Expires" to it, "Require" to "timer") } ?: emptyList()
         val c = call
         if (request.method == "INVITE" && c != null && offer != null) {
-            // §6.2.8.1.16 (and the first-to-answer key re-INVITE, not handled: protected calls do not go over the session).
+            // §11.1.1.2.2.1 (re-INVITE) step 1) a) with §6.3.2.1.8.7: during this client's protected first-to-answer call
+            // over the session, before the Connect, the offer carries the I_MESSAGE of the invitee that answered: its
+            // PCK keys the call (TS 33.180 §7.2.4); one that fails authentication (iv)) is answered 488 with warning
+            // 136, and the participating function ends the call (Disconnect in place of the Connect).
+            if (c.outgoing && c.firstToAnswer && svc.protectedMedia && offer.keyMgmt != null && c.keys.first == null) {
+                val pck = try { svc.firstToAnswerKey(c, offer.keyMgmt) } catch (e: Exception) {
+                    event("call ${c.id}: first-to-answer PCK refused: ${e.message}")
+                    tx.respond(488, extra = listOf("Warning" to "399 ${svc.ua.sentBy} \"136 ${GroupCallRules.PCK_FAILED}\""))
+                    return true
+                }
+                c.media?.protection = svc.protection(pck, localInitiator = true, gmk = null, call = c)?.also { it.shareControl(sessionKeys()) }
+            }
+            // §6.2.8.1.16.
             // §17.2.2.2.1 (re-INVITE 1) to 5)), §6.2.8.1.26: in this client's emergency or imminent peril ad hoc call, a
             // re-INVITE without the indications grants the priority asked for (the call keeps it); with them,
             // <adhoc-emergency-ind> "true" makes it an emergency call (2) b) with its NOTE), <imminentperil-ind> "true"
@@ -663,9 +727,21 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         if (adhoc && AdhocRules.invalid(info, svc.config.userId)) {
             tx.respond(488, extra = listOf("Warning" to AdhocRules.invalidWarning(svc.ua.sentBy))); return
         }
-        // Protected calls do not go over the session here (an ad hoc call: no security information, step 7).
-        if (offer.keyMgmt != null || svc.protectedMedia) {
-            tx.respond(488, extra = if (adhoc) listOf("Warning" to AdhocRules.securityWarning(svc.ua.sentBy)) else emptyList()); return
+        // A protected call is keyed as an on-demand INVITE (§11.1.1.2.1.2 step 4, §10.1.1.2.1.2, §17.2.2.1.2 step 7):
+        // the PCK of the offer (else 488, warning 136), the group's GMK, an ad hoc call's preconfigured group's (else
+        // 488 with warning 100).
+        var keys: McpttService.OfferedKeys? = null
+        if (svc.protectedMedia || offer.protected || offer.keyMgmt != null) {
+            keys = when (type) {
+                CallType.PRIVATE -> try { svc.offeredPrivateKey(info.callingUserId, offer.keyMgmt) } catch (e: Exception) {
+                    event("call from ${info.callingUserId}: PCK refused: ${e.message}")
+                    tx.respond(488, extra = listOf("Warning" to "399 ${svc.ua.sentBy} \"136 ${GroupCallRules.PCK_FAILED}\"")); return
+                }
+                CallType.ADHOC -> svc.offeredAdhocKey(info.preconfiguredGroupId) ?: run {
+                    tx.respond(488, extra = listOf("Warning" to AdhocRules.securityWarning(svc.ua.sentBy))); return
+                }
+                else -> svc.offeredGroupKey(info.callingGroupId) ?: run { event("protected call on ${info.callingGroupId}: no GMK"); tx.respond(488); return }
+            }
         }
         val c = Call(svc.ids.incrementAndGet(), type, false, info.callingUserId, if (type == CallType.PRIVATE) null else info.callingGroupId)
         c.floorControl = offer.floorControl && !offer.noFloorControl
@@ -699,8 +775,12 @@ class McpttPreSession internal constructor(private val svc: McpttService) {
         val (sessionPorts, sessionLocal) = media()
         val callLocal = if (c.floorControl) sessionLocal else sessionLocal.copy(audioSsrc = McpttSdp.newFloorSsrc())
         val m = svc.newMedia(c, sessionPorts, callLocal)
+        m.protection = try { svc.offeredProtection(c, keys) } catch (e: CallError) {
+            tx.respond(488); call = null; svc.release(c, e.message ?: "not protected"); publish(); return
+        }
         m.keepPorts = true
         m.externalFloor = true
+        m.protection?.shareControl(sessionKeys())
         c.media = m
         val waiting = CompletableDeferred<McpcMessage?>()
         pending = waiting

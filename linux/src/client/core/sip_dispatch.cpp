@@ -74,6 +74,8 @@ std::optional<SipResponse> Client::csk_key_download(const SipMessage &message) {
       mcvideo_csk_ = csk;
       status_["mcvideo_csk_id"] = csk.csb_id;
     } else {
+      mcdata_csk_replaced_ = mcdata_csk_;
+      mcdata_csk_replaced_until_ = std::time(nullptr) + client_rules::csk_replaced_grace_s;
       mcdata_csk_ = csk;
       mcdata_csk_accepted_ = true;
     }

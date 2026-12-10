@@ -115,6 +115,90 @@ class McdataProtection(
         return key
     }
 
+    // TS 24.282 clauses 24.1, 24.2.2.1.1, 24.2.2.1.2 and 24.2.7.2 with TS 33.180 clause 8.4: the end-to-end security of ad
+    // hoc group data communications; a port of the Linux client (mcdata/protection.cpp, mcdata_adhoc_security_).
+
+    /**
+     * TS 24.282 clause 24.1 with TS 24.481 clause 6.3.13.2.1: the preconfigured groups configured for the end-to-end
+     * security of ad hoc group data communications (`mcdata.adhoc_security_groups`), whose GMKs are subscribed to from
+     * the start.
+     */
+    val adhocSecurityGroups: List<String> get() = config.adhocSecurityGroups
+
+    /** How the GMK of a preconfigured group this client was told is subscribed to (the MCPTT service's GKTP subscriptions). */
+    @Volatile var obtainGroupKey: (suspend (String) -> Unit)? = null
+
+    /** The preconfigured group of each ad hoc group this client was told ("": none, the group is in the clear). */
+    private val adhocSecurity = LinkedHashMap<String, String>()
+
+    /** [adhocSecurity], for the status (debug status `mcdata_adhoc_security`). */
+    val adhocSecurityKnown: Map<String, String> get() = synchronized(adhocSecurity) { adhocSecurity.toMap() }
+
+    /** The preconfigured groups of the ad hoc groups' end-to-end security: the configured ones and those told. */
+    val adhocKeyGroups: Set<String> get() = (if (protectsPayload) adhocSecurityGroups else emptyList()).toSet() +
+        synchronized(adhocSecurity) { adhocSecurity.values.filter { it.isNotEmpty() } }
+
+    /** The GMK-ID held of each of [adhocKeyGroups] (null: no GMK yet), for the status (`mcdata_adhoc_key_ids`). */
+    val adhocKeyIds: Map<String, Long?> get() = adhocKeyGroups.associateWith { groupKeys()?.active(it)?.csbId }
+
+    /** The preconfigured group this client was told for the ad hoc group [group], or null. */
+    fun adhocSecurityOf(group: String?): String? =
+        group?.let { g -> synchronized(adhocSecurity) { adhocSecurity[g] } }?.ifEmpty { null }
+
+    /**
+     * TS 24.282 clauses 24.2.2.1.1 and 9.2.2.2.1 3A): the preconfigured group whose GMK protects what this client sends
+     * to the ad hoc group [target] names (an ad hoc group: the one that group was given; users or criteria: the first
+     * configured one), or null: not protected ([AdhocDataSecurity.expectedKeyGroup]).
+     */
+    fun adhocKeyGroup(target: AdhocTarget): String? {
+        if (!protectsPayload) return null
+        return AdhocDataSecurity.expectedKeyGroup(adhocSecurityOf(target.group), adhocSecurityGroups)
+    }
+
+    /**
+     * TS 24.282 clauses 24.2.7.2 (on the 200 (OK): "shall store [...] the preconfigured MCData group ID"), 24.2.2.1.1 (on
+     * the 2xx, step 3) and 24.2.2.1.2 step 6: the preconfigured group of an ad hoc group as this client was told it
+     * (none: the group is in the clear), kept for what it sends to the group later; its GMK is subscribed to. Returns
+     * the group whose GMK protects the ad hoc group's payloads, or null.
+     */
+    suspend fun adhocLearned(group: String?, preconfigured: String?): String? {
+        val keyGroup = AdhocDataSecurity.keyGroup(preconfigured)
+        if (group.isNullOrEmpty()) return keyGroup
+        synchronized(adhocSecurity) {
+            if (adhocSecurity.size >= MAX_ADHOC_GROUPS && group !in adhocSecurity) adhocSecurity.remove(adhocSecurity.keys.first())
+            adhocSecurity[group] = keyGroup ?: ""
+        }
+        if (keyGroup != null && protectsPayload && groupKeys()?.active(keyGroup) == null)
+            runCatching { obtainGroupKey?.invoke(keyGroup) }
+        return keyGroup
+    }
+
+    /**
+     * [gmkFor] the preconfigured group [group] of an ad hoc group, waiting a little for a GMK just subscribed to (the
+     * GMS sends it in the NOTIFY that follows the subscription, TS 24.481 clause 6.3.13.2.1).
+     */
+    suspend fun adhocGmkFor(group: String): KeyMessage {
+        if (groupKeys()?.active(group) == null) {
+            runCatching { obtainGroupKey?.invoke(group) }
+            kotlinx.coroutines.withTimeoutOrNull(ADHOC_KEY_WAIT_MS) {
+                while (groupKeys()?.active(group) == null) kotlinx.coroutines.delay(100)
+            }
+        }
+        return gmkFor(group)
+    }
+
+    /**
+     * A recipient just told the preconfigured group of an ad hoc group ([adhocLearned]) waits a little for the GMK a
+     * received Protected Payload names, when it is not held yet.
+     */
+    suspend fun awaitAdhocKey(body: ByteArray) {
+        val id = runCatching { Mikey.payloadKeyId(body) }.getOrNull() ?: return
+        if (id ushr 28 != 0L || groupKeys()?.byId(id) != null) return
+        kotlinx.coroutines.withTimeoutOrNull(ADHOC_KEY_WAIT_MS) {
+            while (groupKeys()?.byId(id) == null) kotlinx.coroutines.delay(100)
+        }
+    }
+
     /**
      * TS 33.180 clause 8.5.1: the Protected Payload message of an MCData message under a DPPK (a PCK or GMK); it
      * inherits the message type with bit 7 set. DP_AES_128_GCM: for a PCK or GMK the only algorithm with a key (annex
@@ -129,9 +213,10 @@ class McdataProtection(
     /**
      * TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.5.2.1: the DPPK a received Protected Payload message names: the
      * PCK shared with the sender (PCK-ID, four most significant bits "0001", TS 24.282 clause 9.2.2.2.1 step 2c iii),
-     * or the GMK of the group the message was sent to.
+     * or the GMK of the group the message was sent to ([keyGroup]: the preconfigured group of an ad hoc group [group],
+     * [AdhocDataSecurity.payloadKeyGroup]).
      */
-    private fun dppk(id: Long, sender: String?, group: String?): KeyMessage = when (id ushr 28) {
+    private fun dppk(id: Long, sender: String?, group: String?, keyGroup: String? = group): KeyMessage = when (id ushr 28) {
         1L -> {
             expire()
             val found = pcks[id]
@@ -141,7 +226,8 @@ class McdataProtection(
         0L -> {
             val found = groupKeys()?.byId(id)
             if (found == null || group.isNullOrEmpty()) throw KeyError("unknown group key")
-            KeyUse.requireActive(found, group, clock())
+            // TS 24.282 clause 24.2.2.1.2 step 6: an ad hoc group's payloads are under the GMK of its preconfigured group.
+            KeyUse.requireActive(found, keyGroup?.takeIf { it.isNotEmpty() } ?: group, clock())
             found
         }
         else -> throw KeyError("DPPK-ID is neither a PCK-ID nor a GMK-ID")
@@ -151,8 +237,8 @@ class McdataProtection(
      * TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.5.4: decrypt a Protected Payload message with its DPPK; it must
      * carry a DATA PAYLOAD. Returns the clear DATA PAYLOAD message.
      */
-    fun open(body: ByteArray, sender: String?, group: String?): ByteArray {
-        val key = dppk(Mikey.payloadKeyId(body), sender, group)
+    fun open(body: ByteArray, sender: String?, group: String?, keyGroup: String? = group): ByteArray {
+        val key = dppk(Mikey.payloadKeyId(body), sender, group, keyGroup)
         val payload = Mikey.openPayload(body, key.key, wire())
         if (payload.type != (MessageType.DATA_PAYLOAD or 0x40)) throw KeyError("protected message is not a DATA PAYLOAD")
         opened.incrementAndGet()
@@ -185,8 +271,8 @@ class McdataProtection(
         Mikey.sealSeries(contents, PROTECTED_FILE_TYPE, key.key, key.csbId, wire(), unixSeconds = clock()).also { sealed.incrementAndGet() }
 
     /** TS 33.180 clauses 8.5.1 and 8.5.4: the clear file from the protected binary data representing it. */
-    fun openFile(data: ByteArray, sender: String?, group: String?): ByteArray =
-        Mikey.openSeries(data, PROTECTED_FILE_TYPE, dppk(Mikey.payloadKeyId(data), sender, group).key, wire()).also { opened.incrementAndGet() }
+    fun openFile(data: ByteArray, sender: String?, group: String?, keyGroup: String? = group): ByteArray =
+        Mikey.openSeries(data, PROTECTED_FILE_TYPE, dppk(Mikey.payloadKeyId(data), sender, group, keyGroup).key, wire()).also { opened.incrementAndGet() }
 
     companion object {
         /**
@@ -197,6 +283,10 @@ class McdataProtection(
         const val PROTECTED_FILE_TYPE = 0x42
         /** The Linux client's bound of PCK contexts held at once. */
         const val MAX_PCK_CONTEXTS = 256
+        /** The Linux client's bound of ad hoc groups whose preconfigured group is kept. */
+        const val MAX_ADHOC_GROUPS = 64
+        /** How long a GMK just subscribed to is waited for before a communication is given up (no spec value). */
+        const val ADHOC_KEY_WAIT_MS = 5_000L
         const val MIKEY = "application/mikey"
         /** TS 24.282 clause 9.2.2.2.2 step 3: the warning of a refused I_MESSAGE (606), as the Linux client. */
         const val WARNING_136 = "399 mcx \"136 authentication of the MIKEY-SAKKE I_MESSAGE failed\""

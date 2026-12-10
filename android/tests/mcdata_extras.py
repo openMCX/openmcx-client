@@ -235,5 +235,160 @@ def s84_adhoc_and_alias_media(lab) -> None:
     lab.cmd(C, "mcdata-fa", "deactivate", PATROL, ok=False)
 
 
+def s94_adhoc_end_to_end_security(lab) -> None:
+    """TS 24.282 clauses 24.1, 24.2.2.1.1, 24.2.2.1.2, 24.2.7.2 and 9.2.2.2.1 step 3A with TS 33.180 clause 8.4 (a lab made
+    with --protected, --fixture-arg=--mcdata-adhoc-security and --reference-client client-c): the payloads of ad hoc
+    group data communications are protected end to end under the GMK of the preconfigured group the MCData server
+    names. Alice and bob are the Android clients, client-c the Linux client. The ad hoc group determination; an ad hoc
+    group SDS (preceded by the determination) and bob's reply to the group; a standalone SDS, an SDS session (bob and the
+    Linux client send in it too) and a file over the media plane, each asking for
+    <end-to-end-security> and keyed with the group the 2xx or the invitation names."""
+    from androidlab import RUNS, compose_bin, meta
+    import hashlib, json, pathlib, subprocess, tempfile
+    m = meta(lab.name)
+    if not lab.protected or "client-c" not in (m.get("reference_clients") or []):
+        print("  [SKIP] S94 needs a protected lab with --reference-client client-c and --fixture-arg=--mcdata-adhoc-security")
+        lab.skipped.append("S94"); return
+    fixture = RUNS / lab.name / "fixture"
+    key_group = (json.loads((fixture / "generated" / "client-c.json").read_text())["mcdata"].get("adhoc_security_groups") or [None])[0]
+    if not key_group:
+        print("  [SKIP] S94 needs --fixture-arg=--mcdata-adhoc-security"); lab.skipped.append("S94"); return
+    linux = json.loads((fixture / "generated" / "client-c.json").read_text())["mcdata"]["user_id"]
+    compose = [*compose_bin(pathlib.Path(m["openmcx"])), "-p", m["project"], "-f", str(RUNS / lab.name / "compose.json")]
+
+    def ref() -> dict:
+        try:
+            return json.loads((fixture / "artifacts" / "client-c" / "status.json").read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def ref_command(text: str) -> None:
+        out = subprocess.run([*compose, "exec", "-T", "client-c", "mcx-client", "--config", "/config/client-c.json", "--command", text],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode:
+            raise RuntimeError(f"client-c {text}: {out.stderr.strip()[-300:] or out.stdout.strip()[-300:]}")
+
+    def ref_inbox(text: str, key: str = "mcdata_inbox"):
+        return lab.wait(f"client-c (Linux) receives '{text[:30]}'", lambda: next((x for x in ref().get(key) or []
+                        if any(p.get("text") == text for p in x.get("payloads", []))), None), timeout=20)
+
+    def keys(client: str) -> dict:
+        return lab.status(client).get("mcdata_adhoc_key_ids") or {}
+
+    stamp = time.strftime("%H%M%S")
+    who = f"{MCDATA[B]},{linux}"
+    # The GMK of the preconfigured group, held by the three clients from the start.
+    gmk = lab.wait("alice holds the GMK of the preconfigured group", lambda: keys(A).get(key_group), timeout=40)
+    lab.wait("bob and client-c hold it", lambda: keys(B).get(key_group) == gmk
+             and (ref().get("mcdata_adhoc_key_ids") or {}).get(key_group) == gmk, timeout=40)
+    group_gmk = lab.cmd(A, "keys")["group_keys"].get(GROUP)
+    lab.check("the three clients hold the GMK of the preconfigured group, another key than the prearranged group's",
+              gmk >> 28 == 0 and gmk != group_gmk, gmk=gmk, group_gmk=group_gmk)
+    failures = {c: lab.cmd(c, "keys")["mcdata_protection"]["failures"] for c in (A, B)}
+    ref_failures = (ref().get("mcdata_protection") or {}).get("failures", 0)
+
+    # The ad hoc group determination (clause 24.2.7.2).
+    d = lab.cmd(A, "mcdata-adhoc-determine", who)
+    lab.check("alice's determination is answered 200 with an ad hoc group and the preconfigured group",
+              d["status"] == 200 and (d["group"] or "").startswith("sip:adhoc-") and d["preconfigured_group"] == key_group, determined=d)
+    determined = d["group"]
+    lab.check("alice keeps the preconfigured group of the ad hoc group", lab.status(A)["mcdata_adhoc_security"].get(determined) == key_group)
+
+    # An ad hoc group SDS to the determined group (clause 9.2.2.2.1 step 3A).
+    text = f"adhoc determined {stamp}"
+    sent = lab.cmd(A, "sds-adhoc", f"group={determined}", text)
+    lab.check("alice's SDS to the ad hoc group is protected with the GMK of the preconfigured group",
+              sent["status"] in (200, 202) and sent["dppk_id"] == gmk and sent["key_group"] == key_group and sent["group"] == determined, sent=sent)
+    got = inbox(lab, B, text)
+    lab.check("bob (Android) is told the preconfigured group and decrypts with its GMK",
+              got["protected"] and got.get("dppk_id") == gmk and got.get("key_group") == key_group and got.get("group") == determined,
+              got={k: got.get(k) for k in ("protected", "dppk_id", "key_group", "group")})
+    got = ref_inbox(text)
+    lab.check("client-c (Linux) is told the preconfigured group and decrypts with its GMK",
+              got.get("protected") and got.get("dppk_id") == gmk and got.get("key_group") == key_group and got.get("group") == determined,
+              got={k: got.get(k) for k in ("protected", "dppk_id", "key_group", "group")})
+
+    # The replies of the participants, with the preconfigured group they were told.
+    text = f"adhoc reply {stamp}"
+    reply = lab.cmd(B, "sds-adhoc", f"group={determined}", text)
+    lab.check("bob's reply to the ad hoc group is under the same GMK", reply["dppk_id"] == gmk and reply["key_group"] == key_group, reply=reply)
+    lab.check("alice decrypts bob's reply", inbox(lab, A, text).get("dppk_id") == gmk)
+    lab.check("client-c (Linux) decrypts bob's reply", ref_inbox(text).get("dppk_id") == gmk)
+    # (The fixture lets client-c take part in ad hoc groups but not start a communication on one, warning 238: the
+    # Linux client sends on the ad hoc group in the SDS session below.)
+
+    # An ad hoc group SDS to users: the determination first, then the SDS to the determined group.
+    text = f"adhoc list {stamp}"
+    listed = lab.cmd(A, "sds-adhoc", who, text)
+    lab.check("alice's SDS to users went to a new determined ad hoc group, protected",
+              (listed["group"] or "").startswith("sip:adhoc-") and listed["group"] != determined and listed["dppk_id"] == gmk, sent=listed)
+    lab.check("bob decrypts it", inbox(lab, B, text).get("dppk_id") == gmk)
+    lab.check("client-c (Linux) decrypts it", ref_inbox(text).get("dppk_id") == gmk)
+
+    # A standalone SDS over the media plane (clause 24.2.2.1.1 step 5).
+    text = f"adhoc media {stamp} " + "x" * 1100
+    lab.cmd(A, "sds-media", f"adhoc={who}", text, timeout=60)
+    out = lab.wait("alice's ad hoc media SDS", lambda: next((x for x in reversed(lab.status(A)["media"]) if x["kind"] == "sds" and x["adhoc"]), None))
+    lab.check("alice's standalone SDS over the media plane is delivered under the GMK of the group the 200 (OK) names",
+              out.get("state") == "delivered" and (out.get("group") or "").startswith("sip:adhoc-") and out.get("key_group") == key_group
+              and out.get("dppk_id") == gmk, communication={k: out.get(k) for k in ("state", "group", "key_group", "dppk_id", "error")})
+    got = inbox(lab, B, text)
+    lab.check("bob decrypts it from the media plane", got.get("plane") == "media" and got.get("dppk_id") == gmk and got.get("key_group") == key_group
+              and got.get("group") == out.get("group"), got={k: got.get(k) for k in ("plane", "dppk_id", "key_group", "group")})
+    got = ref_inbox(text, "mcdata_media_received")
+    lab.check("client-c (Linux) decrypts the MSRP payload", got.get("protected") and got.get("dppk_id") == gmk and got.get("key_group") == key_group,
+              got={k: got.get(k) for k in ("protected", "dppk_id", "key_group")})
+
+    # An ad hoc group SDS session (step 7): every participant sends under the GMK of the preconfigured group.
+    lab.wait("client-c (Linux) is idle on the media plane", lambda: not ref().get("mcdata_media_session"), timeout=30)
+    s = lab.cmd(A, "sds-session", f"adhoc={who}", timeout=40)
+    lab.check("alice's ad hoc SDS session is open, keyed with the preconfigured group",
+              s["state"] == "open" and s["adhoc"] and s.get("key_group") == key_group and s.get("dppk_id") == gmk, session=s)
+    leg = lab.wait("bob joins", lambda: next((x for x in lab.status(B)["media"] if x["kind"] == "session" and x["state"] == "open" and x["adhoc"]), None), timeout=15)
+    lab.check("bob's leg is keyed with the group the invitation names", leg.get("key_group") == key_group and leg.get("dppk_id") == gmk,
+              leg={k: leg.get(k) for k in ("key_group", "dppk_id")})
+    lab.wait("client-c (Linux) joins", lambda: ref().get("mcdata_media_session"), timeout=15)
+    text = f"adhoc session {stamp}"
+    lab.cmd(A, "sds-session", "send", text)
+    got = inbox(lab, B, text)
+    lab.check("bob decrypts alice's session message", got.get("plane") == "session" and got.get("dppk_id") == gmk, got={k: got.get(k) for k in ("plane", "dppk_id")})
+    lab.check("client-c (Linux) decrypts alice's session message", ref_inbox(text, "mcdata_media_received").get("dppk_id") == gmk)
+    text = f"adhoc-session-linux-{stamp}"
+    ref_command(f"sds-session send {text}")
+    for c in (A, B):
+        got = inbox(lab, c, text)
+        lab.check(f"{c} decrypts the Linux client's session message", got.get("plane") == "session" and got.get("dppk_id") == gmk
+                  and got.get("sender") == linux, got={k: got.get(k) for k in ("plane", "dppk_id", "sender")})
+    text = f"adhoc session bob {stamp}"
+    lab.cmd(B, "sds-session", "send", text)
+    lab.check("alice decrypts bob's session message", inbox(lab, A, text).get("dppk_id") == gmk)
+    lab.check("client-c (Linux) decrypts bob's session message", ref_inbox(text, "mcdata_media_received").get("dppk_id") == gmk)
+    lab.cmd(A, "sds-session", "close", "all")
+    lab.wait("client-c (Linux) leaves the session", lambda: not ref().get("mcdata_media_session"), timeout=30)
+
+    # A file over the media plane (step 6): a series of Protected Payload messages under the same GMK.
+    contents = (f"adhoc file {stamp} ".encode() * 80)[:900]
+    local = pathlib.Path(tempfile.gettempdir()) / f"b8-adhoc-{stamp}.bin"
+    local.write_bytes(contents)
+    remote = f"/data/local/tmp/{local.name}"
+    lab.devices[A].adb("push", str(local), remote)
+    lab.devices[A].adb("shell", "chmod", "644", remote)
+    f = lab.cmd(A, "fd-media", f"adhoc={who}", remote, "name=adhoc-protected.bin", "mandatory", timeout=60)
+    lab.check("alice's ad hoc group file is sent as a protected series under the GMK of the preconfigured group",
+              f.get("state") == "delivered" and f.get("key_group") == key_group and f.get("dppk_id") == gmk and (f.get("transferred_size") or 0) > 900,
+              file={k: f.get(k) for k in ("state", "key_group", "dppk_id", "size", "transferred_size", "error")})
+    got = lab.wait("bob receives the file", lambda: next((x for x in lab.status(B)["media"] if x["kind"] == "fd"
+                   and x["file"] == "adhoc-protected.bin" and x["state"] in ("received", "corrupt", "undecryptable")), None), timeout=30)
+    digest = hashlib.sha256(contents).hexdigest()
+    lab.check("bob decrypts the file and keeps the original", got.get("state") == "received" and got.get("size") == 900 and got.get("sha256") == digest
+              and got.get("key_group") == key_group, got={k: got.get(k) for k in ("state", "size", "sha256", "key_group")})
+    got = lab.wait("client-c (Linux) receives the file", lambda: next((x for x in ref().get("mcdata_media_files") or []
+                   if x.get("plain_sha256") == digest and x.get("state") == "received"), None), timeout=40)
+    lab.check("client-c (Linux) decrypts the file and stores the original", bool(got.get("protected")), file=got)
+    lab.check("no payload of the ad hoc groups failed to open",
+              all(lab.cmd(c, "keys")["mcdata_protection"]["failures"] == failures[c] for c in (A, B))
+              and (ref().get("mcdata_protection") or {}).get("failures", 0) == ref_failures)
+
+
 SCENARIOS = {"S80": s80_ip_connectivity, "S81": s81_enhanced_status, "S82": s82_message_store, "S83": s83_protected_msrp,
-             "S84": s84_adhoc_and_alias_media}
+             "S84": s84_adhoc_and_alias_media, "S94": s94_adhoc_end_to_end_security}

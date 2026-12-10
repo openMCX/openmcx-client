@@ -56,7 +56,8 @@ internal object FdMedia {
         c.messageId = signalling.messageId
         c.fileName = name; c.fileSize = contents.size.toLong(); c.sha256 = FdService.sha256Bytes(contents)
         c.transferredSize = transferred.size.toLong(); c.transferredSha256 = sha
-        val info = s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent)
+        // TS 24.282 §24.2.2.1.1 step 6 e) ii) C): <end-to-end-security> "true" for a protected ad hoc group file.
+        val info = s.secured(c, s.requestInfo(if (group) "group-fd" else "one-to-one-fd", target, group, emergency, imminent))
         val parts = s.targetParts(target, group, info, local)
         parts += Part(McdataService.SIGNALLING, signalling.encode(mediaPlane = true))
         s.event("communication ${c.id}: file $name (${transferred.size} octets) to $target over the media plane")
@@ -148,9 +149,11 @@ internal object FdMedia {
         if (body.size.toLong() != offer.metadata.size || (offer.metadata.sha256 != null && offer.metadata.sha256 != sha)) {
             s.fail(c, "file ${offer.metadata.name}: ${body.size} octets, hash $sha, not as offered", "corrupt"); return
         }
-        // An ad hoc group has no group key: its files come in the clear (as they are sent, McdataMediaService.protect).
-        val contents = s.peer.protection?.takeIf { it.protectsPayload && !c.adhoc }?.let { p ->
-            try { p.openFile(body, c.peer, c.group) } catch (e: Exception) {
+        // TS 24.282 §24.2.2.1.2 step 6: a file on an ad hoc group is under the GMK of the preconfigured group the
+        // invitation named; one on an ad hoc group without a preconfigured group comes in the clear (as it is sent,
+        // McdataMediaService.protect). A file in the clear on a protected ad hoc group does not open: it is not kept.
+        val contents = s.peer.protection?.takeIf { it.protectsPayload && (!c.adhoc || c.keyGroup != null) }?.let { p ->
+            try { p.openFile(body, c.peer, c.group, c.keyGroup.takeIf { c.adhoc } ?: c.group) } catch (e: Exception) {
                 p.failures.incrementAndGet()
                 s.fail(c, "file undecryptable: ${e.message}", "undecryptable"); return
             }

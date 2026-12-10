@@ -259,6 +259,45 @@ class SignallingProtectionTest {
         assertArrayEquals(signallingMessage, opened[1].content)
     }
 
+    /**
+     * TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+     * replaced still opens the server's signatures, MCData signalling (SIP and MSRP) and XML that name it, while the
+     * client accepts it and within its Expiry time (annex E.6.10); what is sent is under the new CSK.
+     */
+    @Test fun replacedMcdataCskOpensReceivedSignallingAndXml() {
+        documents["mcdata"] = true to true
+        val replaced = mutableMapOf<McService, KeyMessage>()
+        val renewing = SignallingProtection(config, { documents[it] }, { csks[it] }, { it in held }, { now }, { replaced[it] })
+        val old = csk(0x20000003, expiry = now + 30)
+        csks[McService.MCDATA] = old
+        held += McService.MCDATA
+        val info = Part(McdataInfo.CONTENT_TYPE, McdataInfo(requestType = "group-sds", requestUri = "sip:g@mcx.test", clientId = "urn:uuid:1").encode().toByteArray())
+        val clear = listOf(info, Part(SignallingProtection.SIGNALLING, signallingMessage))
+        // Protected under the old CSK, as the server's requests before it held the new one.
+        val parts = renewing.outgoing(SipTransmission(sdsRequest, null), clear)
+        val new = csk(0x20000007)
+        csks[McService.MCDATA] = new
+        replaced[McService.MCDATA] = old
+        val opened = renewing.incoming(SipTransmission(fromServer, null), parts)
+        assertEquals(2, opened.size)
+        assertTrue(opened[0].text.contains("sip:g@mcx.test"))
+        assertArrayEquals(signallingMessage, opened[1].content)
+        val sealed = parts.filter { it.mediaType == SignallingProtection.SIGNALLING }
+        assertArrayEquals(signallingMessage, renewing.openMsrp(sealed).single().content)
+        // Sent under the new CSK only.
+        val sent = renewing.outgoing(SipTransmission(sdsRequest, null), clear)
+        assertEquals(new.csbId, Mikey.payloadKeyId(sent.first { it.mediaType == SignallingProtection.SIGNALLING }.content))
+        assertEquals(new.csbId, XmlProtection.keyId(sent[0].text))
+        // Past its Expiry time, or once the client no longer accepts it: refused.
+        now += 30
+        assertThrows(KeyError::class.java) { renewing.incoming(SipTransmission(fromServer, null), parts) }
+        assertThrows(KeyError::class.java) { renewing.openMsrp(sealed) }
+        now -= 30
+        replaced.clear()
+        assertThrows(KeyError::class.java) { renewing.incoming(SipTransmission(fromServer, null), parts) }
+        assertThrows(KeyError::class.java) { renewing.openMsrp(sealed) }
+    }
+
     // Through the user agent.
 
     private fun withUa(test: suspend (UserAgent, FakeSipCore) -> Unit) = runBlocking {
