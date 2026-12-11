@@ -39,12 +39,12 @@ data class CommunicationRelease(val type: ReleaseType, val remainingDataQuery: B
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val octet = r.u8()
-                if (!seen.add(octet shr 4)) throw McdataCodecError("duplicate COMMUNICATION RELEASE IE")
                 when (octet shr 4) {
                     DATA_QUERY -> { if (octet and 15 != 1) throw McdataCodecError("reserved data query type"); query = true }
                     EXTENSION_RESPONSE -> extension = when (octet and 15) { 1 -> true; 2 -> false; else -> throw McdataCodecError("reserved extension response type") }
-                    else -> throw McdataCodecError("unknown COMMUNICATION RELEASE IE")
+                    else -> { r.skipUnknown(octet); continue }
                 }
+                if (!seen.add(octet shr 4)) throw McdataCodecError("duplicate COMMUNICATION RELEASE IE")
             }
             return CommunicationRelease(type, query, extension)
         }

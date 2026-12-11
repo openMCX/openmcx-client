@@ -108,6 +108,13 @@ target_link_libraries(test_floor_ssrc PRIVATE mcx_core)
 add_test(NAME floor_ssrc COMMAND test_floor_ssrc)
 set_tests_properties(floor_ssrc PROPERTIES SKIP_RETURN_CODE 77)
 
+# Group media SRTP across a GMK re-key in a call (TS 33.180 clauses 5.7.1 and 7.4.2): received packets opened under
+# the GMK their MKI names, under openmcs-server's ProtectedCall.
+add_executable(test_group_rekey tests/test_group_rekey.cpp)
+target_compile_options(test_group_rekey PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_group_rekey PRIVATE mcx_core)
+add_test(NAME group_rekey COMMAND test_group_rekey)
+
 # The gate of required XML protection (src/client/core/xml_gate.hpp): no message under it without the service's CSK.
 add_executable(test_xml_gate tests/test_xml_gate.cpp)
 target_include_directories(test_xml_gate PRIVATE src/client/core)
@@ -217,6 +224,14 @@ target_compile_options(test_mcdata_24282 PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_mcdata_24282 PRIVATE mcx_client_under_test mcx_sip_without_engine
     mcx_client_under_test Threads::Threads)
 add_test(NAME mcdata_24282 COMMAND test_mcdata_24282)
+# TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1 2.b, 7.1.2.1 2)b) and 12.1 with RFC 6135, RFC 4145 and RFC 4975
+# sections 5.4, 7.3 and 14: the MCData client as the passive MSRP endpoint (on demand, the pre-established session,
+# msrps as the TLS server).
+add_executable(test_mcdata_msrp_passive tests/test_mcdata_msrp_passive.cpp)
+target_compile_options(test_mcdata_msrp_passive PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_mcdata_msrp_passive PRIVATE mcx_client_under_test mcx_sip_without_engine
+    mcx_client_under_test Threads::Threads)
+add_test(NAME mcdata_msrp_passive COMMAND test_mcdata_msrp_passive)
 # TS 24.282 / TS 24.582 (MCData): the client's state machines (annex G), conversation threads, timers and stored data,
 # and the faults of TS 24.282 step 6 package 1.
 add_executable(test_mcdata_states tests/test_mcdata_states.cpp)

@@ -40,7 +40,7 @@ import kotlin.math.abs
  * surface, and received H.264 is decoded (MediaCodec) onto the call screen's surface, or onto
  * an off-screen one while no screen is shown. Constrained Baseline, level 3.1, as offered.
  */
-class AndroidVideo(private val context: Context) : VideoDevices {
+class AndroidVideo(private val context: Context, private val testPattern: Boolean = false) : VideoDevices {
     /** The local preview while the camera runs; set by the call screen (the camera picks it up when it appears). */
     @Volatile var previewSurface: Surface? = null
         set(value) { field = value; captures.forEach { it.retarget() } }
@@ -79,7 +79,17 @@ class AndroidVideo(private val context: Context) : VideoDevices {
     @Volatile var lastError: String? = null
     private val renderers = java.util.concurrent.CopyOnWriteArrayList<Renderer>()
 
-    override fun capture(format: VideoFormat, output: (EncodedPicture) -> Unit): VideoCapture = Capture(format, output).also { captures += it }
+    /**
+     * The camera's pictures, encoded. A debug build on a device without a camera (the lab's redroid containers) sends a
+     * test pattern instead, as the Linux reference client does, so that a transmission carries video there too; a
+     * release build without a camera fails here (the call then sends its audio alone).
+     */
+    override fun capture(format: VideoFormat, output: (EncodedPicture) -> Unit): VideoCapture =
+        if (testPattern && noCamera()) PatternCapture(format, output)
+        else Capture(format, output).also { captures += it }
+
+    private fun noCamera(): Boolean =
+        runCatching { context.getSystemService(CameraManager::class.java).cameraIdList.isEmpty() }.getOrDefault(true)
     override fun renderer(): VideoRenderer = Renderer().also { renderers += it }
 
     private fun fail(what: String, e: Throwable) { lastError = "$what: ${e.message}"; Log.e(TAG, what, e) }
@@ -237,6 +247,105 @@ class AndroidVideo(private val context: Context) : VideoDevices {
             runCatching { encoder.release() }
             input.release()
             thread.quitSafely()
+        }
+    }
+
+    /**
+     * A test pattern in place of the camera (a debug build on a device without one): a grey ramp that moves one step a
+     * picture, fed to the H.264 encoder as YUV 4:2:0 buffers at the format's frame rate; the encoded pictures go out
+     * as the camera's would (parameter sets in-band before every IDR).
+     */
+    private inner class PatternCapture(private val format: VideoFormat, private val output: (EncodedPicture) -> Unit) : VideoCapture {
+        @Volatile private var running = true
+        private val encoder: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        @Volatile private var parameterSets: List<ByteArray> = emptyList()
+        private val feed: Thread
+        private val drain: Thread
+
+        init {
+            val mediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, format.width, format.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                setInteger(MediaFormat.KEY_BIT_RATE, format.bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, format.frameRate)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+            }
+            try {
+                encoder.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                encoder.start()
+            } catch (e: Exception) {
+                runCatching { encoder.release() }
+                throw e
+            }
+            sending = "${format.width}x${format.height}, test pattern (no camera)"
+            feed = thread(name = "mcvideo-pattern") { feed() }
+            drain = thread(name = "mcvideo-encoder") { drain() }
+            Log.i(TAG, "no camera: sending a ${format.width}x${format.height} test pattern")
+        }
+
+        private fun feed() {
+            val start = System.nanoTime()
+            val interval = 1_000_000_000L / format.frameRate.coerceAtLeast(1)
+            var n = 0L
+            while (running) {
+                val index = try { encoder.dequeueInputBuffer(10_000) } catch (e: IllegalStateException) { break }
+                if (index < 0) continue
+                val ptsUs = (System.nanoTime() - start) / 1000
+                val image = runCatching { encoder.getInputImage(index) }.getOrNull()
+                if (image != null) {
+                    val y = image.planes[0]
+                    val buf = y.buffer
+                    for (row in 0 until image.height) for (col in 0 until image.width)
+                        buf.put(row * y.rowStride + col * y.pixelStride, (((col + row + n * 4) and 0xff)).toByte())
+                    for (p in 1..2) {
+                        val plane = image.planes[p]
+                        for (row in 0 until image.height / 2) for (col in 0 until image.width / 2)
+                            plane.buffer.put(row * plane.rowStride + col * plane.pixelStride, 128.toByte())
+                    }
+                }
+                // The picture's bytes, within what the codec's buffer holds (asked for once the image is written).
+                val size = (format.width * format.height * 3 / 2).let { full ->
+                    minOf(full, runCatching { encoder.getInputBuffer(index)?.capacity() }.getOrNull() ?: full) }
+                runCatching { encoder.queueInputBuffer(index, 0, size, ptsUs, 0) }.onFailure { fail("pattern", it); return }
+                n++
+                val due = start + n * interval
+                val wait = due - System.nanoTime()
+                if (wait > 0) Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
+            }
+        }
+
+        private fun drain() {
+            val info = MediaCodec.BufferInfo()
+            while (running) {
+                val index = try { encoder.dequeueOutputBuffer(info, 10_000) } catch (e: IllegalStateException) { break }
+                if (index < 0) continue
+                val buffer = encoder.getOutputBuffer(index)
+                if (buffer != null && info.size > 0) {
+                    val bytes = ByteArray(info.size).also { buffer.position(info.offset); buffer.get(it) }
+                    val nals = H264Rtp.splitAnnexB(bytes)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) parameterSets = nals
+                    else {
+                        val picture = if (H264Rtp.isKeyFrame(nals) && nals.none { H264Rtp.nalType(it) == 7 }) parameterSets + nals else nals
+                        runCatching { output(EncodedPicture(picture, info.presentationTimeUs)) }.onFailure { fail("send", it) }
+                    }
+                }
+                runCatching { encoder.releaseOutputBuffer(index, false) }
+            }
+        }
+
+        override fun requestKeyFrame() {
+            runCatching { encoder.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        }
+
+        override fun close() {
+            if (!running) return
+            running = false
+            feed.join(500)
+            drain.join(500)
+            runCatching { encoder.stop() }
+            runCatching { encoder.release() }
         }
     }
 

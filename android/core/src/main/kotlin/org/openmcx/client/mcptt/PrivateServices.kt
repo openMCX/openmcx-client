@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import org.openmcx.client.body.Affiliation
 import org.openmcx.client.body.McService
 import org.openmcx.client.body.Multipart
 import org.openmcx.client.body.Part
@@ -192,6 +191,14 @@ object PrivateServiceRules {
     }
 
     /** The outcome a response reports, if any. */
+    /**
+     * §11.1.8.2.2, §11.1.7.2.2, §11.1.9.2.2 with §11.1.1.3.2 4), 6) and §6.3.2.6 1) c) i) D): a forwarding request whose
+     * <forwarded-by-mcptt-id> is the user called for a pending request ([pendingTarget]) says that call was forwarded,
+     * which is its success: that user, else null.
+     */
+    fun forwardedFollowUp(pendingTarget: String?, forwardedBy: String?): String? =
+        pendingTarget?.takeIf { it == forwardedBy }
+
     /** The outcome a response reports, if any (§10.1.4.2.1: a group selection change's <selected-group-change-outcome>). */
     fun outcomeOf(info: McpttInfo): String? = info.service["remotely-initiated-call-outcome"] ?: info.service["transfer-call-outcome"]
         ?: info.service["forwarding-call-outcome"] ?: info.service["selected-group-change-outcome"]
@@ -281,6 +288,11 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
     private val forwardingWaitIds = java.util.concurrent.atomic.AtomicInteger()
     /** The <forwarded-by-mcptt-id> of a forwarding request that came before the 480 of its call (no wait then). */
     @Volatile private var forwardingRequestBy: String? = null
+
+    /** The call placed for a remote, transfer or forwarding request whose outcome is awaited: its target and request. */
+    @Volatile private var pendingFollowUp: Pair<String, ServiceCall>? = null
+    private val selection = GroupSelection(client, McService.MCPTT,
+        known = { client.wantedGroups(McService.MCPTT) + client.profile?.groups.orEmpty() }, inCall = { calls.active != null })
     private val _state = MutableStateFlow(PrivateServicesState(selectedGroup = config.groups.firstOrNull()))
     val state: StateFlow<PrivateServicesState> = _state
     /** Told of a request received with <notify-remote-user> "true", and of the outcomes of this user's requests. */
@@ -537,13 +549,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
      * the target's response ([PrivateServicesState.outcomes]).
      */
     suspend fun changeSelectedGroup(target: String, group: String): ProcedureResult {
-        client.profile?.let { profile ->
-            if (!PrivateServiceRules.selectionAuthorised(profile.remoteSelectionTargets, target))
-                throw CallError("not authorised to change the selected group of $target")
-        }
-        // Step 1A: the group's document, read now when this client has none (as a group call, §10.1.1.2.1.1).
-        if ((client.groupDocuments[group] ?: runCatching { client.refreshGroupDocument(group) }.getOrNull())?.preconfiguredUseOnly == true)
-            throw CallError("calls are not allowed on the preconfigured group $group")
+        selection.check(client.profile?.remoteSelectionTargets, target, group)
         val info = McpttInfo(requestType = PrivateServiceRules.GROUP_SELECTION, requestUri = group)
         return send(target, info, "group selection change request to").also { if (it.status !in 200..299) throw failed(it) }
     }
@@ -639,9 +645,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         event("group selection change request from $from for $group${if (affiliate) " (affiliation required)" else ""}")
         if (group == null) return
         record(ServiceRecord(PrivateServiceRules.GROUP_SELECTION, from, group), notify = false)
-        val affiliated = if (affiliate) client.affiliateForSelection(McService.MCPTT, group) else true
-        val success = affiliated && PrivateServiceRules.selectable(group, Affiliation.counts(client.status.value.mcptt.affiliations[group]),
-            client.wantedGroups(McService.MCPTT) + client.profile?.groups.orEmpty(), inCall = calls.active != null)
+        val success = selection.change(group, affiliate)
         if (success) {
             _state.update { it.copy(selectedGroup = group) }
             event("selected group $group, as $from asked")
@@ -678,6 +682,12 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
     private suspend fun placeFollowUp(type: String, from: String, info: McpttInfo) {
         val forward = type == PrivateServiceRules.FORWARD
         if (forward) {
+            // §11.1.8.2.2 (§11.1.7.2.2, §11.1.9.2.2 the same), as the Linux client: the forwarding request of the call
+            // placed for a pending request (its <forwarded-by-mcptt-id> the called user, §6.3.2.6 1) c) i) D)) comes
+            // with the 480 "175 call is forwarded" that is that call's success (§11.1.1.3.2 4), 6)); over the
+            // pre-established session it may come in place of the 480, or before it.
+            PrivateServiceRules.forwardedFollowUp(pendingFollowUp?.first, info.service["forwarded-by-mcptt-id"])
+                ?.let { pendingFollowUp?.second?.outcome?.complete(true) }
             // The wait of the user whose call this request forwards ends (every wait, a request naming none).
             val by = info.service["forwarded-by-mcptt-id"]
             if (by == null) forwardingWaits.clear() else if (forwardingWaits.remove(by) == null) forwardingRequestBy = by
@@ -700,8 +710,11 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
         val commencement = if (type == PrivateServiceRules.REMOTE_PRIVATE) PrivateServiceRules.commencement(info.service["ric-commencement-mode"])
             else Commencement.AUTOMATIC
         val success = if (calls.active != null && !extra.alongside) false else {
+            val pending = target to extra
+            pendingFollowUp = pending
             client.scope.launch { runCatching { calls.serviceCall(target, commencement, extra) }.onFailure { extra.outcome.complete(false) } }
-            withTimeoutOrNull(OUTCOME_WAIT_MS) { extra.outcome.await() } ?: false
+            (withTimeoutOrNull(OUTCOME_WAIT_MS) { extra.outcome.await() } ?: false)
+                .also { if (pendingFollowUp === pending) pendingFollowUp = null }
         }
         if (type == PrivateServiceRules.REMOTE_PRIVATE && success && target == from) return
         report(type, requester, target, success)

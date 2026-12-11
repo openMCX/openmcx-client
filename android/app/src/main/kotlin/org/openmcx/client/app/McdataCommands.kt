@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.openmcx.client.mcdata.DispositionRequest
 import org.openmcx.client.mcdata.IpconService
 import org.openmcx.client.mcdata.IpconSession
+import org.openmcx.client.mcdata.MessageIds
 import org.openmcx.client.mcdata.determineAdhoc
 import org.openmcx.client.mcdata.sendAdhoc
 
@@ -18,7 +19,7 @@ import org.openmcx.client.mcdata.sendAdhoc
  */
 internal object McdataCommands {
     val NAMES = setOf("ipcon", "ipcon-ping", "ipcon-status", "sds-status", "sds-status-values", "sds-status-received",
-        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-adhoc-determine")
+        "msgstore-ctrl", "msgstore", "sds-adhoc", "mcdata-adhoc-determine", "mcdata-gdd-subscribe", "mcdata-gdd-resubscribe", "mcdata-gdd-unsubscribe", "mcdata-gdd")
 
     suspend fun execute(cmd: String, args: List<String>): Any = when (cmd) {
         // TS 24.282 §20.2.1: ipcon <MCData ID> | ipcon fa=<functional alias> | ipcon close
@@ -57,34 +58,65 @@ internal object McdataCommands {
         }
         // TS 24.282 §21.2: msgstore <operation> ..., one message store or notification client procedure per operation
         "msgstore" -> msgstore(args)
-        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>> <text…> [--disposition d]
+        // TS 24.282 §9.2.2.2.1 step 3A: sds-adhoc <ID,ID,...|criteria=<criteria>|group=<ad hoc group>|alert[=<ad hoc group>]> <text…> [--disposition d]
         // (the media plane takes the same target as adhoc=<...> in sds-media, sds-session and fd-media; fa=<alias> there
         // names a functional alias, TS 24.282 §22)
         "sds-adhoc" -> {
             val words = args.toMutableList()
             val flag = words.indexOf("--disposition")
             val d = if (flag >= 0) disposition(words.getOrNull(flag + 1)).also { words.subList(flag, minOf(flag + 2, words.size)).clear() } else null
-            require(words.size >= 2) { "usage: sds-adhoc <ID,ID,...|criteria=..|group=..> <text>" }
+            val ids = messageIds(words)
+            require(words.size >= 2) { "usage: sds-adhoc [conversation=|reply=|app=|ext-app=] <ID,ID,...|criteria=..|group=..> <text>" }
             val sds = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
-            val sent = sds.sendAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(words[0]), words.drop(1).joinToString(" "), d)
+            val sent = sds.sendAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(words[0]), words.drop(1).joinToString(" "), d,
+                ids.conversation(), ids.inReplyTo, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("group", sent.target).put("plane", sent.plane)
-                .put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("key_group", sent.keyGroup ?: JSONObject.NULL)
+                .put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("key_group", sent.keyGroup)
         }
-        // TS 24.282 §24.2.7.2: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>> (as the reference client's)
+        // TS 24.282 §24.2.7.2: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>>: the ad hoc group determination
         "mcdata-adhoc-determine" -> {
-            require(args.size == 1) { "usage: mcdata-adhoc-determine <ID,ID,...|criteria=<criteria>>" }
             val sds = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
-            determinedJson(sds.determineAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(args[0])))
+            val d = sds.determineAdhoc(org.openmcx.client.mcdata.AdhocTarget.parse(args.single()))
+            JSONObject().put("status", d.status).put("group", d.group).put("preconfigured_group", d.preconfiguredGroup).put("criteria", d.criteria)
         }
+        // TS 24.282 §8.2.7: mcdata-gdd-subscribe <group> [fetch], mcdata-gdd-resubscribe <group>, mcdata-gdd-unsubscribe <group>,
+        // mcdata-gdd (the data of each group)
+        "mcdata-gdd-subscribe" -> JSONObject().put("status", procedures().gddSubscribe(args[0], fetch = "fetch" in args.drop(1)).status)
+        "mcdata-gdd-resubscribe" -> JSONObject().put("status", procedures().gddResubscribe(args.single()).status)
+        "mcdata-gdd-unsubscribe" -> JSONObject().put("status", procedures().gddResubscribe(args.single(), end = true).status)
+        "mcdata-gdd" -> JSONObject(procedures().state.value.groupDynamicData.mapValues { (_, g) ->
+            JSONObject().put("subscribed", g.subscribed).put("notifications", g.notifications).put("members", JSONObject(g.data?.members.orEmpty().associate {
+                it.id to JSONObject().put("clients", JSONArray(it.clients)).put("functional_aliases", JSONArray(it.functionalAliases)) })) })
         else -> throw IllegalArgumentException("unknown command $cmd")
     }
 
-    /** What an ad hoc group determination answered (TS 24.282 §24.2.7.2), as the reference client's `mcdata_adhoc_determined`. */
-    fun determinedJson(d: org.openmcx.client.mcdata.AdhocDetermination?): Any = d?.let {
-        JSONObject().put("status", it.status).put("group", it.group ?: JSONObject.NULL)
-            .put("preconfigured_group", it.preconfiguredGroup ?: JSONObject.NULL).put("criteria", it.criteria ?: JSONObject.NULL)
-    } ?: JSONObject.NULL
+    private fun procedures() = Engine.client?.dataProcedures ?: throw IllegalStateException("MCData not provisioned")
+
+    /**
+     * The options of a message or file before its target, taken off [words]: `conversation=<id>`, `reply=<message ID>` (and
+     * its conversation, TS 24.282 §6.2.2.1 3)-5), when this phone has the message), `app=<n>`, `ext-app=<id>` (7)).
+     */
+    fun messageIds(words: MutableList<String>): MessageIds {
+        var ids = MessageIds()
+        while (words.isNotEmpty()) {
+            val value = words[0].substringAfter('=', "")
+            ids = when (words[0].substringBefore('=', "")) {
+                "conversation" -> ids.copy(conversationId = java.util.UUID.fromString(value))
+                "reply" -> java.util.UUID.fromString(value).let { id -> ids.copy(inReplyTo = id, conversationId = ids.conversationId ?: conversationOf(id)) }
+                "app" -> ids.copy(applicationId = value.toInt())
+                "ext-app" -> ids.copy(extendedApplicationId = org.openmcx.client.mcdata.ExtendedApplicationId.of(value))
+                else -> return ids
+            }
+            words.removeAt(0)
+        }
+        return ids
+    }
+
+    private fun conversationOf(message: java.util.UUID): java.util.UUID? =
+        Engine.mcdata?.inbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.mcdata?.outbox?.value?.firstOrNull { it.messageId == message }?.conversationId
+            ?: Engine.fd?.record(message.toString())?.let { java.util.UUID.fromString(it.conversationId) }
 
     private fun store() = McdataExtras.store ?: throw IllegalStateException("no MCData message store is configured")
 

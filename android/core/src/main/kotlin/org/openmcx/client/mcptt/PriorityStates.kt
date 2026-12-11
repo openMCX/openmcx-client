@@ -197,15 +197,6 @@ data class PrivatePriorityStates(
     fun names(): Map<String, String> = mapOf("mepc" to mepc.text, "mepp" to mepp.text, "mpea" to mpea.text)
 }
 
-/** The acknowledged group call (TS 24.379 §6.3.3.3), the originating client's side. */
-object AcknowledgedCall {
-    /**
-     * Whether the Warning header fields of a 2xx carry the mcptt-warn-code 111, "group call proceeded without all
-     * required group members" (§6.3.3.3 1) a) ii), clause 4.4): the first word of a quoted warn-text.
-     */
-    fun proceededWithoutRequired(warnings: List<String>): Boolean = warnings.any { Regex("\"111\\b").containsMatchIn(it) }
-}
-
 /** A transition's states, and what it does to the MCPTT emergency state (G.1): true sets it, false clears it, null leaves it. */
 data class Step<S>(val states: S, val mes: Boolean? = null)
 

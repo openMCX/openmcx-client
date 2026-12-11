@@ -109,21 +109,39 @@ UNITS = [
     unit("remote-affiliation", ["mcptt", "mcvideo", "affiliation"],
          ["--mcvideo", "--priority", "--monitor-group", "--fixture-arg=--remote-affiliation"],
          ["S1", "S16", "S19", "S23", "V6"], also=["S1", "S16"]),
+    # Acknowledged group calls (TS 24.379 clause 6.3.3.3): the fixture's groups with bob as required member, alice the
+    # originator told of warning 111, the <non-acknowledged-user> list of the SIP INFO request, and warning 112.
+    unit("acknowledged", ["mcptt", "failure"], ["--fixture-arg=--acknowledged-groups"], ["S1", "S120"], also=["S1"]),
     # MCData media plane, IP connectivity, enhanced status, message store and functional aliases; S67 talks to the
-    # Linux reference client as client-d (--peer-image).
-    unit("mcdata", ["mcdata", "media-plane", "peer"], PM, ["S1", "S6"] + keys("S", (60, 67), (80, 82), 84),
+    # Linux reference client as client-d (--peer-image); S68 has the MCData server connect to the phone (its lab hook
+    # msrp-active, --mcdata-lab-hooks), S69 the same and the server's listener over TLS (msrps), S89 the server connect
+    # to the phone's pre-established session (msrp-active-pre), plain and msrps.
+    unit("mcdata", ["mcdata", "media-plane", "peer"], PM + ["--mcdata-lab-hooks"], ["S1", "S6"] + keys("S", (60, 69), (80, 82), 84, 89),
          also=["S1", "S6"]),
-    # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85).
+    # Pre-established sessions, MCData (S70-S74) and MCPTT (S75-S79, S85); MCData ad hoc group communications within the
+    # session, rejoined and on an alert's group, the MCData ad hoc alert and group dynamic data (S100-S104; S102 and S103
+    # are skipped unless the fixture grants client-a the MCData ad hoc alert, "adhoc_alert" and "adhoc_alert_cancel"); the
+    # MCPTT ad hoc call following an ad hoc group emergency alert within the session (S105); ICE completed for the MCPTT
+    # sessions on the server and the clients (S130, RFC 8445).
     # S95: the conference event package of calls over the sessions, with a functional alias (TS 24.379 §10.1.3.2); run
     # first: after S70-S74 and S78, or S79 and S85, alice's activation of incident-commander was answered 200 but no
     # NOTIFY gave it active (b8-android-mcptt runs 4 to 6; not looked into).
-    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1", "S95"] + keys("S", (70, 79), 85),
+    unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1", "S95"] + keys("S", (70, 79), 85, (100, 105), 130),
          also=["S1"]),
     # The MCPTT ones with separate participating and controlling MCPTT servers (openmcs-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
     # scenarios are homed in pre-established.
-    unit("pre-established-split", ["mcptt", "pre-established", "split"], PM + ["--fixture-arg=--split"],
+    unit("pre-established-split", ["mcptt", "pre-established", "split", "peer"], PM + ["--fixture-arg=--split"],
          ["S1"] + keys("S", (75, 79), 85), also=["S1"] + keys("S", (75, 79), 85)),
+    # ICE behind a NAT (RFC 8445): client-a on its own network behind a NAT router (androidlab.py --nat-client), its
+    # pre-established session's call working both ways on the pairs ICE selected (S131).
+    unit("nat", ["mcptt", "pre-established", "nat"], ["--pre-established", "--nat-client", "client-a"], ["S1", "S131"],
+         also=["S1"]),
+    # Protected calls over an MCPTT pre-established session: offered by Connect (S107: a group call keyed with the GMK, a
+    # private call with the caller's PCK of its PCK I_MESSAGE); originated over it, a first-to-answer call keyed by the
+    # key re-INVITE, and a private call offered by re-INVITE (S108).
+    unit("pre-established-protected", ["mcptt", "pre-established", "protected"], PM + ["--protected"], ["S1", "S107", "S108"],
+         also=["S1"]),
     # Emergency calls, first-to-answer, chat, broadcast, floor priority and the ad hoc priority states (S88).
     unit("call-types", ["mcptt", "priority"], ["--priority", "--chat", "--broadcast"],
          keys("S", 1, 16, (25, 27), 29, 88), also=["S1"]),
@@ -138,6 +156,9 @@ UNITS = [
     # signalling scenarios (V1-V4; V6, homed in remote-affiliation, as in every regression).
     unit("location", ["mcptt", "mcdata", "mcvideo", "location"], LOCATION,
          ["S1"] + keys("V", (1, 4), 6) + keys("S", 13, 14, 17, (40, 45)), also=["S1", "V6"]),
+    # MCVideo functional alias binding, remote group selection and pre-established sessions (V7-V10).
+    unit("video-services", ["mcvideo", "pre-established"], ["--mcvideo", "--priority", "--mcvideo-pre-established"],
+         ["S1"] + keys("V", (7, 10)), also=["S1"]),
     # Private call services: ambient listening, call-back, remote calls, transfer, forwarding; the out-of-call imminent
     # peril state cancel (S86: client-c must lack <allow-cancel-imminent-peril>, which --chat grants it), the
     # emergency alert of an emergency private call (S87), and the announced transfer to a user already in a call (S90)
@@ -145,21 +166,28 @@ UNITS = [
     unit("private-services", ["mcptt", "private-services"], ["--private-services", "--priority", "--pre-established"],
          keys("S", 1, (32, 39), 86, 87, 90, 91), also=["S1"]),
     # End-to-end protected MCPTT calls over pre-established sessions (TS 24.379 §10.1.1.2.2, §11.1.1.2.2; TS 24.380
-    # §8.3.3.10; TS 33.180 §7.2, §7.3): the group, Connect and private scenarios again under protection (the PCK in the
-    # REFER's entry, in the Connect and in the re-INVITE offering a call; the GMK; the session's control channel under
-    # the CSK from call to call) and the protected first-to-answer call over the session (S96, the PCK in the re-INVITE
-    # in the session; the server needs the fix of test/b8-android-mcptt, see S96).
+    # §8.3.3.10; TS 33.180 §7.2, §7.3) with XML confidentiality and integrity protection: the group, Connect and private
+    # scenarios again under protection (the PCK in the REFER's entry, in the Connect and in the re-INVITE offering a call;
+    # the GMK; the session's control channel under the CSK from call to call). The protected first-to-answer call over the
+    # session is S108 (pre-established-protected).
     unit("pre-protected", ["mcptt", "pre-established"],
          ["--protected", "--xml-protection", "--integrity-protection", "--private-services", "--pre-established"],
-         ["S1", "S75", "S76", "S77", "S96"], also=["S1", "S75", "S76", "S77"]),
+         ["S1", "S75", "S76", "S77"], also=["S1", "S75", "S76", "S77"]),
     # End-to-end protection with XML confidentiality and integrity: V5 (the KMS) and S83 (protected MSRP) need it;
-    # the clear scenarios run again under protection.
+    # the clear scenarios run again under protection; a new GMK during a group call re-keys it (S106, MCVideo V11).
     unit("protected", ["mcptt", "mcdata", "mcvideo", "protected"], PROTECTED,
-         keys("S", (1, 6), 12, 16) + keys("V", (1, 6)) + keys("S", (60, 66), 80, 81, 83, 84),
+         keys("S", (1, 6), 12, 16) + keys("V", (1, 6), 11) + keys("S", (60, 66), 80, 81, 83, 84, 106),
          also=keys("S", (1, 6), 12, 16) + keys("V", 1, 2, 3, 4, 6) + keys("S", (60, 66), 80, 81, 84)),
-    # End-to-end protected MCData ad hoc group data communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4): the
-    # fixture's --mcdata-adhoc-security gives the MCData server and every client the preconfigured group
-    # sip:adhoc-security@<domain>; the Linux reference client is client-c, a participant that may send (--peer-image).
+    # End-to-end security of MCData ad hoc group communications (TS 24.282 clause 24.1, TS 33.180 clause 8.4; the
+    # fixture's --mcdata-adhoc-security names the preconfigured group whose GMK protects them) between the phones and the
+    # Linux reference client client-d both ways, and one-to-one SDS to a functional alias protected for the user the
+    # server's 300 selects (S109); S84 again with the ad hoc groups protected.
+    unit("mcdata-adhoc-security", ["mcdata", "protected", "peer"],
+         ["--protected", "--functional-alias", "--reference-client", "client-d", "--fixture-arg=--mcdata-adhoc-security"],
+         ["S1", "S109", "S84"], also=["S1", "S84"]),
+    # The same with the Linux reference client as client-c, a participant that may send (--peer-image), and the two
+    # phones alice and bob: the ad hoc group determination (mcdata-adhoc-determine), an ad hoc group SDS and the replies,
+    # and an SDS session in which every participant sends (S94).
     unit("mcdata-adhoc-protected", ["mcdata", "peer"],
          ["--protected", "--xml-protection", "--integrity-protection", "--reference-client", "client-c",
           "--fixture-arg=--mcdata-adhoc-security"], ["S1", "S94"], also=["S1"]),
@@ -587,6 +615,7 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="list the (selected) units and their scenarios; no labs")
     parser.add_argument("--keep", action="store_true", help="keep each lab's lab/run/NAME directory (fixture, provisioning) after it is brought down")
     parser.add_argument("--out", type=Path, help="directory for the logs and the summary (default lab/run/regress-<stamp>)")
+    parser.add_argument("--prefix", default="rg", help="the start of the lab names (default rg; the run's time follows)")
     parser.add_argument("--no-rerun", action="store_true", help="do not re-run failed scenarios on a fresh lab")
     args = parser.parse_args(argv)
     problems = coverage(UNITS, scenario_keys())
@@ -611,7 +640,7 @@ def main(argv=None):
     if not (Path(args.server_tree) / "tools/prepare-prearranged-test.py").exists():
         parser.error(f"{args.server_tree} is not an openmcs-server checkout")
     stamp = datetime.datetime.now().strftime("%m%d%H%M%S")
-    prefix = f"rg{stamp}"
+    prefix = f"{args.prefix}{stamp}"
     out = (args.out or RUNS / f"regress-{stamp}").resolve()
     out.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()

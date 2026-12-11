@@ -28,7 +28,9 @@ import org.w3c.dom.Element
  * - §6.2.8.3.1.1: an emergency private call needs <allow-emergency-private-call> and the <entry> of
  *   <MCVideoPrivateRecipient> a) "UsePreConfigured" with the targeted user or b) "LocallyDetermined"; a profile without
  *   that element (minOccurs 0, the schema's single entry needs a ProSe user) leaves it to the right alone, as the Linux
- *   client; its cancellation <allow-cancel-private-emergency-call>.
+ *   client; its cancellation <allow-cancel-private-emergency-call>;
+ * - §6.2.8.3.1.3: an emergency alert to a user needs <allow-activate-emergency-alert> and the <entry> of
+ *   <PrivateEmergencyAlert> a) "UsePreConfigured" with the targeted user or b) "LocallyDetermined".
  */
 object McvideoAuthorisation {
     /** The request is not authorised: [action] is the right or target entry that refuses it. */
@@ -55,6 +57,8 @@ object McvideoAuthorisation {
             entry == McvideoProfile.EMERGENCY_PRIVATE_RECIPIENT -> found == null || found.entryInfo == "LocallyDetermined" ||
                 (found.entryInfo == "UsePreConfigured" && found.uri != null && found.uri == target)
             found == null -> false
+            entry == McvideoProfile.PRIVATE_EMERGENCY_ALERT -> found.entryInfo == "LocallyDetermined" ||
+                (found.entryInfo == "UsePreConfigured" && found.uri != null && found.uri == target)
             found.entryInfo == "DedicatedGroup" -> target != null && found.uri == target
             found.entryInfo == "UseCurrentlySelectedGroup" ->
                 entry != McvideoProfile.GROUP_EMERGENCY_ALERT || (target != null && runCatching { groupAllowsAlert(target) }.getOrDefault(false))

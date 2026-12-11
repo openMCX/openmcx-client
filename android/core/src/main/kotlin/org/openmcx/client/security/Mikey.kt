@@ -370,22 +370,25 @@ object Mikey {
 
     /**
      * TS 33.180 table 8.5.4.1-1 NOTE 2: data longer than one Protected Payload message holds (65535 octets) as a series
-     * of messages with one random Payload ID and consecutive Payload sequence numbers; at most 256 messages. The series
-     * is the data alone, as the shared core writes it: the NOTE defines no length field (the size and hash of the file
-     * selector, RFC 5547, describe the whole).
+     * of messages with one random Payload ID and consecutive Payload sequence numbers; at most 256 messages. The messages
+     * carry the data alone: the NOTE defines no length field, and the shared core (the Linux client, the servers) writes
+     * none. A series missing its last messages is found by the size and hash of the file offered (RFC 5547), which
+     * describe the series transferred.
      */
     fun sealSeries(plain: ByteArray, type: Int, dppk: ByteArray, dppkId: Long, profile: WireProfile, chunk: Int = 60000,
                    unixSeconds: Long = System.currentTimeMillis() / 1000): ByteArray {
         check(chunk in 1..(65535 - 16) && plain.size.toLong() <= chunk.toLong() * 256, "data too large for 256 protected payloads")
         val id = random.nextInt().toLong() and 0xffffffffL
+        val framed = plain.copyOf()
         val out = ByteArrayOutputStream()
         var offset = 0
         var sequence = 0
         do {
-            val length = minOf(chunk, plain.size - offset)
-            out.bytes(sealPayload(type, unixSeconds, id, sequence++, dppk, dppkId, plain.copyOfRange(offset, offset + length), profile))
+            val length = minOf(chunk, framed.size - offset)
+            out.bytes(sealPayload(type, unixSeconds, id, sequence++, dppk, dppkId, framed.copyOfRange(offset, offset + length), profile))
             offset += length
-        } while (offset < plain.size)
+        } while (offset < framed.size)
+        java.util.Arrays.fill(framed, 0)
         return out.toByteArray()
     }
 

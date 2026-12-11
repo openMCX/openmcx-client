@@ -291,7 +291,10 @@ object LocationInfo {
         triggers.firstOrNull { it.kind == Trigger.Kind.Periodic }?.let { body += el("PeriodicReport", it.amount.toString(), idAttr(it.id)) }
         triggers.firstOrNull { it.kind == Trigger.Kind.Distance }?.let { body += el("TravelledDistance", it.amount.toString(), idAttr(it.id)) }
         val events = triggers.filter { it.kind == Trigger.Kind.Signalling }
-        if (events.isNotEmpty()) body += el("${service.capitalised}SignallingEvent", events.joinToString("") { el(it.event.name, "", idAttr(it.id)) })
+        // F.3.3 3) h) V): the functional alias events are elements of <anyExt>.
+        val (aliases, others) = events.partition { it.event == Event.FunctionalAliasActivation || it.event == Event.FunctionalAliasDeactivation }
+            .toList().map { list -> list.joinToString("") { el(it.event.name, "", idAttr(it.id)) } }
+        if (events.isNotEmpty()) body += el("${service.capitalised}SignallingEvent", others + if (aliases.isEmpty()) "" else el("anyExt", aliases))
         var areas = ""
         triggers.firstOrNull { it.kind == Trigger.Kind.AnyArea }?.let { areas += el("AnyAreaChange", "", idAttr(it.id)) }
         triggers.firstOrNull { it.kind == Trigger.Kind.EnterArea }?.let { areas += el("EnterSpecificAreaType", areaXml(it.area), idAttr(it.id)) }

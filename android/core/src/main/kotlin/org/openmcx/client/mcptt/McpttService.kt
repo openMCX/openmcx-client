@@ -100,6 +100,8 @@ class Call internal constructor(
     @Volatile var callingAlias: String? = null
     @Volatile var calledAlias: String? = null
     val floorEvents: MutableList<String> = CopyOnWriteArrayList()
+    /** The last floor event for the user: not a report of received speech being rendered. */
+    val lastFloorEvent: String? get() = floorEvents.lastOrNull { !it.startsWith("rendering ") }
     /**
      * The implicit floor request of the call's initial INVITE (TS 24.380 §14.2.5): null without one, then "offered",
      * and at the 200 (OK) "accepted", "granted" (by the answer's "mc_granted", §14.2.4) or "not accepted".
@@ -129,19 +131,17 @@ class Call internal constructor(
      * named in <preconfigured-group-id>, whose GMK keys its speech (TS 33.180 §5.7, §7.3); null in the clear.
      */
     @Volatile var securityGroup: String? = null
-    /**
-     * An acknowledged group call (TS 24.379 §6.3.3.3): its 2xx had warning 111, "group call proceeded without all
-     * required group members" (step 1) a) ii)); [nonAcknowledgedUsers] the MCPTT IDs of the SIP INFO request that
-     * follows (annex F.1.3 n)), empty before it.
-     */
-    @Volatile var proceededWithoutRequired: Boolean = false
-    @Volatile var nonAcknowledgedUsers: List<String> = emptyList()
     /** An ad hoc call's listed participants (§17.2.2.1.1 step 11), candidates for the sender of its protected speech. */
     @Volatile var adhocParticipants: List<String> = emptyList()
     /** A protected incoming call's keys, opened before it is answered: its PCK (private) or GMK (group). */
     internal var keys: Pair<org.openmcx.client.security.KeyMessage?, org.openmcx.client.security.KeyMessage?> = null to null
-    /** The PCK-ID of a protected private call (TS 33.180 §7.4; a first-to-answer call's from the invitee that answered). */
-    val pckId: Long? get() = keys.first?.csbId
+    /**
+     * The CSB-ID of the PCK an offered private call is keyed with (TS 33.180 §7.2.1), or this client's first-to-answer
+     * call's, from the invitee that answered (§7.2.4), if any.
+     */
+    val offeredPckId: Long? get() = keys.first?.csbId
+    /** Why the PCK of the invitee that answered this client's protected first-to-answer call was refused ([McpttService.answerKey]). */
+    @Volatile internal var answerKeyRefusal: String? = null
     /** A first-to-answer invitee's PCK I_MESSAGE for its answer's a=key-mgmt (§11.1.1.2.1.2 step 5). */
     internal var answerKeyMgmt: String? = null
     /** An ambient listening call (§11.1.6): its type, `remote-init` or `local-init`, and our role, `listening` or `listened-to`. */
@@ -207,6 +207,14 @@ class Call internal constructor(
     @Volatile internal var conference: Dialog? = null
     /** The conference subscription is held (its 2xx in). */
     val conferenceSubscribed: Boolean get() = conference != null
+    /**
+     * An acknowledged group call (TS 24.379 §6.3.3.3, [AcknowledgedCall]): "proceeded-without-required" (2xx with
+     * warning 111) or "abandoned" (warning 112), null otherwise; the <non-acknowledged-user> list of the SIP INFO; the
+     * in-dialog SIP MESSAGE notices received.
+     */
+    @Volatile var acknowledgement: String? = null
+    @Volatile var nonAcknowledgedUsers: List<String> = emptyList()
+    @Volatile var acknowledgementNotices: Int = 0
 }
 
 /**
@@ -344,24 +352,34 @@ class McpttService(
     val groupKeyIds: Map<String, Long> get() = groupKeys.ids
 
     // TS 33.180 clause 8.4: the GMK of a group also protects MCData payloads for its MC group IDs (as the Linux client).
-    init {
-        client.mcpttGroupKeys = groupKeys
-        // TS 24.282 clause 24.1: the preconfigured group an MCData ad hoc group was given, when its GMK is not held: the
-        // GKTP subscription is made then (as for the group an ad hoc call names, obtainGroupKey).
-        if (client.config.security?.protectMedia == true)
-            client.mcdataProtection?.obtainGroupKey = { group -> withContext(NonCancellable) { obtainGroupKey(group) } }
-    }
+    init { client.mcpttGroupKeys = groupKeys; client.mcpttGroupKeyFetch = { group -> adhocGroupKey(group) } }
     private val keySubscriptions = GroupKeySubscriptions()
+
+    /** The group whose GMK keys a call on [group] (TS 24.380 §13.3.3, TS 33.180 §7.3.11, §7.3.12). */
+    internal fun callKeyGroupOf(group: String): String = regroups.callKeyGroupOf(group) { groupKeys.active(it) != null }
+
+    private fun keyedWith(group: String, keyGroup: String) =
+        if (regroups.keyGroupOf(group) == keyGroup) "regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup"
+        else "group $group keyed with the GMK %08x of the temporary group $keyGroup it is in"
+
+    // TS 24.380 §13.3.3 2. A): the GMK of a temporary group formed from a group of this client (its document's
+    // <on-network-regrouped>) is subscribed to as the document shows it; at the authorisation by subscribeGroupKeys.
+    init {
+        client.groupDocumentRead = { document ->
+            if (protectedMedia && document.regroupedInto.isNotEmpty() && client.status.value.mcptt.authorised)
+                scope.launch { withContext(NonCancellable) { document.regroupedInto.forEach { obtainGroupKey(it) } } }
+        }
+    }
     private var keyRefresh: Job? = null
 
     private suspend fun subscribeGroupKeys() {
         val token = client.tokens?.accessToken ?: return
         val gms = config.gmsSubscriptionPsi ?: run { event("group key subscription: no GMS-URI configured"); return }
         // §17.1: the preconfigured groups of ad hoc calls too, so that their GMKs are held when a call names one.
-        // TS 24.282 clause 24.1 (TS 33.180 clause 8.4): and those of MCData ad hoc group data communications, when MCData
-        // payloads are protected (`mcdata.adhoc_security_groups`, as the Linux client's update_key_subscriptions).
-        val mcdataGroups = client.config.mcdata?.takeIf { it.protectPayload }?.adhocSecurityGroups ?: emptyList()
-        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups + mcdataGroups)) subscribeGroupKey(gms, group, token)
+        // TS 24.282 §24.1: and those of MCData ad hoc groups, whose payloads they protect (`mcdata.adhoc_security_groups`).
+        val mcdataAdhoc = client.config.mcdata?.takeIf { it.protectPayload }?.adhocSecurityGroups.orEmpty()
+        for (group in AdhocSecurity.keyGroups(config.groups, config.adhocSecurityGroups + mcdataAdhoc)) subscribeGroupKey(gms, group, token)
+        config.groups.flatMap { client.groupDocuments[it]?.regroupedInto.orEmpty() }.distinct().forEach { obtainGroupKey(it) }
     }
 
     /**
@@ -468,8 +486,28 @@ class McpttService(
             val key = keys.openGroupMessage(gms, group, KmsDocuments.parseGktpXcapDiff(String(request.body), group, root))
             groupKeys.add(group, key)
             event("group key for $group: GMK %08x".format(key.csbId) + (if (groupKeys.active(group)?.csbId != key.csbId) ", not active yet" else ""))
+            rekeyCalls(group, key)
         } catch (e: Exception) {
             event("group key for $group refused: ${e.message}")
+        }
+    }
+
+    /**
+     * A new GMK of [group] received during calls keyed with it (TS 33.180 §5.7.1, §5.7.2; TS 24.380 §13.3.3 1. A), 2. A)):
+     * each such call (a group call on [group], or one whose speech [group]'s GMK keys: a regroup, a constituent of a
+     * temporary group, an ad hoc call's preconfigured group) holds it too, sends under it from its Activation time and
+     * opens media under it at once ([CallProtection.Group.addGroupKey]), as the Linux client's group_key_notify.
+     */
+    internal fun rekeyCalls(group: String, key: KeyMessage) {
+        for (call in _calls.value) {
+            if (call.state == "released") continue
+            val keys = call.media?.protection as? CallProtection.Group ?: continue
+            if ((call.securityGroup ?: call.groupId) != group) continue
+            try {
+                if (keys.addGroupKey(key)) event("call ${call.id}: re-keyed with the GMK %08x of $group".format(key.csbId))
+            } catch (e: Exception) {
+                event("call ${call.id}: GMK %08x of $group not taken: ${e.message}".format(key.csbId))
+            }
         }
     }
 
@@ -494,15 +532,164 @@ class McpttService(
     }
 
     internal val protectedMedia get() = client.config.security?.protectMedia == true
-    private val protectedFloor get() = client.config.security?.protectFloor == true
+    internal val protectedFloor get() = client.config.security?.protectFloor == true
+
+    /** The packet keys of a call whose speech is in the clear: floor control under the CSK when it is protected. */
+    /** TS 24.379 §4.4.2 warning 136 (format with the host). */
+    private val MIKEY_FAILED = "399 %s \"136 authentication of the MIKEY-SAKE I_MESSAGE failed\""
+
+    internal fun clearSpeech(call: Call): CallProtection? = protection(null, localInitiator = false, gmk = null, call = call)
+
+    /** The packet keys of a call offered to this client (its [Call.keys]: the caller's PCK, or the group's GMK). */
+    internal fun offeredProtection(call: Call): CallProtection? =
+        protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call)
+
+    /** The keys of a call offered to this client ([offerKeys]): its PCK and GMK, or a 488 with its Warning. */
+    internal sealed class OfferKeys {
+        class Keyed(val pck: KeyMessage?, val gmk: KeyMessage?) : OfferKeys()
+        class Refused(val warning: String?, val why: String) : OfferKeys()
+    }
+
+    /**
+     * The end-to-end keys of a call offered by an INVITE, or by a re-INVITE in the pre-established session (TS 24.379
+     * §10.1.1.2.2.2, §11.1.1.2.2.2, §17.2.2.2.2 read with the INVITE procedures they name): nothing for clear media; for
+     * protected media (TS 33.180 §7.3, §7.4) the group's GMK, the GMK of an ad hoc call's preconfigured group
+     * (§17.2.2.1.2 step 7), the caller's PCK authenticated as from the calling MCPTT ID (§11.1.1.2.1.2 step 4: else
+     * warning 136) or, for a first-to-answer invitee, a new PCK for the caller (step 5). Sets [Call.securityGroup] and
+     * [Call.answerKeyMgmt] as it goes.
+     */
+    internal suspend fun offerKeys(call: Call, type: CallType, info: McpttInfo, remote: RemoteMedia, firstToAnswer: Boolean): OfferKeys {
+        var pck: KeyMessage? = null
+        var gmk: KeyMessage? = null
+        if (remote.protected) {
+            val group = call.groupId
+            if (type == CallType.PREARRANGED && group != null) {
+                // TS 33.180 7.3.4, 7.3.5: a broadcast hierarchy call (reaching this user through <associated-group-id>)
+                // is keyed with the broadcast group's own GMK, subscribed to now when not held (as the Linux client);
+                // 7.3.11, 7.3.12: a call on a regroup with its preconfigured group's GMK, the regroup's own never.
+                // TS 24.380 §13.3.3 2. A): a call on a constituent of a temporary group with the temporary group's GMK, once held.
+                val keyGroup = callKeyGroupOf(group)
+                gmk = runCatching {
+                    if (keyGroup != group || (call.broadcast && info.associatedGroupId != null)) adhocGroupKey(keyGroup) else awaitGroupKey(group)
+                }.getOrNull()
+                if (gmk == null) return OfferKeys.Refused(null, "protected call on $group without the group key of $keyGroup")
+                if (keyGroup != group) {
+                    call.securityGroup = keyGroup
+                    event("call ${call.id}: ${keyedWith(group, keyGroup)}".format(gmk.csbId))
+                }
+            } else if (type == CallType.ADHOC) {
+                // §17.2.2.1.2 step 7: the GMK of the preconfigured group named in <preconfigured-group-id> (TS 33.180
+                // §5.7); a protected ad hoc call without it cannot be keyed (488, as the Linux client).
+                when (val keying = AdhocSecurity.keying(true, info.preconfiguredGroupId)) {
+                    is AdhocSecurity.Keying.Group -> {
+                        gmk = runCatching { adhocGroupKey(keying.group) }.getOrNull()
+                        if (gmk == null) return OfferKeys.Refused(AdhocRules.securityWarning(ua.sentBy), "protected ad hoc call on $group: no GMK of ${keying.group}")
+                        call.securityGroup = keying.group
+                    }
+                    is AdhocSecurity.Keying.Refused ->
+                        return OfferKeys.Refused(AdhocRules.securityWarning(ua.sentBy), "protected ad hoc call on $group: ${keying.reason}")
+                    AdhocSecurity.Keying.Clear -> Unit
+                }
+            } else if (type == CallType.PRIVATE && firstToAnswer) try {
+                // §11.1.1.2.1.2 step 5: for a first-to-answer call the invitee makes the PCK, for the caller, and offers
+                // it in its answer (NOTE 4: the invitee is the initiator of the I_MESSAGE).
+                val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")
+                val made = keys.makePck(info.callingUserId ?: throw CallError("no caller"))
+                pck = made.first
+                call.answerKeyMgmt = made.second
+            } catch (e: Exception) {
+                return OfferKeys.Refused(null, "first-to-answer call from ${info.callingUserId}: no PCK: ${e.message}")
+            } else if (type == CallType.PRIVATE) try {
+                pck = pckAcceptor(info.callingUserId ?: throw CallError("no caller"), remote.keyMgmt ?: throw CallError("protected call without a PCK"))
+            } catch (e: Exception) {
+                return OfferKeys.Refused(MIKEY_FAILED.format(ua.sentBy), "call from ${info.callingUserId}: PCK refused: ${e.message}")
+            } else return OfferKeys.Refused(null, "protected ${type.sessionType} call: no key for it")
+        }
+        return OfferKeys.Keyed(pck, gmk)
+    }
+
+    /** TS 24.379 §11.1.1.2.1.1 (200 (OK)) 2) d) ii), §11.1.1.2.2.1 (re-INVITE) 1) a) iv) D) I): the <release-reason>. */
+    internal val MIKEY_RELEASE_REASON = "authentication of the MIKEY-SAKE I_MESSAGE failed"
+
+    /**
+     * TS 24.379 §11.1.1.2.1.1 (200 (OK) step 2) and §11.1.1.2.2.1 (re-INVITE step 1) a) i)-v)), as the Linux client's
+     * answer_private_key: this client's protected first-to-answer [call] takes the PCK of [keyMgmt], the I_MESSAGE of
+     * the invitee that answered: its sender from the initiator field (IDRi), one of the invitees, the signature
+     * validated as that user's (TS 33.180 §7.2.1). The call's speech is then under it, this client (the caller)
+     * the initiator of the private call for its CS-IDs (TS 33.180 annex E.1.3), as the Linux client.
+     * Throws (the reason kept in [Call.answerKeyRefusal]) when there is none or it does not authenticate.
+     */
+    internal suspend fun answerKey(call: Call, keyMgmt: String?): KeyMessage {
+        try {
+            val encoded = keyMgmt ?: throw CallError("no PCK in the answer")
+            val sender = runCatching { pckSender(encoded) }.getOrElse { throw CallError("unreadable I_MESSAGE") }
+            if (!GroupCallRules.firstToAnswerKeySender(sender, call.invitees)) throw CallError("PCK from $sender, who was not invited")
+            val key = pckAcceptor(sender, encoded)
+            call.keys = key to null
+            call.peer = sender
+            event("call ${call.id}: first-to-answer call keyed with the PCK %08x of $sender".format(key.csbId))
+            changed(call)
+            return key
+        } catch (e: Exception) {
+            val why = "first-to-answer call: PCK refused: ${e.message}"
+            call.answerKeyRefusal = why
+            // §11.1.1.2.1.1 2) d) i), §11.1.1.2.2.1 1) a) iv) A)-C): an emergency private call still requested falls back.
+            movePrivate(call, "emergency private call refused (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it)) }
+            event("call ${call.id}: $why")
+            throw CallError(why)
+        }
+    }
+
+    /** The initiator (IDRi) an I_MESSAGE (base64) names, not yet authenticated; replaced in tests. */
+    internal var pckSender: (encoded: String) -> String = { encoded ->
+        org.openmcx.client.security.Mikey.envelope(java.util.Base64.getDecoder().decode(encoded)).initiator
+    }
+
+    /** A new PCK for [peer] and its I_MESSAGE (base64), TS 33.180 §7.2.1; replaced in tests. */
+    internal var pckMaker: suspend (peer: String) -> Pair<KeyMessage, String> = { peer ->
+        (client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys for a protected call")).makePck(peer)
+    }
+
+    /** Opens a caller's PCK I_MESSAGE (base64), authenticated as from the caller (TS 33.180 §7.2.1); replaced in tests. */
+    internal var pckAcceptor: suspend (caller: String, encoded: String) -> KeyMessage = { caller, encoded ->
+        (client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")).acceptPck(caller, encoded)
+    }
+
+    /** What a Connect offering a protected call over the pre-established session is answered ([connectKeys]). */
+    internal sealed class ConnectKeying {
+        class Keyed(val pck: KeyMessage?, val gmk: KeyMessage?, val keyGroup: String?) : ConnectKeying()
+        class Refused(val reasonCode: Int, val why: String) : ConnectKeying()
+    }
+
+    /**
+     * The end-to-end keys of a call offered over the pre-established session by [connect] while media is protected
+     * (TS 24.380 §9.2.2.3.2 1. or 2. a), as the Linux client's pre_session_message):
+     *  - a private call: the caller's PCK in the PCK I_MESSAGE field (TS 24.380 §8.3.3.10, §9.3.2.3.3 1 c iv; TS 24.379
+     *    §11.1.1.2.1.2 step 4: authenticated as from the inviting MCPTT user, TS 33.180 §7.2.1), else 'MIKEY-SAKKE
+     *    authentication failed' (TS 24.380 table 8.3.3.6-1);
+     *  - a group call: the GMK of the group whose key the call takes (TS 33.180 §7.3, TS 24.380 §13.3.3 1. A), 2. A):
+     *    the group's own, a regroup's preconfigured group's, a temporary group's), held now; without it 'Not Accepted'.
+     */
+    internal suspend fun connectKeys(connect: McpcMessage): ConnectKeying {
+        if (connect.sessionType == McpcSessionType.PRIVATE) {
+            val message = connect.pckIMessage ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no PCK I_MESSAGE")
+            val caller = connect.invitingUser ?: return ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "no inviting user")
+            return try {
+                ConnectKeying.Keyed(pckAcceptor(caller, java.util.Base64.getEncoder().encodeToString(message)), null, null)
+            } catch (e: Exception) {
+                ConnectKeying.Refused(McpcReasonCode.MIKEY_AUTHENTICATION_FAILED, "PCK of $caller refused: ${e.message}")
+            }
+        }
+        val group = connect.groupIdentity ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no group identity")
+        val keyGroup = callKeyGroupOf(group)
+        val gmk = groupKeys.active(keyGroup) ?: return ConnectKeying.Refused(McpcReasonCode.NOT_ACCEPTED, "no GMK of $keyGroup")
+        return ConnectKeying.Keyed(null, gmk, keyGroup)
+    }
 
     /**
      * The call's packet keys (MCPTT CS-IDs, TS 33.180 annex E): floor control under the CSK (9.4), a private call's
      * speech under its [pck] (7.4), a group call's under its [gmk] (7.3).
      */
-    /** The CSK of protected floor control (TS 33.180 clause 9.4.7), null when floor control is not protected. */
-    internal fun floorCsk(): KeyMessage? = client.cskOf(McService.MCPTT).takeIf { protectedFloor }
-
     internal fun protection(pck: KeyMessage?, localInitiator: Boolean, gmk: KeyMessage?, call: Call): CallProtection? {
         val csk = client.cskOf(McService.MCPTT).takeIf { protectedFloor }
         if (protectedFloor && csk == null) throw CallError("no MCPTT CSK for protected floor control")
@@ -526,71 +713,6 @@ class McpttService(
         }
     }
 
-    /**
-     * TS 24.379 §11.1.1.2.1.1 (200 (OK)) step 2 a) to e), §11.1.1.2.2.1 (re-INVITE) step 1) a) i) to v) over the
-     * pre-established session; TS 33.180 §7.2.4.2: the PCK of this client's protected first-to-answer call comes in
-     * [keyMgmt], the I_MESSAGE of the invitee that answered: its initiator (IDRi, a)) one of the users invited (any for
-     * a call to a functional alias), the signature checked under that MCPTT ID's UID (b), c)), the PCK and PCK-ID
-     * extracted (e)). Kept as the call's ([Call.keys]); throws when it fails (d)).
-     */
-    internal suspend fun firstToAnswerKey(call: Call, keyMgmt: String?): KeyMessage {
-        val encoded = keyMgmt ?: throw CallError("first-to-answer answer without a PCK")
-        val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")
-        val sender = runCatching { org.openmcx.client.security.Mikey.envelope(java.util.Base64.getDecoder().decode(encoded)).initiator }
-            .getOrElse { throw CallError("unreadable I_MESSAGE: ${it.message}") }
-        if (!GroupCallRules.firstToAnswerKeySender(sender, call.invitees)) throw CallError("PCK from $sender, who was not invited")
-        val pck = keys.acceptPck(sender, encoded)
-        call.keys = pck to null
-        event("call ${call.id}: first-to-answer PCK %08x from $sender".format(pck.csbId))
-        return pck
-    }
-
-    /**
-     * The end-to-end keys of a call offered over the pre-established session (by Connect, TS 24.380 §9.2.2.3.2, or by
-     * re-INVITE, TS 24.379 §10.1.1.2.2.2, §11.1.1.2.2.2, §17.2.2.2.2), as for an on-demand INVITE ([incoming]): a
-     * private call's PCK from [caller] (§11.1.1.2.1.2 step 4: the Connect's PCK I_MESSAGE, TS 24.380 §8.3.3.10, or the
-     * re-INVITE's a=key-mgmt), which must authenticate (throws otherwise); a group call's GMK (a regroup's from its
-     * preconfigured group, TS 33.180 §7.3.11, §7.3.12; null when not held in time); an ad hoc call's from the
-     * <preconfigured-group-id> (§17.2.2.1.2 step 7; null without it or its GMK).
-     */
-    internal class OfferedKeys(val pck: KeyMessage?, val gmk: KeyMessage?, val securityGroup: String? = null)
-
-    internal suspend fun offeredPrivateKey(caller: String?, keyMgmt: String?): OfferedKeys {
-        val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")
-        return OfferedKeys(keys.acceptPck(caller ?: throw CallError("no caller"), keyMgmt ?: throw CallError("protected call without a PCK")), null)
-    }
-
-    internal suspend fun offeredGroupKey(group: String?): OfferedKeys? {
-        group ?: return null
-        val keyGroup = regroups.keyGroupOf(group)
-        val gmk = runCatching { if (keyGroup != group) adhocGroupKey(keyGroup) else awaitGroupKey(group) }.getOrNull() ?: return null
-        return OfferedKeys(null, gmk, keyGroup.takeIf { it != group })
-    }
-
-    internal suspend fun offeredAdhocKey(preconfigured: String?): OfferedKeys? =
-        when (val keying = AdhocSecurity.keying(true, preconfigured)) {
-            is AdhocSecurity.Keying.Group -> runCatching { adhocGroupKey(keying.group) }.getOrNull()?.let { OfferedKeys(null, it, keying.group) }
-            else -> null
-        }
-
-    /**
-     * The protection of a call offered over the pre-established session, with its [OfferedKeys] (this client the
-     * receiver of the private call, TS 33.180 annex E.1.3); floor control alone under the CSK without them (§9.4.2).
-     */
-    internal fun offeredProtection(call: Call, keys: OfferedKeys?): CallProtection? {
-        keys?.securityGroup?.let { call.securityGroup = it }
-        call.keys = keys?.pck to keys?.gmk
-        return protection(keys?.pck, localInitiator = false, gmk = keys?.gmk, call = call)
-    }
-
-    /** A BYE in [dialog] whose MCPTT-Info has <release-reason> [reason] (TS 24.379 §11.1.1.2.1.1 200 step 2) d) ii) A)). */
-    private suspend fun byeWithReason(dialog: Dialog, reason: String) {
-        val bye = ua.inDialog(dialog, "BYE")
-        bye.headers.add("Content-Type", McpttInfo.CONTENT_TYPE)
-        val request = SipRequest(bye.method, bye.uri, bye.headers, McpttInfo(releaseReason = reason).encode().toByteArray())
-        runCatching { withTimeoutOrNull(5_000) { ua.send(request, dialog) } }
-    }
-
     private fun bindMedia(): Pair<MediaPorts, LocalMedia> {
         val flow = ua.flow ?: throw CallError("not connected")
         val address = flow.connection.localHost
@@ -603,6 +725,7 @@ class McpttService(
         media.floorEvents = object : FloorListener {
             override fun granted(mediaSsrc: Long, durationSeconds: Int?) = floor(call, "granted ssrc=%08x %ss".format(mediaSsrc, durationSeconds))
             override suspend fun stopTalking() = floor(call, "stop talking")
+            override fun rendering(state: FloorState) = floor(call, "rendering $state")
             override fun taken(party: String?, mediaSsrc: Long?) = floor(call, "taken by $party")
             override fun idle() = floor(call, "idle")
             override fun denied(cause: Int?, text: String?) = floor(call, "denied cause $cause")
@@ -738,8 +861,9 @@ class McpttService(
      * the alert's participants (§17.4.2.2 step 12 d)), or joins the user to the ongoing session of that group (step 7B).
      * Step 15: the MCPTT emergency state the alert set (§12.1A.1.1 6), G.20 "AH-MEA 2", "AH-MEA 3") makes it an emergency
      * ad hoc group call (§6.2.8.1.21: <adhoc-emergency-ind>, Resource-Priority, "MEAGC 2", "MEAG 4"), when authorised.
-     * This is the alert's emergency group call of annex G.20 (see docs/CONFORMANCE.md). On demand only: the REFER of
-     * §17.2.2.2.1 step 9 over the pre-established session is not made.
+     * This is the alert's emergency group call of annex G.20 (see docs/CONFORMANCE.md). Over a pre-established session
+     * when one is usable (§17.2.2.2.1, as the Linux client): the REFER's resource list has the alert's ad hoc group as
+     * its single entry (step 9 a)-c)), and the MCPTT-Info <adhoc-grp-emg-alert-grp-ind> "true" (9 d)).
      */
     private suspend fun alertGroupCall(group: String, priority: String): Call {
         requireAdhocSupport()
@@ -842,17 +966,29 @@ class McpttService(
             throw CallError("calls are not allowed on the preconfigured group $group")
         // §10.1.1.2.1.1 step 14 d), §10.1.2.2.1.1 step 13 d): the constituent group of a regroup or temporary group.
         val associated = if (groupCall && group != null) regroups.callingConstituent(group) else null
+        // §10.1.1.2.1.1, §10.1.2.2.1.1 (§6.2.8.1.8) and §11.1.1.2.1.1 (§6.2.8.3.1.1): a priority call the user profile
+        // does not authorise is not requested; the user is told.
+        val priorityRequest = when {
+            priority == "normal" -> null
+            groupCall -> if (priority == "emergency") PriorityRights.Request.EMERGENCY_GROUP else PriorityRights.Request.IMMINENT_GROUP
+            type == CallType.PRIVATE && priority == "emergency" && !firstToAnswer -> PriorityRights.Request.EMERGENCY_PRIVATE
+            else -> null
+        }
+        priorityRequest?.let { request ->
+            PriorityRights.refusal(client.profile, request, if (groupCall) group else peer)?.let {
+                event("$priority call: not authorised by the user profile: $it")
+                throw CallError("not authorised by the user profile: $it")
+            }
+        }
         val resource = resourcePriority(priority)
         // TS 33.180 7.4 (TS 24.379 §11.1.1.2.1.1): a protected private call's media under a new PCK for the called
         // MCPTT ID, offered in a=key-mgmt; 7.3: a protected group call's media under the group's GMK. A call to a
         // functional alias has no MCPTT ID to key the PCK for yet; an ad hoc group call's GMK is the one of the
         // preconfigured group the 2xx names (§17.2.2.1.1 2xx step 3): its offer is protected ([adhocProtected]).
-        val pck = if (protectedMedia && type == CallType.PRIVATE && !toAlias && !firstToAnswer) {
-            val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys for a protected call")
-            keys.makePck(peer ?: throw CallError("no one to call"))
-        } else null
+        val pck = if (protectedMedia && type == CallType.PRIVATE && !toAlias && !firstToAnswer) pckMaker(peer ?: throw CallError("no one to call")) else null
         // TS 33.180 §7.3.11, §7.3.12: a call on a regroup under its preconfigured group's GMK.
-        val keyGroup = if (protectedMedia && groupCall) regroups.keyGroupOf(group ?: throw CallError("no group")) else null
+        // TS 24.380 §13.3.3 2. A): on a constituent of a temporary group, under the temporary group's GMK once held.
+        val keyGroup = if (protectedMedia && groupCall) callKeyGroupOf(group ?: throw CallError("no group")) else null
         val gmk = keyGroup?.let { if (it != group) adhocGroupKey(it) else awaitGroupKey(it) }
         val adhocProtected = protectedMedia && type == CallType.ADHOC
         val call = Call(ids.incrementAndGet(), type, true, peer, group).also {
@@ -866,34 +1002,38 @@ class McpttService(
             it.silentSetup = extra?.silent == true
         }
         val protection = protection(pck?.first, localInitiator = true, gmk = gmk, call = call)
-        call.keys = pck?.first to gmk
         _calls.value = _calls.value + call
         if (gmk != null && keyGroup != group)
-            event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
+            event("call ${call.id}: ${keyedWith(group!!, keyGroup!!)}".format(gmk.csbId))
         // TS 24.379 §10.1.1.2.2.1, §10.1.2.2.2.1, §11.1.1.2.2.1, §11.1.6.2.2.1: over the pre-established session when
-        // there is one to use (not a rejoin, nor a call to a functional alias, whose PCK waits for the MCPTT ID the 300
-        // names); protected or not, as the Linux client: a private call's PCK goes in the entry's SDP (§11.1.1.2.2.1
-        // step 8) c) i)), a group call is keyed with its GMK, a first-to-answer call with the PCK of the participating
-        // function's re-INVITE ([McpttPreSession.handle]); §17.2.2.2.1, §17.2.5.2.1: an ad hoc call and its rejoin
-        // (its GMK comes with the REFER's 2xx). A call alongside another (the transferred user's,
+        // there is one to use (not a rejoin or a protected call); §17.2.2.2.1, §17.2.5.2.1: an ad hoc call and its rejoin
+        // too, protected or not (its GMK comes with the REFER's 2xx). A call alongside another (the transferred user's,
         // §11.1.8.2.2 5); the announcing call, §11.1.8.2.3 2) a)) and one that replaces a call (§11.1.1.2.2.1 8) b1))
         // go over it too when the other call does not hold it, as the Linux client.
         // An emergency private call with its alert carries the alert's location body: on demand.
-        val overPre = preSession.usable && !privateAlert && !alertGroup && if (type == CallType.ADHOC) true
+        // Protected calls too, as the Linux client: a group call keyed here with its GMK; a private call's PCK in the
+        // entry's SDP offer (§11.1.1.2.2.1 step 8 c) i)); a first-to-answer call's PCK in the participating function's
+        // re-INVITE (§11.1.1.2.2.1, re-INVITE step 1).
+        val overPre = preSession.usable && !privateAlert && if (type == CallType.ADHOC) true
             else requestUriOverride == null && !toAlias
         val (ports, bound) = if (overPre) preSession.media() else bindMedia()
         // §11.1.2.2 steps 12-13: no media-floor control section; the speech SSRC is announced instead.
-        val floored = if (floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // Over the pre-established session (p2 1), 2); TS 24.380 §14.2.6) the session's control section stays, "mc_no_floor_ctrl".
+        val keepControl = overPre && preSession.hasControl
+        val floored = if (floorControl) bound
+            else bound.copy(floorControl = keepControl, noFloorControl = keepControl, audioSsrc = McpttSdp.newFloorSsrc())
         // TS 24.380 §14.3.3: a group call offers the floor priority asked for ("mc_priority").
         val prioritised = if (groupCall && floorControl) floored.copy(floorPriority = floorPriorityOffer(group)) else floored
         // TS 24.379 §6.2.1 item 2c: an ambient listening call's speech is recvonly for the listening user, sendonly
         // for the listened-to user.
         val directed = when (call.ambientRole) { "listening" -> prioritised.copy(direction = "recvonly")
             "listened-to" -> prioritised.copy(direction = "sendonly"); else -> prioritised }
-        // TS 33.180 §7.2.4.2: a protected first-to-answer offer is SRTP without key material; the PCK comes in the answer.
         val local = when {
             pck != null -> directed.copy(protected = true, keyMgmt = pck.second)
-            gmk != null || adhocProtected && !overPre || firstToAnswer && protectedMedia -> directed.copy(protected = true)
+            gmk != null || adhocProtected && !overPre -> directed.copy(protected = true)
+            // TS 33.180 §7.2.4.2: a protected first-to-answer call offers SRTP without a key; the PCK comes from the
+            // invitee that answers (§11.1.1.2.1.1 200 (OK) step 2, §11.1.1.2.2.1 re-INVITE step 1).
+            firstToAnswer && protectedMedia -> directed.copy(protected = true, keyMgmt = null)
             else -> directed
         }
         // TS 24.379 §6.4, TS 24.380 §14.2.5: the initial INVITE may request the floor implicitly; §14.2.4: with
@@ -913,10 +1053,11 @@ class McpttService(
         call.grantedOffered = grantedOffer
         val media = newMedia(call, ports, local)
         media.protection = protection
-        if (overPre) { media.keepPorts = true; media.externalFloor = true }
+        if (overPre) { media.keepPorts = true; media.externalFloor = true; media.stunSink = preSession::audioStun }
         pck?.let { event("call ${call.id}: PCK %08x for $peer".format(it.first.csbId)) }
         call.media = media
         try {
+            if (overPre) preSession.continued(protection)
             // §6.2.8.1.1 2), 5) (an emergency group call: "MEGC 2", "MEG 4" unless "MEG 2", the MCPTT emergency state set),
             // §6.2.8.1.9 1) (an imminent peril one: "MIGC 2", "MIG 4" unless "MIG 2"), as the request goes; a release before
             // the answer undoes them (§6.2.8.1.17, [release]).
@@ -988,7 +1129,11 @@ class McpttService(
             // §11.1.1.2.1.1 14C) d): the cache is the lists of this request (none for a call that is not forwarded).
             if (type == CallType.PRIVATE && !firstToAnswer && ambientType == null) forwardingLists = extra?.forwardingLists ?: ForwardingLists()
             if (overPre && type == CallType.ADHOC) {
-                adhocOverPre(call, targets, criteria != null, requestUriOverride, info, offered.takeIf { implicitRequest },
+                // §17.2.2.2.1 9) a)-c): a call following an ad hoc group emergency alert names the alert's ad hoc group
+                // as the single entry of the REFER's resource list, not in <mcptt-request-uri> (7) d) "may" is for the
+                // other calls; NOTE 5: no list of users and no criteria), as the Linux client.
+                adhocOverPre(call, if (alertGroup) listOfNotNull(group) else targets, criteria != null, requestUriOverride,
+                    if (alertGroup) info.copy(requestUri = null) else info, offered.takeIf { implicitRequest },
                     resource, adhocProtected, media)
                 if (implicitRequest) call.implicitFloorRequest = "accepted"
                 return call
@@ -996,27 +1141,31 @@ class McpttService(
             if (overPre) {
                 val referTargets = if (groupCall) listOfNotNull(group) else targets.ifEmpty { listOfNotNull(peer) }
                 val connect = try {
+                    // §11.1.8.2.2 (§11.1.7.2.2, §11.1.9.2.2 the same): the REFER's 2xx, the final success response of
+                    // §11.1.1.2.2.1, is the success of a transfer, remote or forwarding request's call.
                     preSession.originate(call, referTargets, info, offered, PreSessionEntries.headers(type, privAnswerMode, commencement, extra?.replaces),
-                        resource ?: extra?.resourcePriority)
+                        resource ?: extra?.resourcePriority, accepted = { extra?.outcome?.complete(true) })
                 } catch (e: CallError) {
                     // §11.1.9.2.2 (§11.1.8.2.2, §11.1.7.2.2): a 480 "175"/"191" to the REFER is the follow-up's success.
                     if (call.forwardedRefusal) extra?.outcome?.complete(true)
+                    // A first-to-answer call left for its invitee's PCK (§11.1.1.2.2.1 re-INVITE 1) a) iv)) says why.
+                    call.answerKeyRefusal?.let { why -> throw CallError(why) }
                     // §10.1.2.2.2.1 (REFER 4xx to 6xx) -> §6.2.8.1.5: a priority group call refused.
                     if (priority != "normal") moveGroup(call, "priority group call refused (§6.2.8.1.5)") { PriorityTransitions.groupRefused(it) }
                     // §11.1.1.2.2.1 (REFER 4xx to 6xx) 1) -> §6.2.8.3.5.
                     movePrivate(call, "emergency private call refused (§6.2.8.3.5)") { Step(PriorityTransitions.privateRefused(it)) }
                     throw e
                 }
+                // §11.1.1.2.2.1 (re-INVITE) 1) a): a protected first-to-answer call is keyed by the re-INVITE before the
+                // Connect ([answerKey]); a Connect without it leaves the call clear: it is left.
+                if (firstToAnswer && protectedMedia && call.keys.first == null) {
+                    if (call.state != "released") preSession.leave(call, releaseReason = MIKEY_RELEASE_REASON)
+                    throw CallError(call.answerKeyRefusal ?: "first-to-answer call: no PCK from the invitee that answered")
+                }
                 // §6.2.8.3.4: the REFER's 2xx grants the emergency private call ("MEPC 3", "MEPP 2").
                 movePrivate(call, "emergency private call granted (§6.2.8.3.4)") { Step(PriorityTransitions.privateGranted(it)) }
                 extra?.outcome?.complete(true)
                 if (implicitRequest && call.ambientRole == null) call.implicitFloorRequest = "accepted"
-                // §11.1.1.2.2.1 (re-INVITE) step 1) a): a protected first-to-answer call is keyed by the participating
-                // function's re-INVITE before its Connect; without it the call cannot be protected and is left.
-                if (firstToAnswer && protectedMedia && call.keys.first == null) {
-                    preSession.leave(call)
-                    throw CallError("first-to-answer call over the pre-established session without a PCK")
-                }
                 preSession.startCall(call, connect, implicitOffered = implicitRequest, media = media)
                 return call
             }
@@ -1064,6 +1213,11 @@ class McpttService(
                 if (response.isSuccess) moveAdhoc(call, "priority ad hoc group call granted (§6.2.8.1.22)") { Step(AdhocPriorityTransitions.granted(it)) }
                 else moveAdhoc(call, "priority ad hoc group call refused (§6.2.8.1.23)") { Step(AdhocPriorityTransitions.refused(it)) }
             }
+            // §6.3.3.3: a group call that went ahead without all required members (111) or was abandoned (112).
+            if (type != CallType.PRIVATE && response.status >= 200) AcknowledgedCall.outcome(response.headers.values("Warning"))?.let {
+                call.acknowledgement = it
+                event("call ${call.id}: acknowledged group call $it (§6.3.3.3)")
+            }
             if (!response.isSuccess) {
                 val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
                 extra?.refusal = response.status to response.headers["Warning"]
@@ -1072,11 +1226,6 @@ class McpttService(
                 throw CallError("${response.status} ${response.reason}$warning", response.status)
             }
             extra?.outcome?.complete(true)
-            // §6.3.3.3 1) a) ii): an acknowledged group call that went ahead without all its required members.
-            if (type != CallType.PRIVATE && AcknowledgedCall.proceededWithoutRequired(response.headers.values("Warning"))) {
-                call.proceededWithoutRequired = true
-                event("call ${call.id}: proceeded without all required group members (§6.3.3.3)")
-            }
             // §11.1.6.2.1.1 (200 (OK)): the release capability of an ambient listening call (annex D.3).
             if (ambientType != null) call.mayRelease = PrivateServiceRules.ambientReleaseAllowed(response.headers.values("Feature-Caps"))
             val dialog = Dialog.fromResponse(sent, response)
@@ -1098,17 +1247,6 @@ class McpttService(
             // The MCPTT session identity, for a rejoin (§17.2.5.1.1).
             call.sessionUri = response.headers["Contact"]?.let { runCatching { NameAddr.parse(it).uri }.getOrNull() }
             val remote = McpttSdp.remote(sdp.text)
-            // §11.1.1.2.1.1 (200 (OK)) step 2: a protected first-to-answer call's PCK, from the answering invitee; d) one
-            // that fails authentication: the call released by BYE with that <release-reason> (ii) A)), the emergency
-            // private call states back by the release (i), §6.2.8.1.18).
-            if (firstToAnswer && protectedMedia) {
-                val key = try { firstToAnswerKey(call, remote.keyMgmt) } catch (e: Exception) {
-                    event("call ${call.id}: first-to-answer PCK refused: ${e.message}")
-                    byeWithReason(dialog, GroupCallRules.PCK_FAILED)
-                    throw CallError("first-to-answer call: ${GroupCallRules.PCK_FAILED} (${e.message})")
-                }
-                media.protection = protection(key, localInitiator = true, gmk = null, call = call)
-            }
             // §17.2.2.1.1 2xx step 3: a protected ad hoc call's speech under the GMK of the <preconfigured-group-id>;
             // without it, or without that GMK, the call cannot be keyed and ends.
             if (adhocProtected) when (val keying = AdhocSecurity.keying(remote.protected, answered?.preconfiguredGroupId)) {
@@ -1120,6 +1258,22 @@ class McpttService(
                 }
                 is AdhocSecurity.Keying.Refused -> throw CallError(keying.reason)
                 AdhocSecurity.Keying.Clear -> Unit
+            }
+            // §11.1.1.2.1.1 (200 (OK)) step 2: a protected first-to-answer call takes the PCK of the invitee that
+            // answered, from the answer's a=key-mgmt (its IDRi one of the invitees, authenticated); failing that the
+            // call is released, the BYE saying why (2) d)).
+            if (firstToAnswer && protectedMedia) {
+                val key = try { answerKey(call, remote.keyMgmt) } catch (e: CallError) {
+                    val bye = ua.inDialog(dialog, "BYE")
+                    val reason = McpttInfo(releaseReason = MIKEY_RELEASE_REASON).encode().toByteArray()
+                    val (t, b) = McpttInfo.CONTENT_TYPE to reason
+                    bye.headers.add("Content-Type", t)
+                    runCatching { withTimeoutOrNull(5_000) { ua.send(SipRequest(bye.method, bye.uri, bye.headers, b), dialog) } }
+                    throw e
+                }
+                // TS 33.180 annex E.1.3: the caller keys its streams with CS-ID 0 as the initiator of the private call
+                // (the invitee initiates only the I_MESSAGE, TS 24.379 §11.1.1.2.1.2 step 5 NOTE 4), as the Linux client.
+                media.protection = protection(key, localInitiator = true, gmk = null, call = call)
             }
             if (remote.floorControl != floorControl) throw CallError("floor control not negotiated as offered")
             // TS 24.380 §14.3.3: the Floor Request priority is the one negotiated.
@@ -1184,7 +1338,7 @@ class McpttService(
                 throw CallError(why)
             }
             call.securityGroup = keying.group
-            media.protection = protection(null, localInitiator = true, gmk = key, call = call)
+            media.protection = preSession.continued(protection(null, localInitiator = true, gmk = key, call = call))
             event("call ${call.id}: ad hoc call keyed with the GMK %08x of ${keying.group}".format(key.csbId))
         }
         preSession.startCall(call, connect, implicitOffered = offered != null, media = media)
@@ -1283,18 +1437,9 @@ class McpttService(
                     } else event("call ${call.id}: release reason $reason recorded")
                     return true
                 }
-                // §6.3.3.3, annex F.1.3 n): the SIP INFO request (g.3gpp.mcptt-info package) after the ACK of a 200 (OK)
-                // with warning 111, with the invited members that have not answered: 200 (OK), the list kept with the
-                // call. It is no priority notice: the group's states are not touched.
-                if (request.method == "INFO" && info != null && info.nonAcknowledgedUsers.isNotEmpty() && call.type != CallType.PRIVATE &&
-                    request.headers["Info-Package"]?.substringBefore(';')?.trim() == "g.3gpp.mcptt-info") {
-                    tx.respond(200)
-                    call.nonAcknowledgedUsers = info.nonAcknowledgedUsers
-                    event("call ${call.id}: not acknowledged by ${info.nonAcknowledgedUsers.joinToString(", ")} (§6.3.3.3)")
-                    changed(call)
-                    return true
-                }
                 tx.respond(200)
+                // §6.3.3.3: the required members that did not answer an acknowledged group call, and the later notices.
+                if (acknowledged(call, request, info)) return true
                 // §6.2.8.1.13 2) to 4): a SIP INFO in the dialog of a priority group call settles the alert and an
                 // imminent peril request the group's emergency state took over.
                 if (request.method == "INFO" && info != null && (info.emergency != null || info.imminentPeril != null || info.alert != null))
@@ -1306,6 +1451,21 @@ class McpttService(
             }
             else -> return false
         }
+        return true
+    }
+
+    /** TS 24.379 §6.3.3.3 ([AcknowledgedCall]): a SIP INFO or MESSAGE about an acknowledged group call, shown; false for another request. */
+    private fun acknowledged(call: Call, request: SipRequest, info: McpttInfo?): Boolean {
+        if (call.type == CallType.PRIVATE) return false
+        val users = AcknowledgedCall.nonAcknowledged(request.method, request.headers["Info-Package"], info)
+        if (users != null) {
+            call.nonAcknowledgedUsers = users
+            event("call ${call.id}: required members that did not acknowledge: ${users.joinToString()}")
+        } else if (info == null && AcknowledgedCall.notice(request.method, String(request.body))) {
+            call.acknowledgementNotices++
+            event("call ${call.id}: ${AcknowledgedCall.NOTICE_TEXT}")
+        } else return false
+        changed(call)
         return true
     }
 
@@ -1341,16 +1501,18 @@ class McpttService(
         }
         val firstToAnswer = info.sessionType == CallType.FIRST_TO_ANSWER
         val remote = try { McpttSdp.remote(sdp) } catch (e: SdpNegotiationError) { tx.respond(488); return }
+        // §11.1.2.2; "mc_no_floor_ctrl" (TS 24.380 §12.1.2.2) too: the control channel without floor control.
+        val floorControl = remote.floorControl && !remote.noFloorControl
         // §11.1.6.2.1.2: an ambient listening call names one calling user, no group, no emergency, imminent peril,
         // alert or broadcast (488 otherwise), and is answered automatically (Priv-Answer-Mode Auto, else 400).
         if (ambient) PrivateServiceRules.ambientRefusal(info, config.userId, request.headers["Priv-Answer-Mode"])?.let { tx.respond(it); return }
         // §11.1.2: only a private call (a first-to-answer call included, §11.1.2.1) comes without floor control.
-        if (!remote.floorControl && type != CallType.PRIVATE) {
+        if (!floorControl && type != CallType.PRIVATE) {
             tx.respond(488, extra = if (type == CallType.ADHOC) listOf("Warning" to AdhocRules.invalidWarning(ua.sentBy)) else emptyList()); return
         }
         val call = Call(ids.incrementAndGet(), type, false, info.callingUserId,
             if (type == CallType.PRIVATE) null else info.callingGroupId).also {
-            it.floorControl = remote.floorControl
+            it.floorControl = floorControl
             it.callingAlias = info.functionalAlias
             it.calledAlias = info.calledFunctionalAlias
             it.firstToAnswer = firstToAnswer
@@ -1376,61 +1538,10 @@ class McpttService(
         // TS 33.180 7.4 with TS 24.379 §11.1.1.2.1.2: a protected private call's offer carries the caller's PCK, which
         // must authenticate as from the calling MCPTT ID, else 488 with warning 136; a protected group call needs the
         // group's GMK (7.3).
-        var pck: KeyMessage? = null
-        var gmk: KeyMessage? = null
-        if (remote.protected) {
-            val group = call.groupId
-            if (type == CallType.PREARRANGED && group != null) {
-                // TS 33.180 7.3.4, 7.3.5: a broadcast hierarchy call (reaching this user through <associated-group-id>)
-                // is keyed with the broadcast group's own GMK, subscribed to now when not held (as the Linux client);
-                // 7.3.11, 7.3.12: a call on a regroup with its preconfigured group's GMK, the regroup's own never.
-                val keyGroup = regroups.keyGroupOf(group)
-                gmk = runCatching {
-                    if (keyGroup != group || (call.broadcast && info.associatedGroupId != null)) adhocGroupKey(keyGroup) else awaitGroupKey(group)
-                }.getOrNull()
-                if (gmk == null) { tx.respond(488); event("protected call on $group without the group key of $keyGroup"); return }
-                if (keyGroup != group) {
-                    call.securityGroup = keyGroup
-                    event("call ${call.id}: regroup $group keyed with the GMK %08x of its preconfigured group $keyGroup".format(gmk.csbId))
-                }
-            } else if (type == CallType.ADHOC) {
-                // §17.2.2.1.2 step 7: the GMK of the preconfigured group named in <preconfigured-group-id> (TS 33.180
-                // §5.7); a protected ad hoc call without it cannot be keyed (488, as the Linux client).
-                when (val keying = AdhocSecurity.keying(true, info.preconfiguredGroupId)) {
-                    is AdhocSecurity.Keying.Group -> {
-                        gmk = runCatching { adhocGroupKey(keying.group) }.getOrNull()
-                        if (gmk == null) {
-                            tx.respond(488, extra = listOf("Warning" to AdhocRules.securityWarning(ua.sentBy)))
-                            event("protected ad hoc call on $group: no GMK of ${keying.group}"); return
-                        }
-                        call.securityGroup = keying.group
-                    }
-                    is AdhocSecurity.Keying.Refused -> {
-                        tx.respond(488, extra = listOf("Warning" to AdhocRules.securityWarning(ua.sentBy)))
-                        event("protected ad hoc call on $group: ${keying.reason}"); return
-                    }
-                    AdhocSecurity.Keying.Clear -> Unit
-                }
-            } else if (type == CallType.PRIVATE && firstToAnswer) try {
-                // §11.1.1.2.1.2 step 5: for a first-to-answer call the invitee makes the PCK, for the caller, and offers
-                // it in its answer (NOTE 4: the invitee is the initiator of the I_MESSAGE).
-                val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")
-                val made = keys.makePck(info.callingUserId ?: throw CallError("no caller"))
-                pck = made.first
-                call.answerKeyMgmt = made.second
-            } catch (e: Exception) {
-                event("first-to-answer call from ${info.callingUserId}: no PCK: ${e.message}")
-                tx.respond(488); return
-            } else if (type == CallType.PRIVATE) try {
-                val keys = client.keysOf(McService.MCPTT) ?: throw CallError("no MCPTT keys")
-                pck = keys.acceptPck(info.callingUserId ?: throw CallError("no caller"), remote.keyMgmt ?: throw CallError("protected call without a PCK"))
-            } catch (e: Exception) {
-                event("call from ${info.callingUserId}: PCK refused: ${e.message}")
-                tx.respond(488, extra = listOf("Warning" to "399 ${ua.sentBy} \"136 authentication of the MIKEY-SAKE I_MESSAGE failed\""))
-                return
-            } else { tx.respond(488); event("protected ${type.sessionType} call: no key for it"); return }
+        when (val keying = offerKeys(call, type, info, remote, firstToAnswer)) {
+            is OfferKeys.Refused -> { tx.respond(488, extra = listOfNotNull(keying.warning?.let { "Warning" to it })); event(keying.why); return }
+            is OfferKeys.Keyed -> call.keys = keying.pck to keying.gmk
         }
-        call.keys = pck to gmk
         notePriority(call, info, quiet = true)
         call.incoming = tx
         call.invite = request
@@ -1497,14 +1608,17 @@ class McpttService(
         val handed = replaces?.let { preSession.handOver(it) }
         val (ports, bound) = handed ?: try { bindMedia() } catch (e: Exception) { tx.respond(480); release(call, "no media ports"); return false }
         // §11.1.2.3: an offer without floor control is answered without it, announcing our speech SSRC.
-        val floored = if (remote.floorControl) bound else bound.copy(floorControl = false, audioSsrc = McpttSdp.newFloorSsrc())
+        // One with "mc_no_floor_ctrl" keeps its section (TS 24.380 §12.1.2.2).
+        val floored = if (call.floorControl) bound
+            else bound.copy(floorControl = remote.floorControl, noFloorControl = remote.noFloorControl, audioSsrc = McpttSdp.newFloorSsrc())
         // §6.2.1 item 2c: the listened-to user's speech sendonly, the listening user's recvonly.
         val local = floored.copy(protected = remote.protected, direction = when (call.ambientRole) {
             "listened-to" -> "sendonly"; "listening" -> "recvonly"; else -> "sendrecv" })
         // TS 33.180 annex E.1.3: CS-ID 0 for the streams of the initiator of the private call, the caller, also in a
         // first-to-answer call, whose invitee initiates only the I_MESSAGE (TS 24.379 §11.1.1.2.1.2 step 5 NOTE 4), as
         // the Linux client.
-        val protection = try { protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call) }
+        val protection = try { protection(call.keys.first, localInitiator = false, gmk = call.keys.second, call = call)
+                .let { if (handed != null) preSession.continued(it) else it } }
             catch (e: CallError) { ports.close(); tx.respond(480); release(call, e.message ?: "no keys"); return handed != null }
         val media = newMedia(call, ports, local)
         media.protection = protection
@@ -1522,7 +1636,7 @@ class McpttService(
         call.dialog = Dialog.fromRequest(tx.request, tx.localTag)
         // RFC 3264 §6.1: ready to receive once the answer is sent, so the media starts first; but speech (a call without
         // floor control speaks at once, §11.1.2) may go out only once the answer has been sent.
-        media.start(remote, indicator = { indicatorOf(call, local, remote) }, speakLater = true)
+        media.start(remote.copy(floorControl = call.floorControl), indicator = { indicatorOf(call, local, remote) }, speakLater = true)
         // §6.4: the INVITE of a remotely initiated ambient listening call asks to grant the floor to this client; the
         // speech then goes out without the user (the microphone, kept by the foreground service, TS 23.379 §10.14.3.2).
         if (call.ambientRole == "listened-to") media.floor.grantExpected = true
@@ -1756,6 +1870,14 @@ class McpttService(
         // TS 24.379 §17.2 has no upgrade or cancel re-INVITE for an ad hoc group call: its priority is the one it is
         // originated with (§6.2.8.1.21, §6.2.8.1.25), its emergency ends with its release (G.15 "MEAG 3", [hangup]).
         if (call.type == CallType.ADHOC) throw CallError("an ad hoc group call's priority is set when it is originated; release it to end it")
+        // §10.1.1.2.1.3 1), 2), §10.1.2.2.1.4 1), 2) (§6.2.8.1.8), §10.1.2.2.1.5 1), §10.1.1.2.1.5 1) (§6.2.8.1.10),
+        // §11.1.1.2.1.5, §11.1.1.2.1.4 (§6.2.8.3.1.1, §6.2.8.3.1.2): an unauthorised request is not sent; the user is told.
+        PriorityRights.ofChange(call.type == CallType.PRIVATE, emergency, enabled)?.let { request ->
+            PriorityRights.refusal(client.profile, request, if (call.type == CallType.PRIVATE) call.peer else call.groupId)?.let {
+                event("call ${call.id}: not authorised by the user profile: $it")
+                throw CallError("not authorised by the user profile: $it")
+            }
+        }
         val wanted = if (!enabled) "normal" else if (emergency) "emergency" else "imminent"
         val resource = resourcePriority(wanted)
         var info = if (call.type == CallType.PRIVATE) McpttInfo(sessionType = "private", callingUserId = config.userId, clientId = client.config.clientId)
@@ -1933,7 +2055,7 @@ class McpttService(
         if (call.preEstablished) {
             // TS 24.379 §6.2.4.2: a call over the pre-established session is left by REFER "BYE"; the session stays.
             if (!call.outgoing && call.state == "ringing") { call.answered.complete(false); return }
-            call.media?.let { m -> if (m.isStarted && m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+            call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
             // §17.2.4.2.1: an ad hoc call left can be rejoined (§17.2.5.2.1); §17.2.3.2.1: its originator releases it for all.
             if (call.type == CallType.ADHOC) lastAdhoc = call
             adhocReleaseForAll(call, releaseAll)
@@ -1945,7 +2067,7 @@ class McpttService(
         if (dialog != null) adhocReleaseForAll(call, releaseAll)
         when {
             dialog != null -> {
-                call.media?.let { m -> if (m.floor.state.value == FloorState.HAS_PERMISSION) m.floor.release() }
+                call.media?.releaseCall() // TS 24.380 §6.2.4.7.2
                 val bye = ua.inDialog(dialog, "BYE")
                 if (call.type == CallType.ADHOC && call.outgoing && releaseAll) bye.headers.add("Reason", "SIP;cause=200;text=\"User requested release\"")
                 runCatching { withTimeoutOrNull(5_000) { ua.send(bye, dialog) } }
@@ -1979,14 +2101,19 @@ class McpttService(
     /**
      * Push to talk: request the floor. [hold]: the user keeps PTT pressed, so a queued grant is accepted at once
      * (TS 24.380 §6.2.4.9.12); without it a queued grant waits for [confirmFloor] within T132.
+     * [preempt]: with pre-emptive floor priority (§6.2.4.4.11 7.). False when no Floor Request was sent: the user
+     * already has the permission, or a request is pending or queued (TS 24.380 §6.2.4.3.4: only 'U: has no permission').
      */
-    suspend fun pttPress(call: Call? = active, hold: Boolean = true) {
+    suspend fun pttPress(call: Call? = active, hold: Boolean = true, preempt: Boolean = false): Boolean {
         val media = call?.media ?: throw CallError("no call")
-        if (media.isStarted && media.duplex) return // no floor: the microphone is already sent
+        if (media.isStarted && media.duplex) return true // no floor: the microphone is already sent
         media.requestedAt = System.currentTimeMillis()
         media.prepareTalk()
         media.floor.autoConfirm = hold
-        media.floor.request()
+        // The state is read under the floor participant's lock: a Connect or grant being handled settles it first.
+        return media.floor.request(preempt).also { sent ->
+            if (!sent) event("call ${call.id}: no Floor Request: the floor is ${media.floor.state.value}")
+        }
     }
 
     /** Accept a queued grant (TS 24.380 §6.2.4.9.12); false when none awaits acceptance. */
@@ -2035,6 +2162,7 @@ class McpttService(
                 event("call ${call.id}: floor control not re-keyed: ${e.message}")
             }
         }
+        preSession.cskChanged(csk)
     }
 
     override suspend fun flowLost() {

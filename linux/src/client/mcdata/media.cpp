@@ -74,22 +74,21 @@ std::vector<SipHeader> Client::mcdata_media_headers() const {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.3.2.1 step 1 with TS 24.582 clause 6.1.1.2.1: listen for the MSRP connection and build the
-// "m=message" SDP offer ("a=sendonly", "a=setup:actpass").
+// "m=message" SDP offer ("a=sendonly", "a=setup:actpass"); "TCP/TLS/MSRP" with mcdata.msrp_tls, the listener then a TLS
+// server with the client's credentials (RFC 4975 section 14).
 MsrpMedia Client::mcdata_media_offer() {
   mcdata_media_ = std::make_unique<msrp::Endpoint>();
+  mcdata_media_on_pre_listener_ = false;
   const auto address = resolve_ipv4(cfg_.at("media").at("advertise"));
-  const auto local = mcdata_media_->listen(
-      address, {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
-                [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-                [this] { mcdata_media_acknowledged_ = true; },
-       {},
-       [this](unsigned status, std::string_view comment) {
-         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
-       }});
+  const auto tls = mcdata_msrp_tls();
+  const auto local =
+      mcdata_media_->listen(address, mcdata_media_callbacks(true), mcdata_msrp_offer_tls() ? &tls : nullptr);
   MsrpMedia media;
   media.address = address;
   media.port = local.port;
   media.path = local.text();
+  media.secure = local.secure;
+  if (media.secure) media.fingerprint = mcdata_msrp_fingerprint(); // RFC 4975 section 14.4
   media.setup = "actpass"; // TS 24.282 clause 9.2.3.2.1 step 1g
   media.direction = "sendonly";
   media.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
@@ -97,24 +96,20 @@ MsrpMedia Client::mcdata_media_offer() {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.582 clause 6.1.1.2.1: the answer decides which endpoint connects.
+// TS 24.582 clauses 6.1.1.2.1 2., 6.1.2.2.1 2. and 7.1.2.1 2): the answer decides which endpoint connects: answered
+// "passive", this client is the active endpoint and connects (2.a); answered "active", it is the passive endpoint and
+// the server connects to the listener of its offer (2.b, mcdata_media_await).
 void Client::mcdata_media_connect(const MsrpMedia &answer) {
   const auto peer = msrp::parse_uri(answer.path);
   if (answer.setup == "active") {
-    mcdata_media_role_ = "passive"; // the peer connects to the listener we already hold
+    mcdata_media_await(peer, answer.fingerprint);
     return;
   }
   mcdata_media_role_ = "active";
+  if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
   const auto local = msrp::parse_uri(mcdata_media_->local().text());
-  mcdata_media_->connect(
-      peer, local,
-      {[this](const msrp::Message &message) { mcdata_media_incoming(message); },
-       [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-       [this] { mcdata_media_acknowledged_ = true; },
-       {},
-       [this](unsigned status, std::string_view comment) {
-         mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), true};
-       }});
+  const auto tls = mcdata_msrp_tls(peer.host, answer.fingerprint);
+  mcdata_media_->connect(peer, local, mcdata_media_callbacks(true), peer.secure ? &tls : nullptr);
 }
 
 //------------------------------------------------------------------------------
@@ -265,12 +260,19 @@ void Client::mcdata_session_priority_state(mcdata::Info &info, const std::string
     mcdata_priority_group_ = target;
     // TS 24.282 clause 6.2.8.1.1: an emergency group communication, with the MCData emergency state set.
     info.emergency = true;
-    info.alert = with_alert; // TS 24.282 clause 6.2.8.1.1 step 3a or step 4
+    // <alert-ind>: with the MCData emergency state clear (p2 3)a), 4)), or set and the alert state "MDEA 1: no-alert"
+    // (p1 3)a), 4)), "true" for an alert the user asked for, "false" otherwise. With the state set and an alert of the
+    // user's already outstanding (MDEA 2, 3 or 4) neither applies: no <alert-ind>, and the alert state is left alone.
+    const bool alert_ind = !mcdata_emergency_ || mdea_ == 1;
+    if (alert_ind)
+      info.alert = with_alert;
+    else
+      info.alert.reset();
     mdegc_ = 2;
     if (mdeg_ != 2) mdeg_ = 4;
     mcdata_session_emergency_ = true;
     mcdata_emergency_ = true;
-    if (with_alert) {
+    if (with_alert && alert_ind) {
       // TS 24.282 clause 6.2.8.1.1 step 3: the alert needs its own authorisation (clause 6.2.8.1.6) and location.
       require_mcdata_profile({"allow-activate-emergency-alert"});
       mdea_ = 2; // MDEA 2: emergency-alert-confirm-pending
@@ -525,6 +527,9 @@ void Client::mcdata_group_priority(bool emergency, bool enable, bool with_alert)
     info.emergency = enable;
     info.alert = false;
     if (enable) { // TS 24.282 clause 6.2.8.1.1
+      // with the MCData emergency state set and an alert of the user's outstanding (not "MDEA 1"), neither step 3 nor
+      // step 4 applies: no <alert-ind> (as in mcdata_session_priority_state)
+      if (mcdata_emergency_ && mdea_ != 1) info.alert.reset();
       mdegc_ = 2;
       if (mdeg_ != 2) mdeg_ = 4;
       mcdata_emergency_ = true;
@@ -547,6 +552,7 @@ void Client::mcdata_group_priority(bool emergency, bool enable, bool with_alert)
         info.originated_by = mcdata_group_alert_originator_;
       }
     } else if (mdea_ == 1) { // TS 24.282 clause 6.2.8.1.3 p3 (the first case): MDEA 1
+      info.alert.reset();       // p3 1): <emergency-ind> "false" only
       mdeg_ = 3;                // p3 3)
       mcdata_emergency_ = false; // p3 2)
     } else if (!with_alert) {

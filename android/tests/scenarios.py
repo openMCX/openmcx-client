@@ -391,6 +391,12 @@ class Lab:
             except Exception:
                 pass
             try:
+                vpre = (self.cmd(c, "video-pre-session", ok=False).get("result") or {})
+                if vpre.get("state") in ("established", "suspended", "establishing", "replaced"):
+                    self.cmd(c, "video-pre-release", ok=False)
+            except Exception:
+                pass
+            try:
                 if self.cmd(c, "video-status", ok=False).get("result", {}).get("active"):
                     self.cmd(c, "video-hangup", ok=False)
             except Exception:
@@ -753,7 +759,9 @@ class Lab:
         self.check("bob may not cancel alice's alert", "not allowed" in refused["result"] and "cancelled (" not in refused["result"] and
                    self.alert_from(B, "alice") is not None, result=refused["result"])
         r = self.cmd(A, "alert", "off")
-        self.check("alice cancels her alert everywhere", r["result"].startswith("Emergency alert cancelled") and not r["state"]["own"], result=r["result"])
+        # An alert ends with the server's receipt, after the 2xx (MCVideo: TS 24.281 §11.2.1.2).
+        self.wait("alice's own alert is down", lambda: not self.alerts(A)["own"])
+        self.check("alice cancels her alert everywhere", r["result"].startswith("Emergency alert cancelled"), result=r["result"])
         self.wait("alice's alert leaves bob's phone", lambda: self.alert_from(B, "alice") is None)
         self.check("bob no longer shows alice's alert", True)
         # bob raises one; alice, authorised, cancels it for him.
@@ -2040,8 +2048,8 @@ class Lab:
         done = {}
         t = threading.Thread(target=lambda: done.update(r=self.cmd(A, "video-transmit", "4", timeout=40)))
         t.start()
-        self.wait("bob receives alice's second transmission", lambda: (v := self.video(B)) and v["reception"] == "HAS_PERMISSION" or
-                  (v and v["receiving"]))
+        # Not the reception state: the permission of the first transmission outlasts its Idle (TS 24.581 §6.2.5).
+        self.wait("bob receives alice's second transmission", lambda: (v := self.video(B)) and v["receiving"])
         r = self.cmd(B, "video-reception-end")
         self.check("bob sends a Media reception end request", r["sent"] is True)
         self.wait("bob's reception ends with the response (T104 stopped)", lambda: (v := self.video(B)) and v["reception"] == "TERMINATED")
@@ -2268,6 +2276,150 @@ class Lab:
         self.check("alice and bob are affiliated to the MCVideo group at the end",
                    video_groups(A).get(GROUP) == "affiliated" and video_groups(B).get(GROUP) == "affiliated")
 
+    # MCVideo functional alias binding and remote group selection (the rights of the fixture's --mcvideo), and the MCVideo
+    # pre-established session (a lab made with --mcvideo-pre-established).
+
+    def v7_alias_binding(self) -> None:
+        """TS 24.281 §20.4.2.1: bob, with <allow-functional-alias-binding-with-group>, binds his MCVideo alias to the group
+        (§20.4.2.1.2) and unbinds it (§20.4.2.1.3), as the server's MV-FA-07; another alias while one is bound is refused
+        (warning 178); alice, without the right, sends nothing."""
+        alias, other = "sip:control-room.alias@mcx.test", "sip:patrol-car-12-camera.alias@mcx.test"
+        active = lambda c, a: a in (self.cmd(c, "mcvideo-fa", "use", "none")["active"] or [])
+        try:
+            for a in (alias, other):
+                self.cmd(B, "mcvideo-fa", "activate", a)
+                self.wait(f"bob's {a} is active", lambda a=a: active(B, a))
+            r = self.cmd(B, "mcvideo-fa", "bind", alias, GROUP)
+            self.check("bob binds his alias to the group", r["status"] == 200, result=r)
+            sent = self.last_sent(B, "MESSAGE sip:mcvideo") or ""
+            self.check("the binding MESSAGE goes to the MCVideo PSI" + ("" if self.protected else " with the alias and the group"),
+                       bool(sent) and (self.protected or ("fa-group-binding-req" in sent and alias in sent and GROUP in sent)), message=sent[-1200:])
+            r = self.cmd(B, "mcvideo-fa", "bind", other, GROUP, ok=False)
+            self.check("another alias is refused while one is bound (warning 178)", not r.get("ok") and "403" in r["error"] and "178" in r["error"], reply=r)
+            r = self.cmd(B, "mcvideo-fa", "unbind", alias, GROUP)
+            self.check("bob unbinds his alias", r["status"] == 200, result=r)
+            r = self.cmd(A, "mcvideo-fa", "bind", alias, GROUP, ok=False)
+            self.check("alice, without the right, sends no binding", not r.get("ok") and not self.last_sent(A, "MESSAGE sip:mcvideo", "fa-group-binding"), reply=r)
+        finally:
+            for a in (alias, other):
+                self.cmd(B, "mcvideo-fa", "deactivate", a, ok=False)
+
+    def v8_remote_group_selection(self) -> None:
+        """TS 24.281 §9.2.4, as the server's MV-SG-01 to MV-SG-03: alice changes bob's selected group to one he is not
+        affiliated to: he affiliates, selects it and reports success; his next call is on it; she changes it back. bob,
+        without a <RemoteGroupSelectionURIList>, sends no request."""
+        field = "sip:video-field@mcx.test"
+        bob = "sip:bob.mcvideo@mcx.test"
+        selection = lambda c: self.cmd(c, "video-selection")
+        outcome = lambda c, key, group: (o := selection(c)[key]) and o["outcome"] == "success" and o["target"] in (group, None) and o
+        if selection(B)["selected_group"] != GROUP:
+            self.cmd(B, "video-select", GROUP)
+        try:
+            r = self.cmd(A, "video-remote-select", bob, field, timeout=30)
+            self.check("alice's request for bob is accepted", r["status"] == 200, result=r)
+            self.wait("bob's selected group is changed", lambda: selection(B)["selected_group"] == field, timeout=20)
+            self.check("bob handled the request with success", bool(outcome(B, "handled", field)), selection=selection(B))
+            self.check("bob is affiliated to the new group", self.status(B)["mcvideo"]["affiliations"].get(field) == "affiliated",
+                       groups=self.status(B)["mcvideo"]["affiliations"])
+            first = self.wait("alice is told of the success", lambda: outcome(A, "outcome", field))
+            self.cmd(A, "video-affiliate", field, timeout=30)
+            call = self.cmd(B, "video-group", timeout=30)
+            self.check("bob's next group call is on it", call["state"] == "established" and call["group"] == field, call=call)
+            self.wait("alice is in bob's call", lambda: (v := self.video(A)) and v["state"] == "established" and v["group"] == field)
+            self.cmd(B, "video-hangup")
+            self.video_hangup(A)
+            self.video_idle([A, B])
+            self.cmd(A, "video-remote-select", bob, GROUP, timeout=30)
+            self.wait("bob's selected group is changed back", lambda: selection(B)["selected_group"] == GROUP, timeout=20)
+            self.wait("alice is told again", lambda: (o := selection(A)["outcome"]) and o["at"] != first["at"] and o["outcome"] == "success")
+            self.check("the change back succeeds", True)
+            r = self.cmd(B, "video-remote-select", "sip:alice.mcvideo@mcx.test", field, ok=False)
+            self.check("bob, without the right, sends no request", not r.get("ok") and selection(A)["selected_group"] != field, reply=r)
+        finally:
+            for c in (A, B):
+                self.cmd(c, "video-deaffiliate", field, ok=False, timeout=30)
+
+    def video_pre(self, client: str) -> dict:
+        return self.cmd(client, "video-pre-session") or {}
+
+    def video_pre_establish(self, client: str) -> dict:
+        p = self.video_pre(client)
+        if p.get("state") != "established":
+            p = self.cmd(client, "video-pre-establish", timeout=30)
+        self.check(f"{client}'s MCVideo pre-established session is established", p["state"] == "established" and p["usable"], pre=p)
+        return p
+
+    def video_pre_free(self, client: str, what: str) -> dict:
+        return self.wait(what, lambda: (p := self.video_pre(client)) and p.get("usable") and p, timeout=20)
+
+    def v9_pre_session_ambient(self) -> None:
+        """TS 24.281 §8 and §15.2.2: alice's ambient viewing calls over her pre-established session by REFER (§15.2.2.1),
+        left by REFER "BYE" (§15.2.2.3), the session kept; bob, with a session of his own, gets an INVITE with Replaces
+        naming it (RFC 3891), which is made again after the call; a private call stays on demand."""
+        if not self.needs("mcvideo_pre_established", "V9"):
+            return
+        bob = "sip:bob.mcvideo@mcx.test"
+        p = self.video_pre_establish(A)
+        for kind in ("remote", "local"):
+            call = self.cmd(A, "video-ambient", bob, *(["local"] if kind == "local" else []), timeout=30)
+            self.check(f"alice's {kind}-init ambient viewing call goes over her session",
+                       call["state"] == "established" and call["pre_established"] and call["ambient_type"] == f"{kind}-init", call=call)
+            b = self.wait("bob is in it", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+            self.check("bob's call is on demand", not b["pre_established"] and b["ambient_type"] == f"{kind}-init", call=b)
+            talker = B if kind == "remote" else A
+            self.wait(f"{talker} transmits by the implicit request", lambda: (self.video(talker) or {}).get("transmission") == "HAS_PERMISSION")
+            # local-init: the viewing user has the release capability or alice has (annex D.3), as the server says.
+            self.cmd(A if call["may_release"] else B, "video-hangup")
+            self.video_idle([A, B])
+            q = self.video_pre_free(A, "alice's session free again")
+            self.check("alice's session stays after the call", q["call_id"] == p["call_id"], pre=q)
+        call = self.cmd(A, "video-call", bob, timeout=30)
+        self.check("a private call is on demand", call["state"] == "established" and not call["pre_established"], call=call)
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        before = self.video_pre_establish(B)
+        self.cmd(A, "video-ambient", bob, timeout=30)
+        b = self.wait("bob is in alice's call", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+        self.wait("the call replaced bob's session", lambda: self.video_pre(B)["state"] == "replaced")
+        self.check("bob's call came by an INVITE, not over his session", not b["pre_established"], call=b)
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        after = self.video_pre_free(B, "bob's session made again")
+        self.check("bob's session is a new one", after["call_id"] != before["call_id"] and after["reestablished"] >= 1, pre=after)
+        for c in (A, B):
+            r = self.cmd(c, "video-pre-release", timeout=30)
+            self.check(f"{c} releases the session", r["state"] == "released", pre=r)
+
+    def v10_pre_session_adhoc(self) -> None:
+        """TS 24.281 §22.2.2.2: alice's ad hoc group video call over her pre-established session by REFER (§22.2.2.2.1);
+        bob, with a session, is invited to a normal call by re-INVITE in it (§22.2.2.2.2; mcvideo.pre_session_adhoc_reinvite); alice
+        releases the call for everyone by REFER (§22.2.3.2.1). With --priority, an emergency one, whose priority the
+        server's re-INVITE grants (§6.2.8.1.24). A call the network ends takes bob's session with it."""
+        if not self.needs("mcvideo_pre_established", "V10"):
+            return
+        others = ["sip:bob.mcvideo@mcx.test", "sip:client-c.mcvideo@mcx.test"]
+        for level in ["normal"] + (["emergency"] if self.meta.get("priority") else []):
+            self.video_pre_establish(A)
+            self.video_pre_establish(B)
+            call = self.cmd(A, "video-adhoc", *others, *([level] if level != "normal" else []), timeout=30)
+            self.check(f"alice's {level} ad hoc call goes over her session", call["state"] == "established" and call["pre_established"]
+                       and (call["group"] or "").startswith("sip:") and call["priority"] == level, call=call)
+            b = self.wait("bob is in the ad hoc call", lambda: (v := self.video(B)) and v["state"] == "established" and v)
+            # §6.3.2.2.6.1 1): an emergency call is not offered over the session.
+            self.check("bob's call came by re-INVITE in his session" if level == "normal" else "bob's emergency call came on demand",
+                       b["pre_established"] == (level == "normal") and b["session_type"] == "adhoc" and b["priority"] == level, call=b)
+            if level == "emergency":
+                self.wait("the re-INVITE grants the emergency (MVEAGC 3)", lambda: "MVEAGC 3" in json.dumps((self.video(A) or {}).get("states")))
+            r = self.cmd(A, "video-transmit", "2", timeout=30)
+            self.check("alice transmits on the session's ports", r.get("granted") is True, result=r)
+            self.wait("bob is told alice transmits", lambda: "taken by sip:alice.mcvideo@mcx.test" in self.video_events(B))
+            self.cmd(A, "video-adhoc-release")
+            self.video_idle([A, B])
+            self.video_pre_free(A, "alice's session free again")
+            self.check("alice's session stays after the call", True)
+        for c in (A, B):
+            self.cmd(c, "video-pre-release", ok=False, timeout=30)
+
     # Phase 6: location rules, group geographic areas and SEAL location reporting, on a lab made with
     # --location --functional-alias --location-rules (androidlab.location_rules: the areas below).
     HOME = ("48.0", "2.0")              # where every client starts (the fixture's positions)
@@ -2475,6 +2627,216 @@ class Lab:
         self.check("bob learns alice delivered it", n.get(MCDATA[A]) == "DELIVERED", notifications=n)
         a = self.last_media(A, "sds", False, "alice's terminating leg released", lambda c: c["state"] == "released")
         self.check("alice's terminating leg is released by the server", a["state"] == "released")
+
+    def mcdata_lab(self, words: str) -> None:
+        """One lab-only command to the MCData server's control FIFO ("lab <words>", openmcs-server
+        src/mcdata/lab_hooks.hpp), refused unless the lab was made with --mcdata-lab-hooks."""
+        container = f"{self.meta['project']}-mcdata-server-1"
+        r = subprocess.run(["docker", "exec", container, "openmcx-mcdata-server", "--config", "/config/mcdata-server.json",
+                            "--command", f"lab {words}"], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise Failed(f"lab {words}: {(r.stdout + r.stderr).strip()[:200]}")
+
+    def s68_media_server_active(self) -> None:
+        """TS 24.582 §6.1.1.2.1 2.b, §6.1.2.2.1 2.b, §7.1.2.1 2)b) (RFC 6135 §4, RFC 4145 §4): the MCData server answers
+        alice's media plane INVITE "a=setup:active" (its lab hook msrp-active) and connects to the MSRP URI of her
+        "actpass" offer; alice is the passive endpoint: she takes the server's binding SEND, then sends her standalone
+        SDS, her file and the messages of her SDS session on the server's connection. Bob receives each."""
+        if not self.needs("mcdata_lab_hooks", "S68"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+
+        def armed(what: str) -> int:
+            before = len([e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"])
+            self.mcdata_lab(f"msrp-active {alice}")
+            return before
+
+        def taken(what: str, before: int) -> None:
+            reactions = [e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"]
+            self.check(f"the server answered alice's {what} a=setup:active", len(reactions) > before and reactions[-1].get("user_id") == alice,
+                       reactions=reactions[-1:] if reactions else None)
+            failed = self.server_events("mcdata_lab_msrp_active_failed", "mcdata-server")
+            self.check(f"the server connected to alice for the {what}", not failed, failed=failed[-1:] if failed else None)
+
+        # A standalone SDS (TS 24.582 §6.1.1.2.1 2.b).
+        before = armed("standalone SDS")
+        text = f"Server connects {stamp}"
+        sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+        c = sent["communication"]
+        self.check("alice's SDS answered active is delivered", c["state"] == "delivered", communication=c)
+        self.check("alice was the passive MSRP endpoint", c.get("msrp_role") == "passive", communication=c)
+        taken("standalone SDS", before)
+        got = self.inbox_message(B, text)
+        self.check("bob receives it whole over the media plane", got["plane"] == "media" and got["sender"] == alice, got=got)
+        # A group file (TS 24.582 §7.1.2.1 2)b)); alice's one-to-one data limit is below a file, the group takes 2000 bytes.
+        local = Path("/tmp") / f"s68-{stamp}.bin"
+        local.write_bytes(bytes((i * 17) % 256 for i in range(1500)))
+        remote = f"/data/local/tmp/{local.name}"
+        self.devices[A].adb("push", str(local), remote)
+        self.devices[A].adb("shell", "chmod", "644", remote)
+        import hashlib
+        sha = hashlib.sha256(local.read_bytes()).hexdigest()
+        before = armed("file")
+        fd = self.cmd(A, "fd-media", f"group={GROUP}", remote, "name=active.bin", "mandatory", timeout=60)
+        self.check("alice's file answered active is sent", fd["state"] == "delivered", sent=fd)
+        f = self.last_media(A, "fd", True, "alice's file", lambda m: m["file"] == "active.bin")
+        self.check("alice was the passive MSRP endpoint of the file", f.get("msrp_role") == "passive", communication=f)
+        taken("file", before)
+        rx = self.last_media(B, "fd", False, "bob receives the file", lambda m: m["file"] == "active.bin" and m["state"] in ("received", "corrupt", "failed"), timeout=30)
+        self.check(f"bob receives the file whole on {GROUP}", rx["state"] == "received" and rx["sha256"] == sha and rx["group"] == GROUP, got=rx)
+        # An SDS session (TS 24.582 §6.1.2.2.1 2.b): both directions on the server's connection.
+        before = armed("SDS session")
+        opened = self.cmd(A, "sds-session", MCDATA[B])
+        self.check("alice's SDS session answered active is open", opened["state"] == "open", session=opened)
+        self.check("alice is the passive MSRP endpoint of the session", opened.get("msrp_role") == "passive", session=opened)
+        taken("SDS session", before)
+        self.last_media(B, "session", False, "bob's session open", lambda m: m["state"] == "open")
+        said = f"In the server's connection {stamp}"
+        self.cmd(A, "sds-session", "send", said)
+        got = self.inbox_message(B, said)
+        self.check("bob receives alice's message in the session", got["plane"] == "session" and got["sender"] == alice, got=got)
+        reply = f"Reply on the server's connection {stamp}"
+        self.cmd(B, "sds-session", "send", reply)
+        got = self.inbox_message(A, reply)
+        self.check("alice receives bob's reply on the connection the server opened", got["plane"] == "session" and got["sender"] == MCDATA[B], got=got)
+        self.cmd(A, "sds-session", "close")
+        self.last_media(B, "session", False, "bob's session released", lambda m: m["state"] == "released")
+
+    def s69_media_msrps(self) -> None:
+        """RFC 4975 §14 (msrps) with TS 24.282 §9.2.3.2.1 and TS 24.582 §6.1.1.2.1: alice asks for MSRP over TLS
+        (mcdata-msrps on): her offers are TCP/TLS/MSRP with her certificate's a=fingerprint (RFC 4975 §14.4). The MCData
+        server answers in kind: listening with TLS (alice connects, the TLS client), and, with its lab hook msrp-active,
+        connecting to alice as the TLS client (TS 24.582 §6.1.1.2.1 2.b), alice's certificate checked against her SDP
+        fingerprint. Her standalone SDS and the messages of her SDS session go over TLS either way; bob receives them."""
+        if not self.needs("mcdata_lab_hooks", "S69"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+        setting = self.cmd(A, "mcdata-msrps", "on")
+        self.check("alice asks for msrps and has her certificate's fingerprint", setting["msrps"] and
+                   str(setting.get("fingerprint") or "").startswith("sha-256 "), setting=setting)
+        try:
+            # The server listens with TLS; alice connects as the TLS client.
+            text = f"Over TLS to the server {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+            c = sent["communication"]
+            self.check("alice's msrps SDS is delivered, alice the active endpoint over TLS",
+                       c["state"] == "delivered" and c.get("msrp_role") == "active" and bool(c.get("security")), communication=c)
+            got = self.inbox_message(B, text)
+            self.check("bob receives it whole", got["plane"] == "media" and got["sender"] == alice, got=got)
+            # The server connects as the TLS client (msrp-active).
+            def reactions():
+                return [e for e in self.server_events("mcdata_lab_reaction", "mcdata-server") if e.get("reaction") == "msrp-active"]
+            before = len(reactions())
+            self.mcdata_lab(f"msrp-active {alice}")
+            text = f"The server connects over TLS {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, "--disposition", "delivery", timeout=60)
+            c = sent["communication"]
+            self.check("alice's msrps SDS answered active is delivered on the server's TLS connection",
+                       c["state"] == "delivered" and c.get("msrp_role") == "passive" and bool(c.get("security")), communication=c)
+            now = reactions()
+            self.check("the server answered a=setup:active to alice's msrps offer and connected with TLS",
+                       len(now) > before and now[-1].get("user_id") == alice and now[-1].get("tls") is True, reactions=now[-1:])
+            failed = self.server_events("mcdata_lab_msrp_active_failed", "mcdata-server")
+            self.check("the server's TLS connection to alice did not fail", not failed, failed=failed[-1:])
+            got = self.inbox_message(B, text)
+            self.check("bob receives the SDS alice sent on the server's TLS connection", got["sender"] == alice, got=got)
+            # An SDS session on the server's TLS connection, both directions.
+            self.mcdata_lab(f"msrp-active {alice}")
+            opened = self.cmd(A, "sds-session", MCDATA[B])
+            self.check("alice's msrps SDS session answered active is open over TLS", opened["state"] == "open" and
+                       opened.get("msrp_role") == "passive" and bool(opened.get("security")), session=opened)
+            self.last_media(B, "session", False, "bob's session open", lambda m: m["state"] == "open")
+            said = f"In the server's TLS connection {stamp}"
+            self.cmd(A, "sds-session", "send", said)
+            self.check("bob receives alice's message", self.inbox_message(B, said)["sender"] == alice)
+            reply = f"Reply over the server's TLS connection {stamp}"
+            self.cmd(B, "sds-session", "send", reply)
+            self.check("alice receives bob's reply on the TLS connection", self.inbox_message(A, reply)["sender"] == MCDATA[B])
+            self.cmd(A, "sds-session", "close")
+            self.last_media(B, "session", False, "bob's session released", lambda m: m["state"] == "released")
+        finally:
+            self.cmd(A, "mcdata-msrps", "off")
+
+    def s89_pre_session_server_active(self) -> None:
+        """TS 24.582 §12 (§12.2 with §6.2, §12.1 with §6.1.1.2.1 2.b) and TS 24.282 §18.3.2.2: the MCData server answers
+        alice's pre-established session "a=setup:active" (its lab hook msrp-active-pre) and connects to the session's
+        MSRP URI, alice's listener, for each communication over the session: her standalone SDS and group SDS (REFER,
+        §9.2.5.2.1.1, §9.2.5.3.1.1) and bob's SDS session offered over her session (§9.2.5.2.1.2), whose messages go both
+        ways on that connection. Then the same over TLS: alice's msrps session, the server the TLS client."""
+        if not self.needs("mcdata_lab_hooks", "S89"):
+            return
+        stamp = time.strftime("%H%M%S")
+        alice = MCDATA[A]
+
+        def fresh_active(what: str) -> dict:
+            if self.pre(A).get("state") == "established":
+                self.cmd(A, "mcdata-pre-release")
+                self.wait("alice's session released", lambda: self.pre(A).get("state") != "established", timeout=20)
+            self.mcdata_lab(f"msrp-active-pre {alice}")
+            p = self.cmd(A, "mcdata-pre-establish")
+            self.check(f"alice's {what} pre-established session is answered a=setup:active", p["state"] == "established"
+                       and p["setup"] == "active", pre=p)
+            self.wait(f"alice's {what} session usable", lambda: self.pre(A).get("usable"), timeout=20)
+            return self.pre(A)
+
+        def connects() -> int:
+            return len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("user_id") == alice])
+
+        try:
+            p = fresh_active("plain")
+            before = connects()
+            text = f"Server connects to the session {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, timeout=60)
+            c = sent["communication"]
+            self.check("alice's SDS over the session is delivered on the server's connection", c["state"] == "delivered"
+                       and c["pre_established"] and c.get("msrp_role") == "passive", sent=sent)
+            self.check("bob receives it", self.inbox_message(B, text)["sender"] == alice)
+            q = self.pre_free(A, "alice's session free again", p["terminated"] + 1)
+            gtext = f"Group over the active session {stamp}"
+            sent = self.cmd(A, "sds-media", f"group={GROUP}", gtext, timeout=60)
+            self.check("alice's group SDS over the session is delivered on a new connection",
+                       sent["communication"]["state"] == "delivered" and sent["communication"]["pre_established"], sent=sent)
+            for c in (B, C):
+                self.check(f"{c} receives the group SDS", self.inbox_message(c, gtext)["group"] == GROUP)
+            self.check("the server connected to alice's session once per communication", connects() >= before + 2,
+                       connects=connects() - before)
+            q = self.pre_free(A, "alice's session free after the group SDS", q["terminated"] + 1)
+            # Bob's SDS session offered over alice's session: the server connects to her listener.
+            opened = self.cmd(B, "sds-session", MCDATA[A])
+            self.check("bob's SDS session is open", opened["state"] == "open", session=opened)
+            leg = self.last_media(A, "session", False, "alice's leg over her session", lambda m: m["state"] == "open")
+            self.check("alice's leg is over her session, the server's connection", leg["pre_established"] and
+                       leg.get("msrp_role") == "passive", leg=leg)
+            said = f"Bob to alice's active session {stamp}"
+            self.cmd(B, "sds-session", "send", said)
+            self.check("alice receives bob's message", self.inbox_message(A, said)["sender"] == MCDATA[B])
+            reply = f"Alice replies on the server's connection {stamp}"
+            self.cmd(A, "sds-session", "send", reply)
+            self.check("bob receives alice's reply", self.inbox_message(B, reply)["sender"] == alice)
+            self.cmd(B, "sds-session", "close")
+            self.last_media(A, "session", False, "alice's leg released", lambda m: m["state"] == "released")
+            self.pre_free(A, "alice's session free after bob's session", q["terminated"] + 1)
+            failed = self.server_events("mcdata_pre_session_msrp_connect_failed", "mcdata-server")
+            self.check("no connection of the server to alice's session failed", not failed, failed=failed[-1:])
+            # The same over TLS.
+            self.cmd(A, "mcdata-msrps", "on")
+            p = fresh_active("msrps")
+            before = len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("tls")])
+            text = f"Server connects to the msrps session {stamp}"
+            sent = self.cmd(A, "sds-media", MCDATA[B], text, timeout=60)
+            c = sent["communication"]
+            self.check("alice's SDS over the msrps session is delivered on the server's TLS connection", c["state"] == "delivered"
+                       and c["pre_established"] and c.get("msrp_role") == "passive" and bool(c.get("security")), sent=sent)
+            self.check("bob receives it", self.inbox_message(B, text)["sender"] == alice)
+            after = len([e for e in self.server_events("mcdata_pre_session_msrp_connect", "mcdata-server") if e.get("tls")])
+            self.check("the server connected to alice's msrps session with TLS", after > before, connects=after - before)
+            self.pre_free(A, "alice's msrps session free again", p["terminated"] + 1)
+        finally:
+            self.cmd(A, "mcdata-msrps", "off")
+            if self.pre(A).get("state") == "established":
+                self.cmd(A, "mcdata-pre-release")
 
     def s61_media_group_sds(self) -> None:
         stamp = time.strftime("%H%M%S")
@@ -2773,7 +3135,8 @@ class Lab:
     def s72_pre_session_priority(self) -> None:
         # TS 24.282 §9.2.5.3.1.1 3A)-3D) with §6.2.8.1.1: an emergency group session with an alert over alice's session;
         # the location of the alert in the REFER's body (§6.2.8.1.1 3)b)); then its cancel by re-INVITE in the
-        # session's dialog (§6.2.8.1.3). Needs --priority.
+        # session's dialog (§6.2.8.1.3), which ends her alert too (3)b): the user's alert would otherwise stay up, and
+        # with it her emergency state, for the sessions below and the scenarios that follow). Needs --priority.
         self.cmd(A, "location-position", "48.85", "2.35", ok=False)
         p = self.pre_establish(A)
         opened = self.cmd(A, "sds-session", f"group={GROUP}", "emergency", "alert")
@@ -2781,8 +3144,11 @@ class Lab:
         for c in (B, C):
             leg = self.last_media(c, "session", False, f"{c} joins the emergency session", lambda x: x["state"] == "open")
             self.check(f"{c} learns the group's emergency", leg["emergency"], leg=leg)
-        cancelled = self.cmd(A, "sds-session-priority", "emergency", "off")
+        cancelled = self.cmd(A, "sds-session-priority", "emergency", "off", "alert")
         self.check("alice cancels the emergency within the session", not cancelled["emergency"], session=cancelled)
+        up = lambda: GROUP in (self.alerts(A)["mea"].get("mcdata") or {}) or self.alerts(A)["emergency_state"].get("mcdata")
+        self.wait("alice's alert ends with the emergency", lambda: not up(), timeout=15)
+        self.check("alice's alert and emergency state end with the emergency", not up(), alerts=self.alerts(A)["mea"])
         for c in (B, C):
             self.last_media(c, "session", False, f"{c} learns the cancel", lambda x: x["state"] == "open" and not x["emergency"])
         self.cmd(A, "sds-session", "close")
@@ -2922,45 +3288,6 @@ class Lab:
             for c in (A, B):
                 self.cmd(c, "pre-session-release", ok=False)
 
-    def s96_pre_protected_first_to_answer(self) -> None:
-        # TS 24.379 §11.1.1.2.2.1 with TS 33.180 §7.2.4 on a protected lab: alice's first-to-answer call over her session
-        # is a REFER without key material (one entry per invitee); the participating function's re-INVITE in the session
-        # (re-INVITE step 1) a)) brings the I_MESSAGE of the invitee that answered, whose PCK keys the speech both ways
-        # (CS-ID 0 for the caller's streams, TS 33.180 annex E.1.3).
-        # The first-to-answer right of client-a: the private call policy (--private-services or --priority). The server
-        # needs the fix of test/b8-android-mcptt (openmcs-server): before it, a REFER with a Resource-Priority had the
-        # participating function send its §6.3.2.1.8.5 re-INVITE ahead of the key re-INVITE, which then failed (an
-        # offer pending) and ended the call by Disconnect.
-        if not (self.meta.get("priority") or self.needs("private_services", "S96")):
-            return
-        self.mcptt_pre_establish(A)
-        result: dict = {}
-        t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "first-to-answer", MCPTT[B], MCPTT[C], ok=False, timeout=40)))
-        t.start()
-        for c in (B, C):
-            self.ringing(c)
-        # The REFER with the invitees' resource list (its MCPTT-Info encrypted under the CSK, TS 24.379 §6.6.2.1).
-        refer = self.last_sent(A, "REFER ", "<cid:") or ""
-        self.check("alice's first-to-answer call is a REFER over her session, without a=key-mgmt",
-                   bool(refer) and MCPTT[B] in refer and MCPTT[C] in refer and "key-mgmt" not in refer and not self.last_sent(A, "INVITE ", "<session-type>first-to-answer"))
-        self.cmd(B, "answer")
-        t.join()
-        r = (result.get("r") or {}).get("result") or {}
-        self.check("alice's call is established over her session with bob, protected", (result.get("r") or {}).get("ok")
-                   and r.get("pre_established") and r.get("peer") == MCPTT[B] and r.get("protected"), result=result.get("r"))
-        got = self.established(B)
-        self.check("bob's PCK is the one alice took from the re-INVITE", got.get("pck_id") is not None
-                   and (self.call(A) or {}).get("pck_id") == got.get("pck_id"), alice=(self.call(A) or {}).get("pck_id"), bob=got.get("pck_id"))
-        self.check("alice took the PCK from the re-INVITE in her session",
-                   any("first-to-answer PCK" in e for e in self.cmd(A, "events", "200")))
-        self.wait("client-c is no longer ringing", lambda: self.call(C) is None, timeout=10)
-        self.talk_and_verify(A, [B], seconds=2)
-        self.talk_and_verify(B, [A], seconds=2)
-        self.hangup(A)
-        self.idle_everywhere([A, B, C])
-        self.mcptt_pre_free(A, "alice's session free after the call")
-        self.cmd(A, "pre-session-release")
-
     def s76_pre_connect(self) -> None:
         # TS 24.379 §10.1.1.2.2.2 by Connect (automatic commencement, TS 24.380 §9.2.2.3.2): bob holds a session; alice's
         # on-demand group call reaches him over it; the call's end is a Disconnect (§9.2.2.4.5).
@@ -2978,6 +3305,66 @@ class Lab:
         q = self.mcptt_pre_free(B, "bob's session free after the Disconnect")
         self.check("bob's session was told by Disconnect", "Disconnect" in (q.get("last_control") or ""), pre=q)
         self.cmd(B, "pre-session-release")
+
+    def s130_pre_ice(self) -> None:
+        # TS 24.379 §8.2.1 with RFC 8445 (as the Linux client): each client's pre-established session runs ICE as the
+        # controlling agent; the participating function's agent (controlled) completes, and so does the client's. The
+        # calls over the sessions then go on the selected pairs.
+        before = len(self.server_events("pre_established_session_ice"))
+        for c in (A, B):
+            self.mcptt_pre_establish(c)
+        for c in (A, B):
+            p = self.wait(f"{c}'s session ICE completed", lambda c=c: (p := self.mcptt_pre(c)).get("ice") == "completed" and p, timeout=20)
+            self.check(f"{c}'s ICE selected the server's speech address", bool(p.get("ice_selected")) and not p.get("ice_needs_updated_offer"), pre=p)
+        users = {MCPTT[A], MCPTT[B]}
+        done = self.wait("the server's ICE completed for both sessions", lambda: (
+            e := [x for x in self.server_events("pre_established_session_ice")[before:] if x.get("user_id") in users])
+            and {x["user_id"] for x in e if x.get("state") == "completed"} == users and e, timeout=20)
+        self.check("the server's pre-established session ICE is completed, never failed",
+                   all(x.get("state") == "completed" for x in done), events=done)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's leg arrived over his session", got["pre_established"], call=got)
+        self.established(C)
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        for c in (A, B):
+            p = self.mcptt_pre_free(c, f"{c}'s session free after the call")
+            self.check(f"{c}'s ICE stays completed after the call (keep-alives)", p.get("ice") == "completed", pre=p)
+            self.cmd(c, "pre-session-release")
+
+    def s131_pre_ice_nat(self) -> None:
+        # RFC 8445 behind a NAT (a lab made with --nat-client client-a: alice's phone on its own network, mapped by a
+        # router with MASQUERADE): her session's SDP names her private address, which the server cannot reach. ICE
+        # completes all the same: the server learns her mapped address as a peer-reflexive candidate (§7.3.1.3) and
+        # her agent its own (§7.2.5.3.1). Her call over the session then has speech and floor control both ways,
+        # sent by the server to the selected pair (no latching on these legs).
+        if not self.needs("nat_clients", "S131"):
+            return
+        nat = self.meta["nat_clients"].get(A)
+        self.check("alice is the client behind the NAT", bool(nat), nat=self.meta["nat_clients"])
+        before = len(self.server_events("pre_established_session_ice"))
+        self.mcptt_pre_establish(A)
+        p = self.wait("alice's session ICE completed", lambda: (p := self.mcptt_pre(A)).get("ice") == "completed" and p, timeout=25)
+        self.check("alice's nominated local candidate is the NAT's mapping, not her SDP's address (RFC 8445 §8.1.2)",
+                   p.get("ice_needs_updated_offer") is True, pre=p)
+        done = self.wait("the server's ICE completed for alice's session", lambda: (
+            e := [x for x in self.server_events("pre_established_session_ice")[before:] if x.get("user_id") == MCPTT[A]]) and e,
+            timeout=20)
+        self.check("the server's ICE of alice's session is completed", [x.get("state") for x in done] == ["completed"], events=done)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's group call goes over her session", call["state"] == "established" and call["pre_established"], call=call)
+        self.established(B)
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        q = self.mcptt_pre_free(A, "alice's session free after the call")
+        self.check("alice's ICE stays completed", q.get("ice") == "completed", pre=q)
+        self.cmd(A, "pre-session-release")
 
     def s77_pre_private(self) -> None:
         # TS 24.379 §11.1.1.2.2.1: alice's private call over her session (Answer-Mode Auto in the entry).
@@ -3384,6 +3771,64 @@ class Lab:
         finally:
             self.cmd(A, "location-position", "clear", ok=False)
 
+    def s120_acknowledged_call(self) -> None:
+        """TS 24.379 §6.3.3.3 on a lab made with --fixture-arg=--acknowledged-groups (openmcs-server
+        tools/prepare-prearranged-test.py add_acknowledged_groups): the groups <group>-ackproceed and <group>-ackabandon
+        have bob as their required member (<on-network-required>), timer TNG1 of 4 s and one member enough to start;
+        alice's user profile has <allow-to-receive-non-acknowledged-users-information>. Bob answers manually and stays
+        silent. "proceed": alice's call is answered 200 (OK) with warning 111 once TNG1 expires, shown as proceeded
+        without all required members, and the SIP INFO request that follows its ACK lists bob in <non-acknowledged-user>,
+        answered 200 (OK) and shown with the call; client-c is in the call. "abandon": alice's call fails with 480 and
+        warning 112, shown as abandoned."""
+        if "--acknowledged-groups" not in (self.meta.get("fixture_args") or []):
+            print("  [SKIP] S120 needs a lab made with --fixture-arg=--acknowledged-groups")
+            self.skipped_parts.append("S120 (no --fixture-arg=--acknowledged-groups)")
+            return
+        proceed, abandon = GROUP.replace("@", "-ackproceed@"), GROUP.replace("@", "-ackabandon@")
+        clients = (A, B, C)
+        for c in clients:
+            self.cmd(c, "monitor", proceed, abandon)
+            s = self.wait(f"{c} affiliated to the acknowledged groups", lambda c=c: (s := self.status(c)) and all(
+                s["mcptt"]["affiliations"].get(g) == "affiliated" for g in (proceed, abandon)) and s, timeout=20)
+            self.check(f"{c} is affiliated to {proceed} and {abandon}", bool(s))
+        self.cmd(B, "answer-mode", "manual")
+        try:
+            started = time.monotonic()
+            call = self.cmd(A, "group", proceed, timeout=40)
+            took = time.monotonic() - started
+            ack = call.get("acknowledged_call") or {}
+            self.check("alice's call on the 'proceed' group is established", call["state"] == "established", call=call["state"])
+            self.check("its 200 (OK) waited for TNG1 (4 s) while bob stayed silent", took >= 3.5, seconds=round(took, 1))
+            self.check("alice is shown the call proceeded without all required members (warning 111, §6.3.3.3 1) a) ii))",
+                       ack.get("proceeded_without_required") is True, acknowledged_call=ack)
+            got = self.wait("the <non-acknowledged-user> list", lambda: (c := self.call(A)) and
+                            (c.get("acknowledged_call") or {}).get("non_acknowledged_users") and c, timeout=10)
+            users = got["acknowledged_call"]["non_acknowledged_users"]
+            self.check("the SIP INFO request's <non-acknowledged-user> list names bob, shown with alice's call (§6.3.3.3)",
+                       users == [MCPTT[B]], users=users)
+            info = [b for b in self.sip_trace(A).split("----- ") if " send" in b.split("\n", 1)[0]
+                    and b.split("\n", 1)[-1].startswith("SIP/2.0 200")
+                    and "CSeq:" in b and " INFO" in b.split("CSeq:", 1)[1].split("\n", 1)[0]]
+            self.check("alice answered the SIP INFO request 200 (OK) (RFC 6086)", bool(info))
+            self.check("client-c is in the call", bool(self.established(C)))
+            ringing = self.call(B)
+            self.check("bob was invited and has not answered", bool(ringing) and ringing["state"] == "ringing", call=ringing)
+            if ringing:
+                self.cmd(B, "reject", ok=False)
+            self.hangup(A)
+            self.idle_everywhere([A, B, C])
+            r = self.cmd(A, "group", abandon, ok=False, timeout=40)
+            self.check("alice's call on the 'abandon' group fails with 480 and warning 112 (§6.3.3.3 2) a))",
+                       not r.get("ok") and "480" in (r.get("error") or "") and "112" in (r.get("error") or ""), error=r.get("error"))
+            last = self.last_released(A) or {}
+            self.check("alice is shown the call was abandoned", (last.get("acknowledged_call") or {}).get("outcome") == "abandoned",
+                       acknowledged_call=last.get("acknowledged_call"))
+            self.idle_everywhere([A, B, C])
+        finally:
+            self.cmd(B, "answer-mode", "automatic", ok=False)
+            for c in clients:
+                self.cmd(c, "monitor", "none", ok=False)
+
     def s93_register_authorisation(self) -> None:
         """TS 24.379, TS 24.281 and TS 24.282 §7.2.1 with §7.3.2 on a lab made with --fixture-arg=--register-auth
         (`mcptt.authorise_by_register` for every client): each service is authorised by a REGISTER on the client's
@@ -3779,6 +4224,274 @@ class Lab:
             self.check(f"{c} refused no received XML content", self.mcptt_csk(c)["refused"] == refused[c],
                        before=refused[c], now=self.mcptt_csk(c)["refused"])
 
+    def s105_pre_adhoc_after_alert(self) -> None:
+        """TS 24.379 §17.2.2.2.1 9) on a lab made with --pre-established and --priority (alice has the fixture's ad hoc
+        priority and alert rights): alice's ad hoc group emergency alert (§12.1A.1.1), then her call that follows it,
+        over her pre-established session: a REFER whose resource list has the alert's ad hoc group as its single entry
+        (9) a)-c)) and whose MCPTT-Info has <adhoc-grp-emg-alert-grp-ind> "true" (9) d)), no list of users and no
+        criteria (NOTE 5); an emergency ad hoc group call in the emergency state the alert set (10), §6.2.8.1.21). The
+        server invites the alert's participants (§17.4.2.2 12) d)); the call ends by REFER "BYE" and the session stays."""
+        if not self.needs("priority", "S105") or not self.needs("pre_established", "S105"):
+            return
+        self.cmd(A, "location-position", "48.8566", "2.3522")
+        try:
+            r = self.cmd(A, "adhoc-alert", f"affiliated:{GROUP}", "mcptt")
+            self.check("alice's ad hoc alert is sent", r["result"].startswith("Ad hoc alert sent"), result=r["result"])
+            self.wait("alice's ad hoc alert initiated (AH-MEA 3)",
+                      lambda: self.alerts(A).get("adhoc_alert_state") == "AH-MEA 3: adhoc-emergency-alert-initiated" or None, timeout=10)
+            self.wait("bob receives the ad hoc alert", lambda: (x := self.alert_from(B, "alice")) and x["adhoc"] and x)
+            alert_group = ((self.alerts(A).get("adhoc") or {}).get("mcptt") or {}).get("group") or ""
+            p = self.mcptt_pre_establish(A)
+            # Alice's MCPTT INVITEs following an alert (S103's MCData ones on demand carry the indication too).
+            invites = lambda: sum(1 for b in self.sip_trace(A).split("----- ") if "\n" in b and b.split("\n", 1)[0].endswith(" send")
+                                  and b.split("\n", 1)[1].startswith("INVITE ") and "adhoc-grp-emg-alert-grp-ind" in b and "mcptt-info" in b)
+            before = invites()
+            call = self.cmd(A, "adhoc", "alert-group", timeout=30)
+            refer = self.last_sent(A, "REFER ", "adhoc-grp-emg-alert-grp-ind") or ""
+            self.check("alice's call following her alert goes over her pre-established session",
+                       call["state"] == "established" and call["pre_established"] and call.get("group") == alert_group
+                       and alert_group.startswith("sip:"), call=call, group=alert_group)
+            entries = re.findall(r'<entry\s+uri="([^"?]*)', refer)
+            self.check("its REFER names the alert's ad hoc group as the single resource-list entry, <adhoc-grp-emg-alert-grp-ind> "
+                       "true (§17.2.2.2.1 9))", entries == [alert_group] and self.mcptt_bool(refer, "adhoc-grp-emg-alert-grp-ind") is True
+                       and "Refer-To: <cid:" in refer and "multiple-refer" in refer, entries=entries, refer=refer[-1500:])
+            self.check("no criteria, an emergency ad hoc group call (10))", "call-participants-criteria" not in refer
+                       and self.mcptt_bool(refer, "adhoc-emergency-ind") is True and call["priority"] == "emergency", call=call)
+            self.check("no MCPTT INVITE on demand for it", invites() == before, before=before, after=invites())
+            for c in (B, C):
+                try:
+                    got = self.established(c)
+                except Failed:
+                    got = self.call(c) or {}
+                self.check(f"{c}, a participant of the alert, is invited (§17.4.2.2 12) d))",
+                           got.get("type") == "adhoc" and got.get("group") == alert_group, call=got)
+            self.talk_and_verify(A, [B, C], seconds=2)
+            self.talk_and_verify(B, [A, C], seconds=2)
+            self.cmd(A, "adhoc-release")
+            self.idle_everywhere([A, B, C])
+            q = self.mcptt_pre_free(A, "alice's session free after the call")
+            self.check("the session stays after the call", q["call_id"] == p["call_id"], pre=q)
+            self.cmd(A, "pre-session-release")
+            self.cmd(A, "adhoc-alert", "cancel")
+            self.wait("alice's ad hoc alert ended (AH-MEA 1)",
+                      lambda: self.alerts(A).get("adhoc_alert_state") == "AH-MEA 1: no-adhoc-alert" or None, timeout=15)
+        finally:
+            self.cmd(A, "location-position", "clear", ok=False)
+
+    def gms_rekey(self, group: str) -> bool:
+        """The lab's GMS starts a new GMK epoch for [group] (TS 33.180 §5.7.2): it keeps the current epoch of each group in
+        its data directory (group-key-<SHA-256 of the group ID>.json) and makes a new one, activation time now, at its
+        next GKTP request once that is gone; the MCPTT server polls it and NOTIFYs the subscribers (TS 24.481
+        §6.3.13.3.3), as the conformance suite's gmk_rekey."""
+        import hashlib
+        container = f"{meta(self.name)['project']}-gms-1"
+        name = "group-key-" + hashlib.sha256(group.encode()).hexdigest() + ".json"
+        out = subprocess.run(["docker", "exec", container, "rm", f"/data/{name}"], capture_output=True, text=True, timeout=60)
+        return out.returncode == 0
+
+    def s106_gmk_rekey_in_call(self) -> None:
+        """TS 33.180 §5.7.1, §5.7.2, §7.4.2 and TS 24.380 §13.3.3 1. A) on a lab made with --protected: a new GMK of the
+        group (the GMS's new epoch, notified by GKTP NOTIFY) during a protected group call re-keys it at every member:
+        the call holds both GMKs and sends under the new one from its Activation time; the speech and floor control go
+        on across the change; received speech under either GMK is opened (no growing protection failures)."""
+        if not self.needs("protected", "S106"):
+            return
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call is established", call["state"] == "established" and call.get("protected") is True, call=call)
+        for c in (B, C):
+            self.established(c)
+        self.talk_and_verify(A, [B, C], seconds=2)
+        before = {c: self.call(c) for c in (A, B, C)}
+        old = {c: before[c].get("gmk_id") for c in (A, B, C)}
+        self.check("every member keys the call with the group's GMK", None not in old.values() and len(set(old.values())) == 1, gmk=old)
+        self.check("the lab's GMS starts a new GMK epoch for the group", self.gms_rekey(GROUP))
+        for c in (A, B, C):
+            got = self.wait(f"{c}'s call is re-keyed with the new GMK", lambda c=c: (x := self.call(c)) and len(x.get("gmk_ids") or []) >= 2
+                            and x.get("gmk_id") not in (None, old[c]) and x, timeout=30)
+            self.check(f"{c} holds both GMKs and sends under the new one", got["gmk_ids"][0] == old[c] and got["gmk_id"] == got["gmk_ids"][-1],
+                       gmk_ids=got.get("gmk_ids"), gmk_id=got.get("gmk_id"))
+        new = {c: self.call(c).get("gmk_id") for c in (A, B, C)}
+        self.check("the members agree on the new GMK", len(set(new.values())) == 1, gmk=new)
+        self.check("the call is still established at every member", all(self.call(c)["state"] == "established" for c in (A, B, C)))
+        failures = {c: self.call(c).get("protection_failures") or 0 for c in (A, B, C)}
+        self.talk_and_verify(B, [A, C], seconds=2)
+        self.talk_and_verify(A, [B, C], seconds=2)
+        self.talk_and_verify(C, [A, B], seconds=2)
+        after = {c: self.call(c).get("protection_failures") or 0 for c in (A, B, C)}
+        self.check("no speech packet failed to open after the change", after == failures, before=failures, after=after)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        # The next call is keyed with the new GMK from the start (TS 33.180 §5.7.1).
+        call = self.cmd(A, "group", GROUP)
+        self.check("the next call uses the new GMK", call.get("gmk_id") == new[A], call={k: call.get(k) for k in ("gmk_id", "gmk_ids")})
+        self.established(B)
+        self.talk_and_verify(A, [B], seconds=2)
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+
+    def s107_pre_protected_connect(self) -> None:
+        """TS 24.380 §9.2.2.3.2 with TS 33.180 §7.3 and §7.2.1 (as the Linux client) on a lab made with --pre-established
+        --protected: bob holds a pre-established session (offered RTP/SAVP); alice's protected group call reaches him by
+        Connect over it, keyed with the group's GMK; her protected private call reaches him by Connect carrying her PCK in
+        the PCK I_MESSAGE field, which he authenticates as from alice and keys the call with. The speech is opened at
+        each end; the calls end by Disconnect, leaving the session free."""
+        if not self.needs("protected", "S107") or not self.needs("pre_established", "S107"):
+            return
+        self.mcptt_pre_establish(B)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call (on demand) is established",
+                   call["state"] == "established" and call.get("protected") is True and not call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's leg arrived by Connect over his session, keyed with the group's GMK",
+                   got["pre_established"] and got["group"] == GROUP and got.get("protected") is True and got.get("gmk_id") == call.get("gmk_id"),
+                   call={k: got.get(k) for k in ("pre_established", "group", "protected", "gmk_id")}, alice_gmk=call.get("gmk_id"))
+        self.check("bob's session is in use", self.mcptt_pre(B)["control"] == "in-use")
+        self.established(C)
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0), call=self.call(B))
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(B, "bob's session free after the group call")
+        call = self.cmd(A, "private", MCPTT[B])
+        self.check("alice's protected private call (on demand) is established",
+                   call["state"] == "established" and call.get("protected") is True and not call["pre_established"], call=call)
+        got = self.established(B)
+        self.check("bob's private call arrived by Connect over his session, keyed with alice's PCK",
+                   got["pre_established"] and got.get("protected") is True and got.get("pck_id") is not None,
+                   call={k: got.get(k) for k in ("pre_established", "protected", "type", "pck_id")})
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0), call=self.call(B))
+        self.hangup(A)
+        self.idle_everywhere([A, B])
+        self.mcptt_pre_free(B, "bob's session free after the private call")
+        self.cmd(B, "pre-session-release")
+
+    def s108_pre_protected_originated(self) -> None:
+        """On a lab made with --pre-established --protected, as the Linux client: protected calls this client originates go
+        over its pre-established session (TS 24.379 §10.1.1.2.2.1, §11.1.1.2.2.1): a group call under the group's GMK; a
+        private call whose PCK is in the REFER entry's SDP offer (step 8 c) i)); a first-to-answer call keyed by the
+        participating function's re-INVITE with the PCK of the invitee that answered (re-INVITE step 1) a)). And a
+        protected private call offered by re-INVITE in the called user's session (manual commencement, §11.1.1.2.2.2) is
+        keyed with the caller's PCK of the offer. The speech is opened at each end."""
+        if not self.needs("protected", "S108") or not self.needs("pre_established", "S108"):
+            return
+        self.mcptt_pre_establish(A)
+        call = self.cmd(A, "group", GROUP)
+        self.check("alice's protected group call goes over her session, keyed with the group's GMK",
+                   call["state"] == "established" and call["pre_established"] and call.get("protected") is True and call.get("gmk_id"),
+                   call={k: call.get(k) for k in ("state", "pre_established", "protected", "gmk_id")})
+        for c in (B, C):
+            got = self.established(c)
+            self.check(f"{c} keys it with the same GMK", got.get("gmk_id") == call.get("gmk_id"), gmk=got.get("gmk_id"))
+        self.talk_and_verify(A, [B, C])
+        self.talk_and_verify(B, [A, C])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(A, "alice's session free after the group call")
+        call = self.cmd(A, "private", MCPTT[B])
+        self.check("alice's protected private call goes over her session", call["state"] == "established" and call["pre_established"]
+                   and call.get("protected") is True, call={k: call.get(k) for k in ("state", "pre_established", "protected")})
+        import urllib.parse
+        refer = urllib.parse.unquote(self.last_sent(A, "REFER ", MCPTT[B].split("@")[0].split(":")[1]) or "")
+        self.check("the REFER entry's SDP offer carries the PCK (RTP/SAVP, a=key-mgmt)", "key-mgmt:mikey" in refer and "RTP/SAVP" in refer)
+        got = self.established(B)
+        self.check("bob's call is keyed with alice's PCK", got.get("protected") is True and got.get("pck_id") is not None, call=got.get("pck_id"))
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0))
+        self.hangup(A)
+        self.idle_everywhere([A, B])
+        self.mcptt_pre_free(A, "alice's session free after the private call")
+        # First-to-answer over alice's session: the PCK of the invitee that answered comes in a re-INVITE.
+        result: dict = {}
+        t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "first-to-answer", MCPTT[B], MCPTT[C], ok=False, timeout=40)))
+        t.start()
+        for c in (B, C):
+            self.ringing(c)
+        # TS 33.180 §7.2.4.2: the REFER names the invitees and carries no key material.
+        refer = self.last_sent(A, "REFER ", "<cid:") or ""
+        self.check("alice's first-to-answer call is a REFER over her session, without a=key-mgmt",
+                   bool(refer) and MCPTT[B] in refer and MCPTT[C] in refer and "key-mgmt" not in refer
+                   and not self.last_sent(A, "INVITE ", "<session-type>first-to-answer"))
+        self.cmd(B, "answer")
+        t.join()
+        r = result.get("r") or {}
+        fta = r.get("result") or {}
+        self.check("alice's protected first-to-answer call goes over her session and is established with bob",
+                   r.get("ok") and fta.get("pre_established") and fta.get("peer") == MCPTT[B] and fta.get("protected") is True, result=r)
+        self.check("it is keyed with bob's PCK from the participating function's re-INVITE",
+                   fta.get("pck_id") is not None and "first-to-answer key re-INVITE" in " ".join(self.cmd(A, "events", "200")), pck=fta.get("pck_id"))
+        got = self.established(B)
+        self.check("bob's PCK is the one alice took from the re-INVITE", got.get("pck_id") is not None
+                   and fta.get("pck_id") == got.get("pck_id"), alice=fta.get("pck_id"), bob=got.get("pck_id"))
+        self.wait("carol is no longer ringing", lambda: self.call(C) is None, timeout=15)
+        self.talk_and_verify(A, [B])
+        self.talk_and_verify(B, [A])
+        self.hangup(A)
+        self.idle_everywhere([A, B, C])
+        self.mcptt_pre_free(A, "alice's session free after the first-to-answer call")
+        self.cmd(A, "pre-session-release")
+        # Manual commencement over bob's session: the call offered by re-INVITE with alice's PCK.
+        self.mcptt_pre_establish(B)
+        self.cmd(B, "answer-mode", "manual")
+        try:
+            result = {}
+            t = threading.Thread(target=lambda: result.update(r=self.cmd(A, "private", MCPTT[B], "manual", ok=False, timeout=40)))
+            t.start()
+            ringing = self.wait("bob rings over his session", lambda: (c := self.call(B)) and c["state"] == "ringing" and c)
+            self.check("bob's ringing protected call is over his session", ringing["pre_established"], call=ringing)
+            self.cmd(B, "answer")
+            t.join(30)
+            r = result.get("r") or {}
+            self.check("alice's call is answered", r.get("ok") and r["result"]["state"] == "established", error=r.get("error"))
+            got = self.established(B)
+            self.check("bob's call offered by re-INVITE is keyed with alice's PCK", got["pre_established"] and got.get("protected") is True
+                       and got.get("pck_id") is not None, call={k: got.get(k) for k in ("pre_established", "protected", "pck_id")})
+            self.talk_and_verify(A, [B])
+            self.talk_and_verify(B, [A])
+            self.check("bob opened every speech packet", not (self.call(B).get("protection_failures") or 0))
+            self.hangup(A)
+            self.idle_everywhere([A, B])
+            self.mcptt_pre_free(B, "bob's session free after the manual call")
+        finally:
+            self.cmd(B, "answer-mode", "automatic")
+            self.cmd(B, "pre-session-release")
+
+    def v11_gmk_rekey_in_call(self) -> None:
+        """TS 33.180 §5.7.1, §5.7.2, §7.4.2 with TS 24.581 §13.3.3 on a lab made with --protected --mcvideo: a new GMK of the
+        group (the GMS's new epoch, notified by GKTP NOTIFY) during a protected MCVideo group call re-keys it at both
+        members (as the Linux client's mcvideo/service.cpp): the call holds both GMKs and sends under the new one; the
+        transmission control goes on across the change; the next call is keyed with the new GMK."""
+        if not self.needs("protected", "V11"):
+            return
+        self.cmd(A, "video-group", GROUP, timeout=30)
+        got = {}
+        for c in (A, B):
+            got[c] = self.wait(f"{c}'s protected video group call is up", lambda c=c: (v := self.video(c)) and v["state"] == "established" and v)
+        old = {c: got[c].get("gmk_id") for c in (A, B)}
+        self.check("both members key the video call with the group's GMK", all(got[c].get("protected") for c in (A, B)) and
+                   None not in old.values() and len(set(old.values())) == 1, gmk=old)
+        self.check("the lab's GMS starts a new GMK epoch for the group", self.gms_rekey(GROUP))
+        for c in (A, B):
+            v = self.wait(f"{c}'s video call is re-keyed with the new GMK", lambda c=c: (x := self.video(c)) and len(x.get("gmk_ids") or []) >= 2
+                          and x.get("gmk_id") not in (None, old[c]) and x, timeout=30)
+            self.check(f"{c} holds both GMKs and sends under the new one", v["gmk_ids"][0] == old[c] and v["gmk_id"] == v["gmk_ids"][-1],
+                       gmk_ids=v.get("gmk_ids"), gmk_id=v.get("gmk_id"))
+        new = {c: self.video(c).get("gmk_id") for c in (A, B)}
+        self.check("the members agree on the new GMK", len(set(new.values())) == 1, gmk=new)
+        r = self.cmd(A, "video-transmit", "2", timeout=30)
+        self.check("alice is granted a transmission after the change", r.get("granted") is True, result=r)
+        self.wait("bob receives it", lambda: "taken by sip:alice.mcvideo@mcx.test" in " ".join(self.video_events(B)))
+        self.check("the call is still established at both members", all(self.video(c)["state"] == "established" for c in (A, B)))
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+        call = self.cmd(A, "video-group", GROUP, timeout=30)
+        self.check("the next video call uses the new GMK", call.get("gmk_id") == new[A], call={k: call.get(k) for k in ("gmk_id", "gmk_ids")})
+        self.cmd(A, "video-hangup")
+        self.video_idle([A, B])
+
     SCENARIOS = {"S1": s1_startup, "S2": s2_private_automatic, "S3": s3_private_manual, "S4": s4_group, "S5": s5_adhoc, "S6": s6_sds,
                  "S7": s7_refresh_and_recovery, "S8": s8_lifecycle, "S9": s9_impaired, "S10": s10_latency,
                  "S11": s11_product, "S12": s12_private_no_floor, "S13": s13_location,
@@ -3791,24 +4504,27 @@ class Lab:
                  "S20": s20_implicit_floor, "S21": s21_service_settings, "S22": s22_monitor,
                  "S23": s23_remote_affiliation, "S24": s24_group_dynamic_data,
                  "V1": v1_transmission_control, "V2": v2_adhoc, "V3": v3_priority_extras, "V4": v4_settings_and_gdd, "V5": v5_kms,
-                 "V6": v6_affiliation,
+                 "V6": v6_affiliation, "V7": v7_alias_binding, "V8": v8_remote_group_selection,
+                 "V9": v9_pre_session_ambient, "V10": v10_pre_session_adhoc, "V11": v11_gmk_rekey_in_call, "S107": s107_pre_protected_connect, "S108": s108_pre_protected_originated,
                  "S40": s40_location_aliases, "S41": s41_rules_affiliation, "S42": s42_group_mandatory_area,
                  "S43": s43_group_geographic_area, "S44": s44_emergency_alert_area, "S45": s45_seal_location,
                  "S25": s25_first_to_answer, "S26": s26_chat, "S27": s27_broadcast, "S28": s28_adhoc_criteria,
                  "S29": s29_floor_priority, "S30": s30_regroup, "S31": s31_temporary_group,
                  "S60": s60_long_sds, "S61": s61_media_group_sds, "S62": s62_one_to_one_session, "S63": s63_group_session,
                  "S64": s64_media_fd, "S65": s65_media_priority, "S66": s66_media_release, "S67": s67_media_reference_client,
+                 "S68": s68_media_server_active, "S69": s69_media_msrps, "S89": s89_pre_session_server_active,
                  "S32": s32_ambient_remote, "S33": s33_ambient_local, "S34": s34_call_back, "S35": s35_remote_private,
                  "S36": s36_remote_group, "S37": s37_transfer, "S38": s38_forward_manual, "S39": s39_forward_by_server,
                  "S70": s70_pre_session_sds, "S71": s71_pre_session_offered, "S72": s72_pre_session_priority,
                  "S73": s73_pre_session_release, "S74": s74_pre_session_flow_loss,
                  "S75": s75_pre_group_call, "S76": s76_pre_connect, "S77": s77_pre_private, "S78": s78_pre_modify_release,
-                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces,
+                 "S79": s79_pre_flow_loss, "S85": s85_pre_replaces, "S130": s130_pre_ice, "S131": s131_pre_ice_nat,
                  "S86": s86_imminent_state_cancel, "S87": s87_private_emergency_alert,
                  "S88": s88_adhoc_priority_states,
                  "S90": s90_announced_transfer_existing, "S91": s91_announced_transfer_pre,
-                 "S92": s92_csk_renewal, "S93": s93_register_authorisation,
-                 "S95": s95_pre_conference, "S96": s96_pre_protected_first_to_answer}
+                 "S92": s92_csk_renewal, "S93": s93_register_authorisation, "S95": s95_pre_conference,
+                 "S105": s105_pre_adhoc_after_alert, "S106": s106_gmk_rekey_in_call,
+                 "S120": s120_acknowledged_call}
 
 
 # S80 onwards (parity phase 4b): tests/mcdata_extras.py.

@@ -11,7 +11,7 @@ OpenMCS `mcvideo-server`: private calls (§10.2) and prearranged group calls (§
 | **Push** (one-to-one video push, §13.2.2) | You send your camera to someone without them asking: the video starts on their screen at once, nobody holds Transmit. | No |
 | **Pull** (one-to-one video pull, §12.2.1) | You watch someone's camera: their phone answers and sends at once, nobody holds Transmit. | No |
 | **Record** and **Play** (one-to-server push §13.2.3, one-from-server pull §12.2.2) | **Record my video on the server** sends your camera to the MCVideo server, which saves it and tells the phone where (a recording URL); **Play** under "Video recordings" plays a recording back. | No |
-| **Ambient viewing** (§15) | **View their camera (ambient)**: their phone answers and sends its camera by itself, and shows nothing (no call screen, no notification; Android's own camera indicator still lights). Only you may end it. **Let them view my camera (ambient)**: the reverse, and either side may end it. Needs the provisioned right (`<allow-request-remote-initiated-ambient-viewing>`, `…-locally-initiated-…`); otherwise refused (403). | Yes (the viewed phone's microphone) |
+| **Ambient viewing** (§15) | **View their camera (ambient)**: their phone answers and sends its camera by itself, and shows nothing (no call screen, no notification; Android's own camera indicator still lights). Only you may end it. **Let them view my camera (ambient)**: the reverse, your phone showing nothing either; either side may end it (you with **Stop letting them view**). Needs the provisioned right (`<allow-request-remote-initiated-ambient-viewing>`, `…-locally-initiated-…`); without it the phone places no call. | Yes (the viewed phone's microphone) |
 | **Video chat** (chat group, transmission control) | Nobody is invited: each member joins the chat group's call when they want (**Join video** under "Video chat groups" on the Call tab) and leaves when they want; the call lasts while anyone is in it. A late joiner sees the video from the next key picture. | Yes |
 
 All are started from the Call tab: the camera icon next to a name places a hold-to-transmit call, the one next to a
@@ -238,14 +238,15 @@ In a lab created with `androidlab.py create --protected`, video calls are protec
   its MCVideo ID's keys for the current period (Annex D). It checks them before use: the ECCSI signing pair
   (RFC 6507) and the SAKKE receiver key (RFC 6508, by the pairing). It then makes its CSK and sends it to the
   MCVideo server with the MCVideo service authorisation (`application/mikey`, TS 24.281 7.2.5).
-- **Transmission control** of every call with other users is SRTCP under the CSK (CS-ID 8, TS 33.180 9.4).
+- **Transmission control** of every call, with other users or with the server, is SRTCP under the CSK (CS-ID 8, TS 33.180 9.4).
 - **One-to-one calls** (private with or without transmission control, push, pull, ambient viewing): the
   caller makes a PCK for the called MCVideo ID and offers it as a MIKEY-SAKKE I_MESSAGE in `a=key-mgmt`,
   with audio and video as RTP/SAVP. The called phone authenticates it as from the calling MCVideo ID
   (ECCSI), opens it (SAKKE), and refuses a call whose PCK fails with 488 and warning 136. Both then send
   SRTP (AEAD_AES_128_GCM, RFC 7714) under the PCK: the initiator's streams on CS-ID 2, the receiver's on 3,
   MKI the PCK-ID.
-- **Recording and playback** (push to and pull from the server) stay in the clear, as the server requires.
+- **Recording and playback** (push to and pull from the server): the audio and video stay in the clear, as the server
+  requires; transmission control is under the CSK like any other call's (TS 24.581 13.3.2).
 - **Group and chat calls**: once authorised, the phone subscribes at the MCVideo server to each of its groups'
   and chat groups' GMK (SUBSCRIBE `xcap-diff` with the GKTP selector, TS 33.180 5.7). The GMS's I_MESSAGE in the
   NOTIFY is authenticated as from the GMS (`gms_uri`) and must name the group and be neither revoked nor expired.
@@ -288,7 +289,8 @@ clear (87/87).
 The first runs found three problems, now fixed:
 - **Push and pull taken as group calls.** An incoming push or pull was taken as a group call when its
   mcvideo-info carried a request URI. This was an old bug, which the protection check exposed.
-- **Server calls wrongly protected.** Calls with the server were protected, but the server keeps them clear.
+- **Server calls wrongly protected.** Calls with the server were protected, but the server kept them clear. (Since then
+  the server protects their transmission control, and so does the phone; their media are still clear.)
 - **Per-packet cost.** A new AES-GCM cipher object was made for every packet; it is now one per stream.
 
 ### Protected group and chat calls
@@ -406,6 +408,23 @@ CONFORMANCE.md, MCVideo):
 - **Area notices:** the MCVideo emergency alert area notice raises the alert on the selected group (TS 24.281
   §11.2.1.5) and the group geographic area notice changes the affiliation (§11.2.1.4).
 - **Ad hoc alert:** an MCVideo ad hoc group emergency alert is not sent without the phone's location (§12.1A.1.1 5)).
+
+### Since phase 7 (coverage-90)
+
+Rows in CONFORMANCE.md, "MCVideo" and "Pre-established sessions":
+- **Transmission control:** messages out of state are discarded and incorrect fields ignored; a revoke can queue the
+  transmission; audio and video are discarded outside the permission to receive.
+- **Calls:** busy refusals (486 with the warning, or 480 when the user profile restricts it); Priv-Answer-Mode Manual
+  rings; ambient viewing is placed only with its right.
+- **Emergency and imminent peril:** the states of TS 24.281 annex G, for group, private and ad hoc calls and alerts.
+- **Groups:** the affiliation rules and group areas (§8.2.1.7), a functional alias bound with groups (§20.4,
+  `mcvideo-fa bind|unbind`), the remote change of the selected group (§9.2.4, `video-remote-select`, `video-select`,
+  `video-selection`).
+- **Pre-established session** (§8; off unless `mcvideo.pre_established` is provisioned, labs with `androidlab.py
+  --mcvideo-pre-established`; `video-pre-establish`, `video-pre-release`, `video-pre-session`): ambient viewing and ad
+  hoc group calls go over it. Transmission control under the CSK goes on from one call over it to the next.
+
+The scenarios V7 to V10 of `tests/scenarios.py` cover the alias binding, the group selection and the session's calls.
 
 ## Not yet
 

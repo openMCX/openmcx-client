@@ -19,21 +19,24 @@ import org.w3c.dom.Element
 /**
  * TS 24.484 §10.4.2.1 item 2: the `<tx-and-rx-control>` of `<on-network>` in the MCData service configuration document:
  * a) `<max-data-size-sds-bytes>`, b) `<max-payload-size-sds-cplane-bytes>` (the signalling-plane limit of TS 24.282
- * §9.2.1.1), c) `<max-data-size-fd-bytes>`, d) `<max-data-size-auto-recv-bytes>`; each null when absent.
+ * §9.2.1.1), c) `<max-data-size-fd-bytes>`, d) `<max-data-size-auto-recv-bytes>`; and the `<default-file-availability>` of its `<file-availability>`
+ * (seconds); each null when absent.
  */
 data class McdataTxLimits(val maxDataSizeSds: Long? = null, val maxPayloadSizeSdsCplane: Long? = null,
-                          val maxDataSizeFd: Long? = null, val maxDataSizeAutoRecv: Long? = null) {
+                          val maxDataSizeFd: Long? = null, val maxDataSizeAutoRecv: Long? = null,
+                          val defaultFileAvailability: Long? = null) {
     companion object {
         fun parse(text: String): McdataTxLimits {
             val root = Xml.parse(text)
             if (root.localName != "service-configuration-info") throw McdataCodecError("not a service configuration document")
-            val control = root.descendants("on-network").firstOrNull()?.descendants("tx-and-rx-control")?.firstOrNull()
-                ?: return McdataTxLimits()
-            fun value(name: String): Long? = control.descendants(name).firstOrNull()?.text()?.let {
+            val network = root.descendants("on-network").firstOrNull() ?: return McdataTxLimits()
+            val control = network.descendants("tx-and-rx-control").firstOrNull()
+            fun value(name: String, within: Element? = control): Long? = within?.descendants(name)?.firstOrNull()?.text()?.let {
                 it.toLongOrNull()?.takeIf { n -> n in 0..0xFFFFFFFFL } ?: throw McdataCodecError("<$name> is not an xs:unsignedInt: $it")
             }
             return McdataTxLimits(value("max-data-size-sds-bytes"), value("max-payload-size-sds-cplane-bytes"),
-                value("max-data-size-fd-bytes"), value("max-data-size-auto-recv-bytes"))
+                value("max-data-size-fd-bytes"), value("max-data-size-auto-recv-bytes"),
+                value("default-file-availability", network))
         }
     }
 }
@@ -139,18 +142,27 @@ class McdataGroupRules(
  * The transmission control of TS 24.282 §11.1 on the running client: the MCData service configuration's limits and the
  * group document as the GMS has it now (read for each request, as the Linux client: the document may have changed since
  * the login). Each check throws an [SdsError] naming the element that refuses; without a readable document the server
- * decides.
+ * decides. A group communication let through is the most recent one of TS 24.282 §16.2.1.1 p3 ([mcdataLastGroup]).
  */
 internal object McdataTransmission {
     /** The identities a group document may name this user by (its MCData ID, its MCPTT ID, its IMPU; TS 24.481 §7.2.2). */
     fun identities(client: org.openmcx.client.client.McxClient): List<String> =
         listOfNotNull(client.config.mcdata?.userId, client.config.mcptt?.userId, client.config.sip.publicUserId)
 
+    /** TS 24.282 §11.1 1): a one-to-one SDS or FD needs the MCData user profile's <allow-transmit-data>. */
+    fun oneToOne(client: org.openmcx.client.client.McxClient) {
+        val reason = McdataAuthorisation.transmit(client.mcdataProfile) ?: return
+        client.event("mcdata: one-to-one data not allowed: $reason (TS 24.282 §11.1 1))")
+        throw SdsError("one-to-one data not allowed by the MCData user profile ($reason, TS 24.282 §11.1 1))")
+    }
+
     /** TS 24.282 §11.1 2), 5), §9.2.2.2.1 3)a), §9.2.3.2.3, §9.2.4.2.3 8)a), a1): a group SDS; returns the document read. */
     suspend fun groupSds(client: org.openmcx.client.client.McxClient, group: String, size: Long, mediaPlane: Boolean, session: Boolean): String? {
-        val text = client.groupDocumentText(group) ?: return null
+        val text = client.groupDocumentText(group)
+        if (text == null) { client.mcdataLastGroup = group; return null }
         val reason = try { McdataGroupRules.parse(text).sdsRefusal(size, mediaPlane, session, identities(client)) }
-            catch (e: Exception) { "unreadable group document: ${e.message}" } ?: return text
+            catch (e: Exception) { "unreadable group document: ${e.message}" }
+        if (reason == null) { client.mcdataLastGroup = group; return text }
         client.event("mcdata: group SDS not allowed on $group: $reason")
         throw SdsError("group SDS not allowed on $group ($reason, TS 24.282 §11.1)")
     }
@@ -161,14 +173,17 @@ internal object McdataTransmission {
      */
     suspend fun fd(client: org.openmcx.client.client.McxClient, target: String, group: Boolean, size: Long) {
         if (!group) {
+            oneToOne(client)
             val max = client.mcdataTxLimits?.maxDataSizeFd ?: return
             if (size <= max) return
             client.event("mcdata: FD of $size octets not allowed: <max-data-size-fd-bytes> $max (TS 24.282 §11.1 4))")
             throw SdsError("FD larger than <max-data-size-fd-bytes> $max (TS 24.282 §11.1 4))")
         }
-        val text = client.groupDocumentText(target) ?: return
+        val text = client.groupDocumentText(target)
+        if (text == null) { client.mcdataLastGroup = target; return }
         val reason = try { McdataGroupRules.parse(text).fdRefusal(size, identities(client)) }
-            catch (e: Exception) { "unreadable group document: ${e.message}" } ?: return
+            catch (e: Exception) { "unreadable group document: ${e.message}" }
+        if (reason == null) { client.mcdataLastGroup = target; return }
         client.event("mcdata: group FD not allowed on $target: $reason")
         throw SdsError("group FD not allowed on $target ($reason, TS 24.282 §10.2.4.2.1, §11.1)")
     }

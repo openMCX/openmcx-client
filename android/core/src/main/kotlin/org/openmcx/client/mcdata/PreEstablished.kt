@@ -20,6 +20,7 @@ import org.openmcx.client.client.Icsi
 import org.openmcx.client.msrp.MsrpMessage
 import org.openmcx.client.sip.Dialog
 import org.openmcx.client.sip.NameAddr
+import org.openmcx.client.sip.SipResponse
 
 // The MCData client's pre-established session (TS 24.282 §18.3): establishment by an INVITE to the participating MCData
 // function (§18.3.2.1), release by either side (§18.3.3.1.1, §18.3.3.1.2), modification by the participating function
@@ -27,15 +28,16 @@ import org.openmcx.client.sip.NameAddr
 // SDS over the media plane or SDS session (§9.2.5.2.1.1, §9.2.5.3.1.1), emergency and imminent peril ones included
 // (§9.2.5.2.1.1 1a), §9.2.5.3.1.1 3A)-3D)); the participating function's re-INVITE that reports its outcome or offers
 // a communication (§9.2.5.2.1.2, §9.2.5.3.1.2); the release by a REFER "BYE" or the participating function's re-INVITE
-// (§9.2.5.4.1.1, §9.2.5.4.1.2). The media plane is TS 24.582 §12.1 with §6.1.
+// (§9.2.5.4.1.1, §9.2.5.4.1.2); ad hoc group SDS and FD communications (§24.2.2.2.1, left or released §24.2.3.2.1,
+// §24.2.4.2.1, rejoined §24.2.5.2.1). The media plane is TS 24.582 §12.1 with §6.1.
 //
-// Outbound only. The session's offer is "a=setup:actpass" with the phone's one host candidate, TCP active on port 9
-// (RFC 6544 §4.5: an active candidate's port is 9; RFC 4145 §4): the phone never listens. The OpenMCS participating
-// function answers "passive" and keeps listening on the session's MSRP URI for the session's lifetime
-// (openmcs-server src/mcdata/pre_established.cpp, pre_session_invite: an offer that would listen gets 488), so this
-// client connects anew to it for each communication and closes the connection when the communication ends (TS 24.582
-// §12.1), exactly as on demand. A participating function answering "active" would need a listener: the session is then
-// kept but not used, the communications going on demand (as the Linux client does).
+// The session's offer is "a=setup:actpass" (RFC 4145 §4: either side may connect), so the phone listens for the
+// session's lifetime on the port of its MSRP URI ([listening]); its host candidates are TCP active (port 9, RFC 6544
+// §4.5) and TCP passive on that port. The OpenMCS participating function answers "passive" and keeps listening on the
+// session's MSRP URI for the session's lifetime (openmcs-server src/mcdata/pre_established.cpp, pre_session_invite), so
+// this client connects anew to it for each communication and closes the connection when the communication ends
+// (TS 24.582 §12.1), exactly as on demand. A participating function that answers "active" connects to the phone's
+// listener instead, once per communication (TS 24.582 §6.1.1.2.1 2.b), and the communication waits for its binding SEND.
 //
 // Lifecycle: the session's refresh (RFC 4028, this client the refresher unless the 2xx names the UAS) is timed on the
 // wall clock, so a refresh that Doze delayed is sent at the next wake-up; on a lost flow the dialog is kept, and once
@@ -43,7 +45,7 @@ import org.openmcx.client.sip.NameAddr
 // RFC 3261 §12.2), or, refused, releases it and establishes a new one.
 //
 // Not implemented: ICE connectivity checks (the answer of the OpenMCS server carries no ICE attributes, which turns ICE
-// off, RFC 8839 §4.2.3), FD over the session (TS 24.282 has none). The priority states of §6.2.8 (MDEG, MDEGC, MDIG,
+// off, RFC 8839 §4.2.3), FD over the session other than an ad hoc group's (TS 24.282 has none). The priority states of §6.2.8 (MDEG, MDEGC, MDIG,
 // MDIGC, MDEPC, MDEPP) are the media service's ([McdataPriority]), as on demand.
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0 (Rel-19), RFC 3515, RFC 4488, RFC 4538, RFC 2392,
@@ -88,6 +90,8 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     @Volatile private var uri: String? = null
     @Volatile internal var local: MsrpMedia? = null
     @Volatile internal var remote: MsrpMedia? = null
+    /** The listening endpoint of the session's MSRP URI (RFC 6135 §4), while the session lasts. */
+    @Volatile internal var listening: org.openmcx.client.msrp.MsrpListening? = null
     @Volatile private var phase = "idle"
     @Volatile internal var current: MediaCommunication? = null
     @Volatile private var communication: String? = null
@@ -109,8 +113,12 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             established, terminated, remote?.setup, sessionExpires, refreshes, resumed, reestablished, error, releaseReason)
     }
 
-    /** Whether a communication can start over the session: established, free, and answered "passive" (this client connects). */
-    val usable: Boolean get() = phase == "established" && current == null && dialog != null && uri != null && remote?.setup == "passive"
+    /**
+     * Whether a communication can start over the session: established, free, and answered "passive" (this client
+     * connects) or "active" (the participating function connects to [listening]).
+     */
+    val usable: Boolean get() = phase == "established" && current == null && dialog != null && uri != null &&
+        (remote?.setup == "passive" || (remote?.setup == "active" && listening != null))
 
     private fun sdp(media: MsrpMedia) = Part("application/sdp", media.encode(s.clock()).toByteArray())
 
@@ -121,7 +129,7 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     // Establishment (TS 24.282 §18.3.2.1).
 
     /**
-     * TS 24.282 §18.3.2.1: step 1, the one host candidate (TCP active, port 9: the phone does not listen); step 2, an
+     * TS 24.282 §18.3.2.1: step 1, the host candidates (TCP active, port 9; TCP passive on the session's listening port); step 2, an
      * initial INVITE to the participating function's PSI (1)), the SDS feature tag in Contact (3)), the two
      * Accept-Contact (4), 6)), the SDS ICSI in P-Preferred-Service (5)), Supported "timer" (7)), Session-Expires
      * without a refresher (8)), the MCData-Info with <pre-established-session-ind> "true" (9)), the SDP offer of
@@ -138,14 +146,22 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
     private suspend fun establishLocked() {
         phase = "establishing"; error = null; releaseReason = null; communication = null; current = null
         val address = peer.localAddress()
-        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv").copy(ice = iceAttributes(address))
+        listening?.close()
+        // RFC 4975 §14: msrps when this client asks for TLS ([McdataMediaService.msrps]), its certificate's fingerprint
+        // in the offer (RFC 4975 §14.4), the listening endpoint a TLS server.
+        val secure = s.msrps
+        listening = s.listen(secure)
+        val port = listening?.port
+        val media = MsrpMedia.local(address, MsrpMessage.newIdent(), "actpass", "sendrecv", port = port ?: 9, secure = secure)
+            .copy(ice = iceAttributes(address, passivePort = port), fingerprint = s.fingerprint.takeIf { secure })
         local = media; remote = null; uri = null; dialog = null
         publish()
         val info = McdataInfo(preEstablishedSession = true)
         val headers = s.headers("sds") + ("Session-Expires" to "$SESSION_EXPIRES")
         val (response, d) = try { peer.invite(listOf(sdp(media), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())), headers) }
-            catch (e: Exception) { phase = "failed"; error = e.message; publish(); throw SdsError("pre-established session: ${e.message}") }
+            catch (e: Exception) { phase = "failed"; error = e.message; closeListening(); publish(); throw SdsError("pre-established session: ${e.message}") }
         if (d == null) {
+            closeListening()
             phase = "failed"; error = "${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " ($it)" } ?: "")
             publish()
             s.event("pre-established session refused: $error")
@@ -213,12 +229,15 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         _status.value!!
     }
 
+    private fun closeListening() { listening?.close(); listening = null }
+
     private fun ended(why: String) {
         refresher?.cancel(); refresher = null
         current?.let { s.released(it, "pre-established session ended: $why") }
         outcome?.complete(null)
         current = null; communication = null; communicationUri = null; dialog = null
         phase = "released"; releaseReason = why
+        closeListening()
         publish()
         s.event("pre-established session released: $why")
     }
@@ -260,20 +279,8 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             "Require" to "multiple-refer", "Target-Dialog" to targetDialog(d), "P-Preferred-Service" to Icsi.MCDATA_SDS,
             "Contact" to peer.contact("sds")) + extraHeaders
         val waiting = CompletableDeferred<McdataInfo?>()
-        mutex.withLock {
-            if (!usable) throw SdsError("the pre-established session is in use")
-            current = c; communication = "requested"; lastState = null; outcome = waiting
-            c.preEstablished = true; c.dialog = d
-            publish()
-        }
-        s.event("communication ${c.id}: REFER over the pre-established session to $target (${info.requestType})")
-        val response = try { peer.refer(session, body, headers) } catch (e: Exception) { free(c); throw SdsError("REFER: ${e.message}") }
-        c.status = response.status; c.warning = response.headers["Warning"]
-        if (!response.isSuccess) {
-            free(c)
-            throw SdsError("REFER: ${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status)
-        }
-        s.event("communication ${c.id}: REFER accepted (${response.status})")
+        take(c, d, waiting)
+        refer(c, session, body, headers, "to $target (${info.requestType})")
         // The used priority (§9.2.5.2.1.1, final 2xx 1)) is in an MCData-Info of the 2xx; the outcome in the re-INVITE.
         val granted = withTimeoutOrNull(OUTCOME_TIMEOUT_MS) { waiting.await() }
         if (granted == null) {
@@ -283,9 +290,96 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         return granted
     }
 
+    /** [c] takes the session, its REFER to be sent. */
+    private suspend fun take(c: MediaCommunication, d: Dialog, waiting: CompletableDeferred<McdataInfo?>?) = mutex.withLock {
+        if (!usable) throw SdsError("the pre-established session is in use")
+        current = c; communication = "requested"; lastState = null; outcome = waiting
+        c.preEstablished = true; c.dialog = d
+        publish()
+    }
+
+    /** The REFER of [c] and its 2xx; refused, the session is free again and the refusal thrown. */
+    private suspend fun refer(c: MediaCommunication, session: String, body: List<Part>, headers: List<Pair<String, String>>, what: String): SipResponse {
+        s.event("communication ${c.id}: REFER over the pre-established session $what")
+        val response = try { peer.refer(session, body, headers) } catch (e: Exception) { free(c); throw SdsError("REFER: ${e.message}") }
+        c.status = response.status; c.warning = response.headers["Warning"]
+        if (!response.isSuccess) {
+            free(c)
+            throw SdsError("REFER: ${response.status} ${response.reason}" + (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status)
+        }
+        s.event("communication ${c.id}: REFER accepted (${response.status})")
+        return response
+    }
+
+    /**
+     * TS 24.282 §24.2.2.2.1 (§24.2.5.2.1 for a [rejoin] of the MCData session identity it names): the ad hoc group
+     * communication's REFER outside a dialog to the session's URI. Unlike those of §9.2.5, its SDP offer (12), the session's
+     * media), its MCData-Info (11)) and a file's FD SIGNALLING PAYLOAD ([file], 13)) are bodies of the REFER itself:
+     *  - 8) the users: the Refer-To a cid URL naming the resource list, one entry per user with the two Accept-Contact
+     *    header fields in the headers portion of its "uri"; 10) the group of an ad hoc group emergency alert, its one entry;
+     *  - 9) the criteria: the Refer-To a cid URL naming the MCData-Info, the two Accept-Contact on the REFER;
+     *  - §24.2.5.2.1: the Refer-To the session identity with, in the headers portion of its URI, the two Accept-Contact,
+     *    the Content-Type and the hname "body" the MCData-Info.
+     * The 2xx establishes the communication (no re-INVITE follows): its Contact the MCData session identity, its MCData-Info
+     * the ad hoc group.
+     */
+    internal suspend fun originateAdhoc(c: MediaCommunication, target: AdhocTarget, info: McdataInfo, offer: MsrpMedia,
+                                        file: Part?, rejoin: String?): McdataInfo {
+        val d = dialog ?: throw SdsError("no pre-established session")
+        val session = uri ?: throw SdsError("no pre-established session")
+        val fd = file != null
+        val accept = adhocAcceptContacts(fd)
+        val contentId = "${newId()}@mcx"
+        val infoPart = Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())
+        val byCriteria = rejoin == null && target.criteria != null
+        val referTo = if (rejoin != null) {
+            // Protected as an entry's bodies (§6.5.2.3.1), which may add a signature to it.
+            val sealed = peer.sealEntry(listOf(infoPart))
+            val (type, content) = sealed.singleOrNull()?.let { it.contentType to it.content }
+                ?: ("multipart/mixed;boundary=$ENTRY_BOUNDARY" to Multipart.encode(sealed, ENTRY_BOUNDARY).second)
+            "<${uriWithHeaders(rejoin, accept + ("Content-Type" to type))}&body=${escapeUriHeader(content)}>"
+        } else "<cid:$contentId>"
+        val body = buildList {
+            add(sdp(offer))
+            when {
+                rejoin != null -> add(infoPart)
+                byCriteria -> add(infoPart.copy(headers = listOf("Content-ID" to "<$contentId>")))
+                else -> {
+                    val users = target.participants.ifEmpty { listOfNotNull(target.group) }
+                    add(Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(users.map { uriWithHeaders(it, accept) }).toByteArray(),
+                        listOf("Content-ID" to "<$contentId>")))
+                    add(infoPart)
+                }
+            }
+            file?.let { add(it) }
+        }
+        val headers = listOf("Refer-To" to referTo, "Refer-Sub" to "false", "Supported" to "norefersub", "Require" to "multiple-refer",
+            "Target-Dialog" to targetDialog(d), "P-Preferred-Service" to (if (fd) Icsi.MCDATA_FD else Icsi.MCDATA_SDS),
+            "Contact" to adhocContact(fd)) + if (byCriteria) accept else emptyList()
+        take(c, d, null)
+        val response = refer(c, session, body, headers, if (rejoin != null) "rejoining $rejoin" else "to ${target.label} (${info.requestType})")
+        // The session may have ended, or the user left, while the REFER was answered.
+        if (current !== c) throw SdsError("the communication over the pre-established session ended")
+        communication = "established"; established++
+        val contact = response.headers["Contact"]
+        communicationUri = contact?.takeIf { "isfocus" in it }?.let { runCatching { NameAddr.parse(it).uri }.getOrNull() } ?: uri
+        c.sessionIdentity = communicationUri
+        AdhocTarget.groupOf(response)?.let { c.group = it; s.event("communication ${c.id}: ad hoc group $it") }
+        publish()
+        return runCatching {
+            Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { McdataInfo.parse(it.text) }
+        }.getOrNull() ?: McdataInfo()
+    }
+
+    /** §24.2.2.2.1: the Contact of an ad hoc group communication's REFER, the service's and the MCData feature tags and ICSIs. */
+    private fun adhocContact(fd: Boolean): String = "<${peer.contactUri()}>;+g.3gpp.mcdata.${if (fd) "fd" else "sds"};+g.3gpp.mcdata;+g.3gpp.icsi-ref=\"" +
+        "${Icsi.encoded(if (fd) Icsi.MCDATA_FD else Icsi.MCDATA_SDS)},${Icsi.encoded(Icsi.MCDATA)}\""
+
     /** The communication is over on this side; the session stays (TS 24.582 §12.1: the MSRP connection is closed). */
     private fun free(c: MediaCommunication) {
         if (current !== c) return
+        // A REFER still waiting for its outcome (the user left it while being established, §6.2.8.1.17): no grant.
+        outcome?.complete(null)
         current = null; communication = null; communicationUri = null; outcome = null
         c.msrp?.close()
         publish()
@@ -296,8 +390,10 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
      * 24.582 §6.1.1.2.1): 1) the media plane released; 2)-9) a REFER outside a dialog to the session's URI (3)),
      * Refer-Sub "false" (4)), Supported "norefersub" (5)), Refer-To the MCData session identity (6)) with method "BYE"
      * (7)), Target-Dialog the session (8)). The participating function's re-INVITE "terminated" completes it.
+     * §24.2.3.2.1, §24.2.4.2.1 for an ad hoc group communication: the same, with the Reason of a release ([reason], 8A));
+     * its 2xx completes it.
      */
-    internal suspend fun leave(c: MediaCommunication) {
+    internal suspend fun leave(c: MediaCommunication, reason: List<Pair<String, String>> = emptyList()) {
         if (current !== c) return
         val d = dialog ?: return free(c)
         val session = uri ?: return free(c)
@@ -306,12 +402,14 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         val identity = communicationUri ?: session
         val response = runCatching {
             peer.refer(session, emptyList(), listOf("Refer-To" to "<$identity;method=BYE>", "Refer-Sub" to "false",
-                "Supported" to "norefersub", "Target-Dialog" to targetDialog(d), "P-Preferred-Service" to Icsi.MCDATA_SDS,
-                "Contact" to peer.contact("sds")))
+                "Supported" to "norefersub", "Target-Dialog" to targetDialog(d),
+                "P-Preferred-Service" to (if (c.kind == "fd") Icsi.MCDATA_FD else Icsi.MCDATA_SDS),
+                "Contact" to if (c.adhoc) adhocContact(c.kind == "fd") else peer.contact("sds")) +
+                if (c.adhoc) reason.filter { "User requested release" in it.second } else emptyList())
         }.getOrNull()
         s.event("communication ${c.id}: REFER BYE over the pre-established session: ${response?.status}")
         // Refused, or the participating function released it first: the communication is over on this side all the same.
-        if (response?.isSuccess != true && current === c) free(c)
+        if ((c.adhoc || response?.isSuccess != true) && current === c) free(c)
     }
 
     // The participating function's requests in the session's dialog.
@@ -339,7 +437,12 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             }
             "UPDATE" -> {
                 val parts = runCatching { Multipart.parse(request.contentType, request.body) }.getOrDefault(emptyList())
-                val offer = parts.any { it.mediaType == "application/sdp" }
+                val offered = parts.firstOrNull { it.mediaType == "application/sdp" }?.text
+                val offer = offered != null
+                // §18.3.4.1.2 1), without a communication over the session.
+                if (offered != null && current == null && !acceptable(offered)) {
+                    tx.respond(488); s.event("pre-established session: unacceptable UPDATE refused"); return true
+                }
                 timer(request.headers["Session-Expires"], ourRequest = false)
                 if (offer) tx.respond(200, sdp(media("active")).content, "application/sdp", answerHeaders(request.headers["Session-Expires"]))
                 else tx.respond(200, extra = answerHeaders(request.headers["Session-Expires"]))
@@ -406,7 +509,9 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
                     tx.respond(200, answer, "application/sdp", listOf("Contact" to reply) + extra)
                 } else {
                     // §18.3.4.1.2: 1) an acceptable "m=message" offer (else 488); 2)-3) the 200 (OK) with the answer.
-                    if (offer != null && runCatching { MsrpMedia.parse(offer) }.isFailure) { tx.respond(488); return true }
+                    if (offer != null && (if (c == null) !acceptable(offer) else runCatching { MsrpMedia.parse(offer) }.isFailure)) {
+                        tx.respond(488); s.event("pre-established session: unacceptable re-INVITE refused"); return true
+                    }
                     tx.respond(200, answer, "application/sdp", listOf("Contact" to peer.contact("sds")) + extra)
                     s.event("pre-established session modified by the participating function")
                 }
@@ -415,6 +520,17 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
         publish()
         return true
     }
+
+    /**
+     * TS 24.282 §18.3.4.1.2 1): the offer of a modification has an MSRP media stream with an MSRP URI this client can use and,
+     * where it lists the types it accepts, one of those this client sends.
+     */
+    private fun acceptable(sdp: String): Boolean = runCatching {
+        val media = MsrpMedia.parse(sdp)
+        media.uri // an MSRP URI
+        val types = sdp.lines().map { it.trim() }.filter { it.startsWith("a=accept-types:") }.flatMap { it.substringAfter(':').trim().split(Regex("\\s+")) }
+        media.port != 0 && (types.isEmpty() || types.any { it == McdataService.SIGNALLING || it == McdataService.PAYLOAD || it == "*" })
+    }.getOrDefault(false)
 
     /** RFC 4028 §9: the 2xx to a refresh carries its Session-Expires and Require "timer". */
     private fun answerHeaders(sessionExpires: String?) =
@@ -464,13 +580,18 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
 
         /**
          * TS 24.282 §18.3.2.1 step 1 and §18.3.1.1 with RFC 8839 §5.1, §5.4 and RFC 6544 §4.5: the ICE attributes: the
-         * client's credentials and its one host candidate, TCP active on port 9 (the phone does not listen).
+         * client's credentials and its host candidates: TCP active on port 9, and, when it listens ([passivePort]), TCP
+         * passive on that port, the m= line's default candidate.
          * RFC 8445 §5.1.2.1: priority = 2^24 * 126 (host) + 2^8 * local preference + (256 - component 1); RFC 6544
          * §4.2: the local preference of an active TCP host candidate, 2^13 * 6 (direction preference) + 8191.
          */
-        fun iceAttributes(address: String, ufrag: String = newId().take(8), password: String = newId() + newId().take(8)): String {
+        fun iceAttributes(address: String, ufrag: String = newId().take(8), password: String = newId() + newId().take(8),
+                          passivePort: Int? = null): String {
             val priority = (126L shl 24) or ((((6L shl 13) or 8191L)) shl 8) or 255L
-            return "a=ice-ufrag:$ufrag\r\na=ice-pwd:$password\r\na=candidate:1 1 TCP $priority $address 9 typ host tcptype active\r\n"
+            val active = "a=ice-ufrag:$ufrag\r\na=ice-pwd:$password\r\na=candidate:1 1 TCP $priority $address 9 typ host tcptype active\r\n"
+            // RFC 6544 §4.2: the passive host candidate, direction preference 4, on the listening port (the m= line's).
+            val passive = (126L shl 24) or ((((4L shl 13) or 8191L)) shl 8) or 255L
+            return if (passivePort == null) active else active + "a=candidate:2 1 TCP $passive $address $passivePort typ host tcptype passive\r\n"
         }
 
         /** RFC 3261 §19.1.1, §25.1: an hname or hvalue escaped, all but unreserved and hnv-unreserved characters as %HH. */
@@ -493,6 +614,17 @@ class McdataPreSession internal constructor(private val s: McdataMediaService.In
             }
             return out.toByteArray()
         }
+
+        /** TS 24.282 §24.2.2.2.1 8)b), 9)b): the Accept-Contact header fields of an ad hoc group SDS's, or FD's, called users. */
+        fun adhocAcceptContacts(fd: Boolean): List<Pair<String, String>> {
+            val feature = "Accept-Contact" to "*;+g.3gpp.mcdata.${if (fd) "fd" else "sds"};require;explicit"
+            val icsi = "Accept-Contact" to "*;+g.3gpp.icsi-ref=\"${Icsi.encoded(if (fd) Icsi.MCDATA_FD else Icsi.MCDATA_SDS)}\";require;explicit"
+            return if (fd) listOf(icsi, feature) else listOf(feature, icsi)
+        }
+
+        /** RFC 3261 §19.1.1: [target] with [headers] in the headers portion of its URI. */
+        fun uriWithHeaders(target: String, headers: List<Pair<String, String>>): String = "$target?" +
+            headers.joinToString("&") { (k, v) -> "$k=${escapeUriHeader(v.toByteArray())}" }
 
         /**
          * TS 24.282 §9.2.5.2.1.1 4), §9.2.5.3.1.1 3) (the form of TS 24.379 §10.1.2.2.2.1 step 3, TS 37.579-1 table

@@ -14,27 +14,43 @@ import java.util.UUID
 /**
  * The target of an ad hoc group communication (TS 24.282 §24.2.2.1.1, §9.2.2.2.1 step 3A), written as the reference
  * client's `adhoc=<spec>`: the MCData IDs (and functional aliases, §9.2.2.2.1 step 3A b ii) of its participants
- * ("ID,ID,..."), participant criteria ("criteria=<criteria>"), or an ad hoc group already created ("group=<ad hoc group>").
+ * ("ID,ID,..."), participant criteria ("criteria=<criteria>"), an ad hoc group already created ("group=<ad hoc group>"),
+ * or the ad hoc group of an ad hoc group emergency alert, [alert]: "alert=<ad hoc group>" ("alert": the ongoing one,
+ * [McdataService.adhocTarget]).
  */
-data class AdhocTarget(val participants: List<String> = emptyList(), val criteria: String? = null, val group: String? = null) {
+data class AdhocTarget(val participants: List<String> = emptyList(), val criteria: String? = null, val group: String? = null,
+                       val alert: Boolean = false) {
     /** The resource list of the participants, when they are listed (§9.2.2.2.1 step 3A a ii). */
     fun resourceLists(): List<Part> = if (participants.isEmpty()) emptyList()
         else listOf(Part(ResourceLists.CONTENT_TYPE, ResourceLists.encode(participants).toByteArray()))
 
-    /** The mcdata-info of the request: the criteria (§24.2.2.1.1 step 5) or the ad hoc group already created. */
-    fun info(base: McdataInfo) = base.copy(participantCriteria = criteria, requestUri = group)
+    /**
+     * The mcdata-info of the request: the criteria (§24.2.2.1.1 step 5) or the ad hoc group already created; following an
+     * ad hoc group emergency alert (§24.2.2.1.1 5)e)ii), 6)f)ii), §9.2.2.2.1 3A, §24.2.2.2.1 10)) the alert's group with
+     * <adhoc-grp-emg-alert-grp-ind> "true".
+     */
+    fun info(base: McdataInfo) = base.copy(participantCriteria = criteria, requestUri = group, adhocAlertGroup = if (alert) true else null)
+
+    /**
+     * Whether a REFER within the pre-established session can name it (§24.2.2.2.1 8), 9), 10): the users, the criteria or
+     * the group of an alert); another ad hoc group already created goes on demand (as the Linux client).
+     */
+    val overSession: Boolean get() = group == null || alert
 
     val label: String get() = group ?: criteria?.let { "criteria $it" } ?: participants.joinToString(",")
 
     companion object {
         const val PREFIX = "adhoc="
+        const val ALERT = "alert"
 
         fun parse(spec: String): AdhocTarget = when {
             spec.startsWith("criteria=") -> AdhocTarget(criteria = spec.removePrefix("criteria=").takeIf { it.isNotBlank() })
+            spec == ALERT -> AdhocTarget(alert = true)
+            spec.startsWith("$ALERT=") -> AdhocTarget(group = spec.removePrefix("$ALERT=").takeIf { it.isNotBlank() }, alert = true)
             spec.startsWith("group=") -> AdhocTarget(group = spec.removePrefix("group=").takeIf { it.isNotBlank() })
             else -> AdhocTarget(spec.split(',').map { it.trim() }.filter { it.isNotEmpty() })
-        }.also { if (it.participants.isEmpty() && it.criteria == null && it.group == null)
-            throw SdsError("an ad hoc group needs MCData IDs, criteria=<criteria> or group=<ad hoc group>") }
+        }.also { if (it.participants.isEmpty() && it.criteria == null && it.group == null && !it.alert)
+            throw SdsError("an ad hoc group needs MCData IDs, criteria=<criteria>, group=<ad hoc group> or alert[=<ad hoc group>]") }
 
         /** The ad hoc target of [target] when it is written `adhoc=...`, else null. */
         fun of(target: String): AdhocTarget? = if (target.startsWith(PREFIX)) parse(target.removePrefix(PREFIX)) else null
@@ -42,8 +58,10 @@ data class AdhocTarget(val participants: List<String> = emptyList(), val criteri
         /** TS 24.282 §24.2.2.1.1, on a SIP 2xx response, step 4: the ad hoc group the 2xx names in <mcdata-calling-group-id>. */
         fun groupOf(response: SipResponse): String? = infoOf(response)?.callingGroupId
 
-        /** The mcdata-info of a response (its <mcdata-calling-group-id>, and step 3: its <preconfigured-group-id>), or null. */
-        fun infoOf(response: SipResponse): McdataInfo? = runCatching {
+        /** TS 24.282 §24.2.2.1.1, on a SIP 2xx response, step 3: the <preconfigured-group-id> of a protected ad hoc group. */
+        fun preconfiguredOf(response: SipResponse): String? = infoOf(response)?.preconfiguredGroup
+
+        private fun infoOf(response: SipResponse): McdataInfo? = runCatching {
             Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }
                 ?.let { McdataInfo.parse(it.text) }
         }.getOrNull()
@@ -77,132 +95,95 @@ object AliasTarget {
     }
 }
 
-/**
- * The end-to-end security of ad hoc group data communications (TS 24.282 V19.7.0 §24.1, §24.2.2.1.1, §24.2.2.1.2,
- * §24.2.7.2 with TS 33.180 V19.4.0 §8.4): an ad hoc group has no GMK of its own; its payloads are protected under
- * the GMK of the preconfigured group the controlling function names in <preconfigured-group-id>. Pure functions, as the
- * Linux client's client_rules.hpp (`mcdata_adhoc_*`), so that each rule has its unit test.
- */
-object AdhocDataSecurity {
-    /** The preconfigured group a received <preconfigured-group-id> names: a SIP URI, white space trimmed; else null. */
-    fun keyGroup(received: String?): String? = received?.trim()?.takeIf { it.startsWith("sip:") || it.startsWith("sips:") }
-
-    /**
-     * §24.1 and §24.2.2.1.1 with TS 33.180 §8.4: the preconfigured group whose GMK this client protects the payload of
-     * an ad hoc group data communication it sends with. [known]: the preconfigured group of the ad hoc group the
-     * communication names, as a determination (§24.2.7.2), a 2xx or a communication received on that group gave it
-     * (null: none, or a new ad hoc group); [configured]: `mcdata.adhoc_security_groups`. A file over the media plane is
-     * protected before its INVITE (the SDP offer describes what is transferred), so the client expects the first
-     * configured group for a new ad hoc group and checks the 2xx against it ([agreed]). Null: not end-to-end protected.
-     */
-    fun expectedKeyGroup(known: String?, configured: List<String>): String? =
-        keyGroup(known) ?: configured.firstNotNullOfOrNull(::keyGroup)
-
-    /**
-     * §24.2.2.1.1, on the 2xx, step 3 ("if the <preconfigured-group-id> element received [...], shall use the security
-     * related information from the group configuration associated with the received preconfigured group identity"):
-     * whether what this client prepared agrees with the 2xx: protected under the GMK of the <preconfigured-group-id> it
-     * names, or in the clear when it names none. Otherwise the communication ends: what was prepared is not sent (a
-     * payload in the clear to a protected ad hoc group, or one its recipients were given no key for).
-     */
-    fun agreed(expected: String?, answered: String?): Boolean = keyGroup(expected) == keyGroup(answered)
-
-    /**
-     * §9.2.2.2.1 3A) a) iv) A) with §24.2.7.2: an ad hoc group standalone SDS of a client that protects its payloads
-     * and is configured with preconfigured groups for ad hoc groups, to users or criteria (no ad hoc group yet): the
-     * ad hoc group determination comes first, which gives the ad hoc group identity and the preconfigured group to
-     * protect the payload with. An SDS to an ad hoc group identity is sent at once.
-     */
-    fun determinesFirst(protects: Boolean, configured: Boolean, target: AdhocTarget): Boolean =
-        protects && configured && target.group == null
-
-    /**
-     * §6.6.3.2 with TS 33.180 §8.4: the group whose GMK opens a protected payload received on a group: the
-     * <preconfigured-group-id> the request names for an ad hoc group (§24.2.2.1.2 step 6), else the group.
-     */
-    fun payloadKeyGroup(callingGroup: String?, preconfigured: String?): String? = keyGroup(preconfigured) ?: callingGroup
-}
-
-/** What an ad hoc group determination (TS 24.282 §24.2.7.2) answered: the 200 (OK)'s ad hoc group, preconfigured group and criteria. */
-data class AdhocDetermination(val status: Int, val group: String? = null, val preconfiguredGroup: String? = null,
-                              val criteria: String? = null)
-
 /** The ad hoc group communications a user may start (the server's last word, §24.3.2.1.1 step 7: warning 238). */
 internal object AdhocRequest {
     /** The request types of the media plane for an ad hoc target (TS 24.282 §24.2.2.1.1, the server's §24.3.2.1.1). */
     fun mediaRequestType(requestType: String) = if (requestType.endsWith("-fd")) "adhoc-group-fd-session" else "adhoc-group-sds-session"
 }
 
+/** The outcome of an ad hoc group determination (TS 24.282 §24.2.7.2): the 200 (OK)'s ad hoc group, preconfigured group and criteria. */
+data class AdhocDetermination(val status: Int, val group: String?, val preconfiguredGroup: String?, val criteria: String?)
+
 /**
- * TS 24.282 §24.2.7.2: the ad hoc group determination: a SIP MESSAGE with request type "ad-hoc-group-determination",
- * the functional alias in use, and the users in a resource list or the criteria; on the 200 (OK) "shall store" the ad
- * hoc group identity, the preconfigured MCData group ID and the criteria (kept in [McdataService.adhocDetermined];
- * the preconfigured group also for what is sent to the group later, [McdataProtection.adhocLearned]). The request
- * carries the client ID and the MCData ICSI as the Linux client's (mcdata_adhoc_determine).
+ * TS 24.282 §24.2.7.2: the SIP MESSAGE request for ad hoc group determination: 1) built as §6.2.4.1, 2) mcdata-info with
+ * request type "ad-hoc-group-determination" (the client ID, as the Linux client) and the functional alias in use, 3) the
+ * users to invite in a resource list (a) or the criteria in <comn-participants-criteria> (b). On the 200 (OK) the ad hoc
+ * group identity, the preconfigured group (kept: [McdataProtection.adhocLearned]) and the criteria are stored.
  */
-suspend fun McdataService.determineAdhoc(target: AdhocTarget): AdhocDetermination {
-    if (target.group != null) throw SdsError("an ad hoc group determination names users or criteria")
+suspend fun McdataService.determineAdhoc(to: AdhocTarget): AdhocDetermination {
+    if (to.group != null || to.alert) throw SdsError("an ad hoc group determination names users or criteria")
     val alias = mcxClient.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
-    val info = target.info(McdataInfo(requestType = "ad-hoc-group-determination", clientId = mcxClient.config.clientId, functionalAlias = alias))
-    val parts = listOf(Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())) + target.resourceLists()
-    val response = transact(determination(parts))
+    val info = McdataInfo(requestType = "ad-hoc-group-determination", clientId = mcxClient.config.clientId, functionalAlias = alias,
+        participantCriteria = to.criteria)
+    val parts = mutableListOf(Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()))
+    parts += to.resourceLists()
+    val response = transact(determinationMessage(parts))
     if (!response.isSuccess) {
-        adhocDetermined.value = AdhocDetermination(response.status)
         val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
+        mcxClient.event("mcdata: ad hoc group determination for ${to.label}: ${response.status}$warning")
         throw SdsError("ad hoc group determination: ${response.status} ${response.reason}$warning", response.status)
     }
-    val answer = AdhocTarget.infoOf(response)
-    val keyGroup = mcxClient.mcdataProtection?.adhocLearned(answer?.callingGroupId, answer?.preconfiguredGroupId)
-        ?: AdhocDataSecurity.keyGroup(answer?.preconfiguredGroupId)
-    return AdhocDetermination(response.status, answer?.callingGroupId, keyGroup, answer?.participantCriteria).also {
-        adhocDetermined.value = it
-        mcxClient.event("mcdata: ad hoc group determination for ${target.label}: ${response.status}, ad hoc group ${it.group}" +
-            (it.preconfiguredGroup?.let { g -> ", preconfigured group $g" } ?: ""))
+    val answer = runCatching {
+        Multipart.parse(response.contentType, response.body).firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { McdataInfo.parse(it.text) }
+    }.getOrNull()
+    val group = answer?.callingGroupId
+    mcxClient.mcdataProtection?.adhocLearned(group, answer?.preconfiguredGroup)
+    return AdhocDetermination(response.status, group, answer?.preconfiguredGroup, answer?.participantCriteria).also {
+        lastDetermination = it
+        mcxClient.event("mcdata: ad hoc group determined for ${to.label}: $group${it.preconfiguredGroup?.let { p -> " (preconfigured group $p)" } ?: ""}")
     }
 }
 
 /**
  * TS 24.282 §9.2.2.2.1 step 3A: an ad hoc group standalone SDS over the signalling plane: mcdata-info with request type
  * "ad-hoc-group-sds", the client ID and the criteria or the ad hoc group, and the participants in a resource list;
- * the ad hoc group the 2xx names is kept with the sent message.
+ * the ad hoc group the 2xx names is kept with the sent message, signed when payloads are authenticated. Step 3A does not
+ * have the service configuration's <allow-adhoc-group-data-comn-support> checked, as §24.2.2.1.1 has for an ad hoc group
+ * session: over the signalling plane the server decides.
  *
- * End-to-end security (§24.1, TS 33.180 §8.4): with `protect_payload` and `adhoc_security_groups` an SDS to users or
- * criteria is preceded by the ad hoc group determination (§24.2.7.2) and goes to the determined ad hoc group; the
- * request names the stored preconfigured group (§9.2.2.2.1 3A) a) iv) A), written <preconfigured-group-id>, the element
- * of annex D.1) and its payload is protected under that group's GMK. Such a client sends no ad hoc group payload in
- * the clear: without a preconfigured group for the ad hoc group nothing is sent. Without the configuration the
- * payload goes in the clear (the Linux client's choice), signed when payloads are authenticated.
+ * End-to-end security (§24.1, TS 33.180 §8.4, [McdataAdhocSecurity]): a client that protects its payloads and is
+ * configured with preconfigured groups for ad hoc groups determines the ad hoc group first (§24.2.7.2) when the SDS names
+ * users or criteria, and sends it to the ad hoc group then; 3A) a) iv) A): the <preconfigured-group-id> stored for the
+ * ad hoc group goes with it, and its payload is protected under that group's GMK. Such a client sends no ad hoc group
+ * payload in the clear; without the configuration (and nothing learned of the group) it goes in the clear, as before.
  */
-suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, disposition: DispositionRequest? = null,
-                                    conversationId: UUID = UUID.randomUUID()): SentSds {
-    val data = DataPayload(listOf(Payload.text(text)))
-    if (data.size > clientConfig.maxPayloadSizeSdsCplaneBytes) {
+suspend fun McdataService.sendAdhoc(to: AdhocTarget, text: String, disposition: DispositionRequest? = null,
+                                    conversationId: UUID = UUID.randomUUID(), inReplyTo: UUID? = null,
+                                    payloadType: Int = PayloadType.TEXT, applicationId: Int? = null,
+                                    extendedApplicationId: ExtendedApplicationId? = null): SentSds {
+    var target = adhocTarget(to)
+    val data = DataPayload(listOf(Payload(payloadType, text.toByteArray(Charsets.UTF_8))))
+    // §9.2.1.1 2)b): above the service configuration's <max-payload-size-sds-cplane-bytes> (the provisioning's until it is
+    // read), over the media plane.
+    if (data.size > (mcxClient.mcdataTxLimits?.maxPayloadSizeSdsCplane ?: clientConfig.maxPayloadSizeSdsCplaneBytes.toLong())) {
         val media = media ?: throw SdsError("payload of ${data.size} octets is above the signalling-plane limit")
-        return media.sendStandalone(AdhocTarget.PREFIX + target.spec(), text, false, disposition, conversationId)
+        return media.sendStandalone(AdhocTarget.PREFIX + target.spec(), text, false, disposition, conversationId, inReplyTo,
+            payloadType = payloadType, applicationId = applicationId, extendedApplicationId = extendedApplicationId)
     }
+    val signalling = SdsSignalling(System.currentTimeMillis() / 1000, conversationId, UUID.randomUUID(), inReplyTo, applicationId,
+        disposition, extendedApplicationId)
     val protection = mcxClient.mcdataProtection
-    val secured = protection != null && protection.protectsPayload && protection.adhocSecurityGroups.isNotEmpty()
-    if (AdhocDataSecurity.determinesFirst(protection?.protectsPayload == true, protection?.adhocSecurityGroups?.isNotEmpty() == true, target)) {
-        val group = determineAdhoc(target).group ?: throw SdsError("ad hoc group determination: no ad hoc group identity in the response")
-        return sendAdhoc(AdhocTarget(group = group), text, disposition, conversationId)
+    val protects = protection?.protectsPayload == true
+    if (McdataAdhocSecurity.determinesFirst(protects, protection?.adhocSecurityGroups.orEmpty().isNotEmpty(), target)) {
+        val determined = determineAdhoc(target)
+        target = AdhocTarget(group = determined.group ?: throw SdsError("ad hoc group determination: no ad hoc group identity in the response"))
     }
-    val keyGroup = protection?.adhocSecurityOf(target.group)
-    if (secured && keyGroup == null) throw SdsError("no preconfigured group for the end-to-end security of the ad hoc group")
-    val signalling = SdsSignalling(System.currentTimeMillis() / 1000, conversationId, UUID.randomUUID(), disposition = disposition)
+    // 3A) a) iv) A): "if a stored preconfigured MCData group ID is available according to clause 24.2.7.2".
+    val keyGroup = protection?.adhocKnownGroup(target.group)
+    if (protects && keyGroup == null && protection?.adhocSecurityGroups.orEmpty().isNotEmpty())
+        throw SdsError("no preconfigured group for the end-to-end security of the ad hoc group")
     val alias = mcxClient.aliasesOf(McService.MCDATA).value.let { a -> a.inUse?.takeIf { it in a.active } }
     val info = target.info(McdataInfo(requestType = "ad-hoc-group-sds", clientId = mcxClient.config.clientId, functionalAlias = alias,
-        preconfiguredGroupId = keyGroup))
+        preconfiguredGroup = keyGroup))
     val parts = mutableListOf(Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray()))
     parts += target.resourceLists()
     parts += Part(McdataService.SIGNALLING, signalling.encode())
     var payload = data.encode()
+    // TS 24.282 §6.6.3.2 with §24.1: the payload under the GMK of the ad hoc group's preconfigured group.
     var dppk: Long? = null
-    if (protection != null && protection.protectsPayload && keyGroup != null) {
-        try {
-            val key = protection.adhocGmkFor(keyGroup)
-            payload = protection.seal(payload, key)
-            dppk = key.csbId
-        } catch (e: org.openmcx.client.security.KeyError) { throw SdsError("payload protection: ${e.message}") }
+    if (protects && keyGroup != null) {
+        val key = try { protection!!.adhocGmk(keyGroup) } catch (e: org.openmcx.client.security.KeyError) { throw SdsError("payload protection: ${e.message}") }
+        payload = protection.seal(payload, key); dppk = key.csbId
     }
     parts += Part(McdataService.PAYLOAD, protection?.sign(payload) ?: payload)
     val response = transact(message(parts))
@@ -210,16 +191,26 @@ suspend fun McdataService.sendAdhoc(target: AdhocTarget, text: String, dispositi
         val warning = response.headers["Warning"]?.let { " ($it)" } ?: ""
         throw SdsError("${response.status} ${response.reason}$warning", response.status)
     }
-    val answer = AdhocTarget.infoOf(response)
-    val group = answer?.callingGroupId
-    if (AdhocDataSecurity.keyGroup(answer?.preconfiguredGroupId) != null) protection?.adhocLearned(group, answer?.preconfiguredGroupId)
+    val group = AdhocTarget.groupOf(response)
+    // The 2xx names the preconfigured group of a protected ad hoc group (the server's answer to §9.2.2.2.1 3A)).
+    AdhocTarget.preconfiguredOf(response)?.let { protection?.adhocLearned(group, it) }
     val sent = SentSds(signalling.messageId, conversationId, group ?: AdhocTarget.PREFIX + target.spec(), true, text, disposition,
-        response.status, dppkId = dppk, plane = "signalling", keyGroup = keyGroup)
+        response.status, plane = "signalling", inReplyTo = inReplyTo, dppkId = dppk, keyGroup = keyGroup)
     recordSent(sent)
-    mcxClient.event("mcdata: sent ad hoc group SDS ${sent.messageId} to ${target.label}${group?.let { " (ad hoc group $it)" } ?: ""}" +
-        "${keyGroup?.let { " under the GMK of $it" } ?: ""}: ${response.status}")
+    mcxClient.event("mcdata: sent ad hoc group SDS ${sent.messageId} to ${target.label}${group?.let { " (ad hoc group $it)" } ?: ""}: ${response.status}")
     return sent
 }
 
 /** The `adhoc=` spec of a target, as [AdhocTarget.parse] reads it. */
-fun AdhocTarget.spec(): String = group?.let { "group=$it" } ?: criteria?.let { "criteria=$it" } ?: participants.joinToString(",")
+fun AdhocTarget.spec(): String = if (alert) group?.let { "${AdhocTarget.ALERT}=$it" } ?: AdhocTarget.ALERT else group?.let { "group=$it" } ?: criteria?.let { "criteria=$it" } ?: participants.joinToString(",")
+
+/**
+ * TS 24.282 §24.2.2.1.1 NOTE 1: [target], with the ad hoc group of the ongoing ad hoc group emergency alert where it names
+ * none; an [SdsError] when no such alert is known.
+ */
+fun McdataService.adhocTarget(target: AdhocTarget): AdhocTarget = if (!target.alert || target.group != null) target
+    else target.copy(group = adhocAlertGroup() ?: throw SdsError("no ad hoc group emergency alert is ongoing"))
+
+/** The same for a target as it is written ([AdhocTarget.PREFIX]); any other target as it is. */
+internal fun McdataService.adhocTarget(target: String): String =
+    AdhocTarget.of(target)?.let { AdhocTarget.PREFIX + adhocTarget(it).spec() } ?: target

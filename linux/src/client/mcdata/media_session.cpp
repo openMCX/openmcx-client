@@ -14,8 +14,9 @@ namespace mcx {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 9.2.3.2.4, 9.2.4.2.4, 10.2.5.2.4 and 24.2.2.1.2: an incoming standalone SDS, SDS session or FD
-// over the media plane (an IP connectivity INVITE goes to TS 24.282 clause 20.2.2). The server offers the MSRP stream,
-// so this client answers "active" and connects to it.
+// over the media plane (an IP connectivity INVITE goes to TS 24.282 clause 20.2.2). The server offers the MSRP stream:
+// offered "actpass" or "passive", this client answers "active" and connects to it; offered "active", it answers
+// "passive" and accepts the server's connection (TS 24.582 clause 6.1.1.3.1 2., RFC 6135 section 4, RFC 4145 section 4).
 SipResponse Client::mcdata_media_invite(const SipMessage &invite) {
   SipResponse response;
   response.status_code = 200;
@@ -69,10 +70,6 @@ SipResponse Client::mcdata_media_invite(const SipMessage &invite) {
     response.status_code = 488;
     return response;
   }
-  if (offer.setup == "active") {
-    response.status_code = 488;
-    return response;
-  } // this client does not listen
   if (auto refused = mcdata_media_accept_key(offer, info)) return *refused;
   Json offered = nullptr;
   if (file_transfer) {
@@ -85,6 +82,7 @@ SipResponse Client::mcdata_media_invite(const SipMessage &invite) {
   mcdata_media_session_state(invite, info, adhoc_session);
   const auto address = resolve_ipv4(cfg_.at("media").at("advertise"));
   mcdata_media_ = std::make_unique<msrp::Endpoint>();
+  mcdata_media_on_pre_listener_ = false;
   mcdata_media_result_ = {{"from", info.calling_user},
                           {"group", info.calling_group},
                           {"state", "answering"},
@@ -100,7 +98,19 @@ SipResponse Client::mcdata_media_invite(const SipMessage &invite) {
   mcdata_media_peer_ = info.calling_group.empty() ? info.calling_user : std::string{};
   mcdata_media_select_key(info, adhoc);
   mcdata_media_offered_ = offered;
-  mcdata_media_answer_offer(response, invite, offer, address, file_transfer, adhoc_session);
+  try {
+    mcdata_media_answer_offer(response, invite, offer, address, file_transfer, adhoc_session);
+  } catch (const std::exception &error) {
+    // No listening endpoint for an "active" offer (an msrps one without the client's credentials, say): the offered
+    // media cannot be used (RFC 3261 section 13.3.1.3: 488).
+    event("mcdata_media_sdp_rejected", {{"reason", error.what()}});
+    mcdata_media_release_endpoint();
+    mcdata_media_dialog_.clear();
+    mcdata_media_result_ = nullptr;
+    response = SipResponse{};
+    response.status_code = 488;
+    return response;
+  }
   // TS 24.282 clause 9.2.3.2.4 steps 5, 7 and 8 (9.2.4.2.4 steps 6, 8 and 9 for a session; 10.2.5.2.4 6)b), d), e)
   // for a file): "timer" in Require, the service's media feature tag and ICSI in the Contact of the 200 (OK)
   response.headers.push_back({"Require", "timer"});
@@ -403,15 +413,41 @@ void Client::mcdata_media_select_key(const mcdata::Info &info, bool adhoc) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 9.2.3.2.2, clause 9.2.4.2.2 and clause 10.2.5.2.2: the SDP answer ("active", RFC 4145) and the
-// MSRP connection to the server's stream.
+// TS 24.282 clause 9.2.3.2.2, clause 9.2.4.2.2 and clause 10.2.5.2.2: the SDP answer and the MSRP connection to the
+// server's stream (TS 24.582 clauses 6.1.1.3.1 2. and 3., 6.1.2.3, 7.1.3.1). RFC 4145 section 4 with RFC 6135 section 4:
+// an offer "actpass" or "passive" is answered "active", port 9 (the active endpoint does not listen), and this client
+// connects and binds the connection; an offer "active" is answered "passive" with the port and MSRP URI of a listening
+// endpoint, and the server connects to it (its binding SEND checked against the offer's a=path, mcdata_media_await);
+// within the pre-established session (TS 24.582 clause 12.1) that endpoint is the session's own. The protocol is the
+// offer's, "TCP/TLS/MSRP" for TLS (clause 9.2.3.2.2 1)b)): this client then the TLS client or server (RFC 4975 section
+// 14) with its own credentials.
 void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &invite, const MsrpMedia &offer,
                                        const std::string &address, bool file_transfer, bool adhoc_session) {
   MsrpMedia answer;
   answer.address = address;
-  answer.port = 9; // RFC 4145: the active endpoint does not listen
-  answer.path = msrp::Uri{address, msrp::random_ident(), "tcp", 9, false}.text();
-  answer.setup = "active";
+  answer.secure = offer.secure;
+  const auto peer = msrp::parse_uri(offer.path);
+  const bool passive = offer.setup == "active";
+  const bool pre_listener = passive && mcdata_pre_ && mcdata_pre_->listener &&
+                            invite.dialog_id == mcdata_pre_->dialog && mcdata_pre_->local.secure == offer.secure;
+  if (pre_listener) {
+    // TS 24.582 clause 12.1: the communication uses the session's MSRP media, its listener lent to it.
+    mcdata_media_ = std::move(mcdata_pre_->listener);
+    mcdata_media_on_pre_listener_ = true;
+    mcdata_media_->set_callbacks(mcdata_media_callbacks(false));
+    answer.port = mcdata_media_->port();
+    answer.path = mcdata_media_->local().text();
+  } else if (passive) {
+    const auto tls = mcdata_msrp_tls(peer.host, offer.fingerprint);
+    const auto local = mcdata_media_->listen(address, mcdata_media_callbacks(false), offer.secure ? &tls : nullptr);
+    answer.port = local.port;
+    answer.path = local.text();
+  } else {
+    answer.port = 9; // RFC 4145: the active endpoint does not listen
+    answer.path = msrp::Uri{address, msrp::random_ident(), "tcp", 9, offer.secure}.text();
+  }
+  answer.setup = passive ? "passive" : "active";
+  if (answer.secure) answer.fingerprint = mcdata_msrp_fingerprint(); // RFC 4975 section 14.4
   // TS 24.282 clause 9.2.4.2.2 step 1c: "a=sendrecv" for an SDS session (one-to-one, group, ad hoc); clause
   // 9.2.3.2.2 step 1d: "a=recvonly" for a standalone SDS or a file
   answer.direction = mcdata_media_session_ || adhoc_session ? "sendrecv" : "recvonly";
@@ -425,21 +461,99 @@ void Client::mcdata_media_answer_offer(SipResponse &response, const SipMessage &
   mcdata_media_answer_ = msrp_sdp(answer, 1);
   response.local_sdp = mcdata_media_answer_;
   mcdata_media_dialog_ = invite.dialog_id;
-  const auto peer = msrp::parse_uri(offer.path);
+  if (passive) {
+    mcdata_media_await(peer, offer.fingerprint);
+    return;
+  }
   const auto local = msrp::parse_uri(answer.path);
-  schedule([this, peer, local] {
+  schedule([this, peer, local, fingerprint = offer.fingerprint] {
     if (!mcdata_media_) return;
     mcdata_media_role_ = "active";
-    mcdata_media_->connect(
-        peer, local,
-        {[this](const msrp::Message &received) { mcdata_media_incoming(received); },
-         [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
-         {},   // the terminating side releases nothing when its SENDs are answered
-         {},
-         [this](unsigned status, std::string_view comment) {
-           mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), false};
-         }});
+    if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "active";
+    const auto tls = mcdata_msrp_tls(peer.host, fingerprint);
+    try {
+      mcdata_media_->connect(peer, local, mcdata_media_callbacks(false), peer.secure ? &tls : nullptr);
+    } catch (const std::exception &error) {
+      event("mcdata_media_failed", {{"reason", error.what()}});
+    }
   });
+}
+
+//------------------------------------------------------------------------------
+// RFC 6135 section 4 with TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1 2.b and 7.1.2.1 2)b): this client is
+// the passive endpoint; the peer of the SDP connects. RFC 4975 sections 5.4 and 7.3: only a connection whose first
+// SEND names this session in To-Path and the peer's a=path in From-Path is the communication's (another is answered
+// 481 and closed); what this client sends waits for it (mcdata_media_tick), at most mcdata_media_accept_limit.
+void Client::mcdata_media_await(const msrp::Uri &peer, const std::string &fingerprint) {
+  mcdata_media_role_ = "passive";
+  mcdata_media_->expect_peer(peer, fingerprint); // RFC 4975 section 14.4: an msrps connector checked by it
+  mcdata_media_accept_deadline_ = std::chrono::steady_clock::now() + mcdata_media_accept_limit;
+  if (mcdata_media_result_.is_object()) mcdata_media_result_["msrp_role"] = "passive";
+  event("mcdata_media_awaiting_connection",
+        {{"peer", peer.text()}, {"local", mcdata_media_->local().text()}, {"secure", mcdata_media_->local().secure}});
+}
+
+//------------------------------------------------------------------------------
+// Helper: the MSRP callbacks of the communication: received SENDs (mcdata_media_incoming), the failure, "sent" (a
+// communication this client originated ends once its SENDs are answered, TS 24.582 clause 6.1.1.2.1), the refusal of
+// a SEND (mcdata_media_tick).
+msrp::Endpoint::Callbacks Client::mcdata_media_callbacks(bool originating) {
+  msrp::Endpoint::Callbacks callbacks{
+      [this](const msrp::Message &received) { mcdata_media_incoming(received); },
+      [this](std::string_view reason) { event("mcdata_media_failed", {{"reason", std::string(reason)}}); },
+      {},
+      {},
+      [this, originating](unsigned status, std::string_view comment) {
+        mcdata_media_refused_ = McdataMsrpRefusal{status, std::string(comment), originating};
+      }};
+  if (originating) callbacks.sent = [this] { mcdata_media_acknowledged_ = true; };
+  return callbacks;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4975 section 14: the client's credentials and trust for MSRP over TLS (the files of its SIP and HTTP flows).
+msrp::TlsConfig Client::mcdata_msrp_tls(const std::string &peer_host, const std::string &fingerprint) const {
+  const auto tls = cfg_.value("tls", Json::object());
+  msrp::TlsConfig config;
+  config.ca_file = tls.value("ca_file", std::string());
+  config.cert_file = tls.value("cert_file", std::string());
+  config.key_file = tls.value("key_file", std::string());
+  config.expected_name = cfg_.value("mcdata", Json::object()).value("msrp_tls_name", peer_host);
+  config.expected_fingerprint = fingerprint;
+  return config;
+}
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: the fingerprint of the client's own certificate (tls.cert_file), for an msrps SDP.
+std::string Client::mcdata_msrp_fingerprint() const {
+  try {
+    return msrp::certificate_fingerprint(cfg_.value("tls", Json::object()).value("cert_file", std::string()));
+  } catch (const std::exception &) {
+    return {};
+  }
+}
+
+//------------------------------------------------------------------------------
+// Helper: whether this client's MSRP offers are "TCP/TLS/MSRP" (mcdata.msrp_tls).
+bool Client::mcdata_msrp_offer_tls() const { return cfg_.value("mcdata", Json::object()).value("msrp_tls", false); }
+
+//------------------------------------------------------------------------------
+// TS 24.582 clause 12.1: the pre-established session's listener, lent to the communication, goes back to the session
+// once the communication's connection ends (the session keeps listening for the next one); any other endpoint is
+// closed.
+void Client::mcdata_media_release_endpoint() {
+  if (mcdata_media_on_pre_listener_ && mcdata_media_ && mcdata_pre_ && !mcdata_pre_->listener) {
+    mcdata_media_->disconnect();
+    mcdata_media_->set_callbacks({[this](const msrp::Message &message) { mcdata_media_incoming(message); },
+                                  [this](std::string_view reason) {
+                                    event("mcdata_pre_session_msrp_failed", {{"reason", std::string(reason)}});
+                                  },
+                                  {}});
+    mcdata_pre_->listener = std::move(mcdata_media_);
+  }
+  mcdata_media_on_pre_listener_ = false;
+  mcdata_media_accept_deadline_ = {};
+  mcdata_media_.reset();
 }
 
 //------------------------------------------------------------------------------
@@ -458,7 +572,7 @@ void Client::mcdata_media_close(const std::vector<SipHeader> &bye_headers) {
     schedule([this, dialog, bye_headers] { sip_.bye(dialog, {}, bye_headers); });
   }
   mcdata_media_pre_ = false;
-  mcdata_media_.reset();
+  mcdata_media_release_endpoint();
   ++mcdata_media_serial_; // the notifications of its messages now go by SIP MESSAGE (TS 24.282 clause 9.2.4.2.4)
   mcdata_media_pending_.clear();
   mcdata_media_role_.clear();
@@ -676,6 +790,22 @@ void Client::mcdata_media_tick() {
   if (mcdata_pre_ && mcdata_pre_->listener) mcdata_pre_->listener->poll();
   if (!mcdata_media_) return;
   mcdata_media_->poll();
+  if (mcdata_media_accept_deadline_ != std::chrono::steady_clock::time_point{}) {
+    if (mcdata_media_->connected()) {
+      mcdata_media_accept_deadline_ = {};
+      event("mcdata_media_connection_accepted",
+            {{"local", mcdata_media_->local().text()}, {"secure", mcdata_media_->secure()}});
+    } else if (std::chrono::steady_clock::now() > mcdata_media_accept_deadline_) {
+      // RFC 6135 section 4: the active peer never bound a connection: the communication cannot go on (released, as on
+      // a failed transfer, TS 24.282 clause 9.2.3.2.3).
+      mcdata_media_accept_deadline_ = {};
+      event("mcdata_media_failed", {{"reason", "no MSRP connection from the peer within " +
+                                                   std::to_string(mcdata_media_accept_limit.count()) + " s"}});
+      if (mcdata_media_result_.is_object()) mcdata_media_result_["state"] = "msrp-timeout";
+      mcdata_media_close({{"Reason", "SIP;cause=480;text=\"transmission failed\""}});
+      return;
+    }
+  }
   if (!mcdata_media_pending_.empty() && mcdata_media_->connected()) {
     // TS 24.582 clause 6.1.1.2.1: the payload follows the binding of the connection.
     mcdata_media_->send_parts(mcdata_seal_msrp(mcdata_media_pending_));

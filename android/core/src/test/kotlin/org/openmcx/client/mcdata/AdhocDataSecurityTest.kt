@@ -59,43 +59,6 @@ class AdhocDataSecurityTest {
 
     @After fun close() { endpoints.forEach { it.close() } }
 
-    @Test fun rules() {
-        val configured = listOf("sip:first@x", "sip:second@x")
-        assertEquals("sip:told@x", AdhocDataSecurity.expectedKeyGroup("sip:told@x", configured)) // the group the ad hoc group was given
-        assertEquals("sip:first@x", AdhocDataSecurity.expectedKeyGroup(null, configured))        // a new ad hoc group: the first configured
-        assertNull(AdhocDataSecurity.expectedKeyGroup(null, emptyList()))                        // nothing configured, nothing told: clear
-        assertEquals("sip:second@x", AdhocDataSecurity.expectedKeyGroup(null, listOf("first", "sip:second@x")))
-        assertNull(AdhocDataSecurity.expectedKeyGroup("told", emptyList()))                      // a told group that is no SIP URI is none
-        assertTrue(AdhocDataSecurity.agreed("sip:first@x", "sip:first@x"))
-        assertTrue(AdhocDataSecurity.agreed("sip:first@x", " sip:first@x\n"))                    // white space around the element
-        assertTrue(AdhocDataSecurity.agreed(null, null))                                         // clear, and no <preconfigured-group-id>
-        assertTrue(AdhocDataSecurity.agreed(null, ""))
-        assertFalse(AdhocDataSecurity.agreed("sip:first@x", null))                               // protected, the 2xx names no group
-        assertFalse(AdhocDataSecurity.agreed("sip:first@x", "sip:second@x"))                     // the 2xx names another group
-        assertFalse(AdhocDataSecurity.agreed(null, "sip:first@x"))                               // clear for a protected ad hoc group
-        assertTrue(AdhocDataSecurity.determinesFirst(true, true, AdhocTarget.parse("sip:b@x,sip:c@x")))
-        assertTrue(AdhocDataSecurity.determinesFirst(true, true, AdhocTarget.parse("criteria=member:sip:g@x")))
-        assertFalse(AdhocDataSecurity.determinesFirst(true, true, AdhocTarget.parse("group=sip:adhoc-1@x")))
-        assertFalse(AdhocDataSecurity.determinesFirst(false, true, AdhocTarget.parse("sip:b@x")))  // no payload protection
-        assertFalse(AdhocDataSecurity.determinesFirst(true, false, AdhocTarget.parse("sip:b@x")))  // no preconfigured group configured
-        assertEquals("sip:first@x", AdhocDataSecurity.payloadKeyGroup("sip:adhoc-1@x", "sip:first@x"))
-        assertEquals("sip:group@x", AdhocDataSecurity.payloadKeyGroup("sip:group@x", null))
-        assertEquals("sip:group@x", AdhocDataSecurity.payloadKeyGroup("sip:group@x", "bogus"))
-    }
-
-    @Test fun infoElements() {
-        val request = McdataInfo(requestType = "adhoc-group-sds-session", clientId = "urn:uuid:1", endToEndSecurity = true).encode()
-        assertTrue(request, "<anyExt><end-to-end-security>true</end-to-end-security></anyExt>" in request)
-        assertEquals(true, McdataInfo.parse(request).endToEndSecurity)
-        val sds = McdataInfo(requestType = "ad-hoc-group-sds", requestUri = adhocGroup, preconfiguredGroupId = security).encode()
-        assertTrue(sds, "<preconfigured-group-id>$security</preconfigured-group-id>" in sds)
-        assertEquals(security, McdataInfo.parse(sds).preconfiguredGroupId)
-        // §24.2.7.2 writes <preconfigured-group> for the element of annex D.1: read as the same.
-        assertEquals(security, McdataInfo.parse(sds.replace("preconfigured-group-id", "preconfigured-group")).preconfiguredGroupId)
-        val plain = McdataInfo.parse(McdataInfo(requestType = "ad-hoc-group-sds").encode())
-        assertNull(plain.preconfiguredGroupId); assertNull(plain.endToEndSecurity)
-    }
-
     private fun json(extra: String) = """{
         "name": "client-a", "domain": "mcx.test", "client_id": "urn:uuid:1",
         "sip": {"public_user_id": "sip:alice@mcx.test", "private_user_id": "alice", "password": "s",
@@ -129,7 +92,7 @@ class AdhocDataSecurityTest {
         override fun contact(feature: String) = "<sip:alice@127.0.0.1>;+g.3gpp.mcdata.$feature"
         override fun resourcePriority(level: String): String? = null
         override val protection get() = client.mcdataProtection
-        private fun answerInfo() = Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = adhocGroup, preconfiguredGroupId = preconfigured).encode().toByteArray())
+        private fun answerInfo() = Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = adhocGroup, preconfiguredGroup = preconfigured).encode().toByteArray())
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts
             val e = PassiveEndpoint().also { endpoints += it }
@@ -177,12 +140,12 @@ class AdhocDataSecurityTest {
     @Test fun theKeyGroupIsTheOneToldElseTheFirstConfigured() = runBlocking {
         val f = fixture(configured = listOf(security, other), held = listOf(security, other))
         val p = f.client.mcdataProtection!!
-        assertEquals(setOf(security, other), p.adhocKeyGroups)
+        assertEquals(setOf(security, other), p.adhocKeyIds.keys)
         assertEquals(security, p.adhocKeyGroup(AdhocTarget.parse("$bob,$carol")))
         assertEquals(security, p.adhocKeyGroup(AdhocTarget.parse("group=$adhocGroup")))
         assertEquals(other, p.adhocLearned(adhocGroup, " $other "))
         assertEquals(other, p.adhocKeyGroup(AdhocTarget.parse("group=$adhocGroup")))
-        assertEquals(mapOf(adhocGroup to other), p.adhocSecurityKnown)
+        assertEquals(mapOf(adhocGroup to other), p.adhocSecurity)
         // Told none: the group is in the clear, but this client still expects protection for what it starts.
         assertNull(p.adhocLearned("sip:adhoc-8@mcx.test", null))
         assertEquals(security, p.adhocKeyGroup(AdhocTarget.parse("group=sip:adhoc-8@mcx.test")))
@@ -200,7 +163,7 @@ class AdhocDataSecurityTest {
     @Test fun aGroupToldWithoutItsGmkIsSubscribedTo() = runBlocking {
         val f = fixture(held = emptyList())
         val asked = CopyOnWriteArrayList<String>()
-        f.client.mcdataProtection!!.obtainGroupKey = { asked += it }
+        f.client.mcpttGroupKeyFetch = { asked += it; throw org.openmcx.client.security.KeyError("no GMS") }
         f.client.mcdataProtection!!.adhocLearned(adhocGroup, other)
         assertEquals(listOf(other), asked.toList())
     }
@@ -209,17 +172,17 @@ class AdhocDataSecurityTest {
         val f = fixture()
         val d = f.sds.determineAdhoc(AdhocTarget.parse("$bob,$carol"))
         assertEquals(AdhocDetermination(200, adhocGroup, security, null), d)
-        assertEquals(d, f.sds.adhocDetermined.value)
+        assertEquals(d, f.sds.lastDetermination)
         val request = f.server.messages.single()
         assertEquals("MESSAGE", request.method)
         assertEquals(Icsi.MCDATA, request.headers["P-Preferred-Service"])
         val info = info(parts(request))
         assertEquals("ad-hoc-group-determination", info.requestType)
-        assertNull(info.preconfiguredGroupId)
+        assertNull(info.preconfiguredGroup)
         assertEquals(listOf(bob, carol), ResourceLists.parse(parts(request).first { it.mediaType == ResourceLists.CONTENT_TYPE }.text))
         assertTrue(parts(request).none { it.mediaType == McdataService.PAYLOAD })
         // §24.2.7.2: the preconfigured MCData group ID is stored for what is sent to the group.
-        assertEquals(security, f.client.mcdataProtection!!.adhocSecurityOf(adhocGroup))
+        assertEquals(security, f.client.mcdataProtection!!.adhocKnownGroup(adhocGroup))
         // Criteria go in the mcdata-info; an ad hoc group identity is not determined.
         f.sds.determineAdhoc(AdhocTarget.parse("criteria=medics"))
         assertEquals("medics", info(parts(f.server.messages.last())).participantCriteria)
@@ -234,7 +197,7 @@ class AdhocDataSecurityTest {
         val info = info(parts(second))
         assertEquals("ad-hoc-group-sds", info.requestType)
         assertEquals(adhocGroup, info.requestUri)
-        assertEquals(security, info.preconfiguredGroupId)
+        assertEquals(security, info.preconfiguredGroup)
         assertTrue(parts(second).none { it.mediaType == ResourceLists.CONTENT_TYPE })
         val payload = parts(second).first { it.mediaType == McdataService.PAYLOAD }.content
         val gmk = f.keys.active(security)!!
@@ -248,13 +211,13 @@ class AdhocDataSecurityTest {
         val peer = fixture().also { it.keys.add(security, gmk) }
         val p = peer.client.mcdataProtection!!
         val received = info.copy(callingUserId = alice, callingGroupId = adhocGroup)
-        val opened = peer.sds.openPayload(emptyList(), received, payload, p.adhocLearned(adhocGroup, received.preconfiguredGroupId))
+        val opened = peer.sds.openPayload(emptyList(), received, payload, p.adhocLearned(adhocGroup, received.preconfiguredGroup))
         assertEquals("hello", DataPayload.decode(opened.data!!).payloads.single().text)
         assertEquals(gmk.csbId, opened.dppkId)
-        assertEquals(security, p.adhocSecurityOf(adhocGroup))
-        // A payload in the clear on the protected ad hoc group is not rendered (no data, and no failure to answer with).
+        assertEquals(security, p.adhocKnownGroup(adhocGroup))
+        // A payload in the clear on the protected ad hoc group is not rendered: refused as one that cannot be opened.
         val clear = peer.sds.openPayload(emptyList(), received, DataPayload(listOf(Payload.text("clear"))).encode(), security)
-        assertNull(clear.data); assertNull(clear.failure)
+        assertNull(clear.data); assertNotNull(clear.failure)
         assertEquals(1, p.failures.get())
         // On an ad hoc group without a preconfigured group it is rendered.
         assertNotNull(peer.sds.openPayload(emptyList(), received, DataPayload(listOf(Payload.text("clear"))).encode(), null).data)
@@ -281,10 +244,10 @@ class AdhocDataSecurityTest {
         // §24.2.2.1.1 step 5 e) ii) C): <end-to-end-security> "true"; the 2xx names the expected group: sent, protected.
         val sent = f.media.sendStandalone("adhoc=$bob,$carol", "hello", group = false)
         assertEquals(true, info(f.server.invites[0]).endToEndSecurity)
-        assertNull(info(f.server.invites[0]).preconfiguredGroupId)
+        assertNull(info(f.server.invites[0]).preconfiguredGroup)
         assertEquals(gmk.csbId, sent.dppkId); assertEquals(security, sent.keyGroup)
         val c = f.media.communications.value.single()
-        assertEquals("delivered", c.state); assertEquals(adhocGroup, c.group); assertEquals(security, c.keyGroup)
+        assertEquals("delivered", c.state); assertEquals(adhocGroup, c.group); assertEquals(security, c.securityGroup)
         val send = generateSequence { endpoints[0].next() }.first { it.body.isNotEmpty() } // after the binding SEND
         val body = Multipart.parse(send.contentType!!, send.body).first { it.mediaType == McdataService.PAYLOAD }.content
         assertEquals(gmk.csbId, f.client.mcdataProtection!!.keyId(body))
@@ -295,7 +258,7 @@ class AdhocDataSecurityTest {
         f.media.close(s)
         val file = f.media.sendFile("adhoc=$bob,$carol", false, "a.bin", ByteArray(300) { 1 })
         assertEquals(true, info(f.server.invites[2]).endToEndSecurity)
-        assertEquals(gmk.csbId, file.dppkId); assertTrue(file.transferredSize!! > 300)
+        assertEquals(gmk.csbId, file.key?.csbId); assertTrue(file.transferredSize!! > 300)
         // The 2xx names no group: nothing is sent, the dialog is released.
         val none = fixture(answered = null)
         val error = runCatching { none.media.sendStandalone("adhoc=$bob,$carol", "hello", group = false) }.exceptionOrNull()
@@ -325,7 +288,7 @@ class AdhocDataSecurityTest {
         val e = PassiveEndpoint().also { endpoints += it }
         val offer = MsrpMedia("127.0.0.1", e.uri.port, e.uri.text(), "passive", "sendrecv").encode()
         val info = McdataInfo(requestType = "adhoc-group-sds-session", requestUri = alice, callingUserId = bob, callingGroupId = "sip:adhoc-9@mcx.test",
-            preconfiguredGroupId = preconfigured)
+            preconfiguredGroup = preconfigured)
         val (type, body) = Multipart.encode(listOf(Part("application/sdp", offer.toByteArray()), Part(McdataInfo.CONTENT_TYPE, info.encode().toByteArray())))
         val headers = Headers().add("Via", "SIP/2.0/TLS 10.0.0.1:5061;branch=z9hG4bK${UUID.randomUUID()}")
             .add("From", "<sip:mcdata@mcx.test>;tag=srv").add("To", "<$alice>").add("Call-ID", "in-${UUID.randomUUID()}")
@@ -341,11 +304,11 @@ class AdhocDataSecurityTest {
         f.media.handle(invite)
         assertEquals(200, invite.responses.single())
         val c = f.media.communications.value.last()
-        assertTrue(c.adhoc); assertEquals(security, c.keyGroup); assertEquals(f.keys.active(security)!!.csbId, c.dppkId)
-        assertEquals(security, f.client.mcdataProtection!!.adhocSecurityOf("sip:adhoc-9@mcx.test"))
+        assertTrue(c.adhoc); assertEquals(security, c.securityGroup); assertEquals(f.keys.active(security)!!.csbId, c.key?.csbId)
+        assertEquals(security, f.client.mcdataProtection!!.adhocKnownGroup("sip:adhoc-9@mcx.test"))
         // Without the element the ad hoc group is in the clear.
         f.media.handle(Answer(incoming(null)))
         val clear = f.media.communications.value.last()
-        assertNull(clear.keyGroup); assertNull(clear.dppkId)
+        assertNull(clear.securityGroup); assertNull(clear.key)
     }
 }

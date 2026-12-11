@@ -38,9 +38,10 @@ class IpConnectivityTest {
 
     @After fun close() = relay.close()
 
-    private inner class Server(var status: Int = 200, var redirectTo: String? = null) : McdataMediaPeer {
+    private inner class Server(var status: Int = 200, var redirectTo: String? = null, val badAnswer: Boolean = false) : McdataMediaPeer {
         val invites = CopyOnWriteArrayList<Pair<List<Part>, List<Pair<String, String>>>>()
         val byes = CopyOnWriteArrayList<Dialog>()
+        val byeHeaders = CopyOnWriteArrayList<List<Pair<String, String>>>()
         override val userId = alice
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
@@ -54,13 +55,13 @@ class IpConnectivityTest {
                 return SipResponse(300, "Multiple Choices", Headers().add("Content-Type", McdataInfo.CONTENT_TYPE), info.toByteArray()) to null
             }
             if (status >= 300) return SipResponse(status, "Forbidden", Headers().add("Warning", "399 mcdata \"230 not authorised\"")) to null
-            val sdp = IpConn.tunnelSdp(IpConn.TunnelMedia("127.0.0.1", relay.localPort, relay.localPort), 7)
+            val sdp = if (badAnswer) "v=0\r\n" else IpConn.tunnelSdp(IpConn.TunnelMedia("127.0.0.1", relay.localPort, relay.localPort), 7)
             val (type, body) = Multipart.encode(listOf(Part("application/sdp", sdp.toByteArray())))
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to
                 Dialog("ip@x", "lt", "rt", NameAddr(alice), NameAddr("sip:mcdata@mcx.test"), "sip:mcdata@mcx.test", emptyList(), 1)
         }
         override suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>) = SipResponse(200, "OK")
-        override suspend fun bye(dialog: Dialog, headers: List<Pair<String, String>>) { byes += dialog }
+        override suspend fun bye(dialog: Dialog, headers: List<Pair<String, String>>) { byes += dialog; byeHeaders += headers }
         override suspend fun info(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>) = SipResponse(200, "OK")
         override fun event(text: String) = println(text)
     }
@@ -140,6 +141,16 @@ class IpConnectivityTest {
         ipcon.close()
         assertEquals("closed", s.state)
         assertEquals(1, server.byes.size)
+    }
+
+    /** TS 24.282 §20.2.1 p6 (D35): the media plane not established: the BYE with its Reason; the user's own BYE has none. */
+    @Test fun theMediaPlaneNotEstablished() = runBlocking {
+        val server = Server(badAnswer = true)
+        assertTrue(runCatching { service(server).open(bob) }.exceptionOrNull() is SdsError)
+        assertEquals(listOf("Reason" to "FAILURE_CAUSE;cause=1;text=\"Media bearer or QoS lost\""), server.byeHeaders.single())
+        val good = Server()
+        service(good).apply { open(bob); close() }
+        assertTrue(good.byeHeaders.single().isEmpty())
     }
 
     @Test fun refusedAndRedirected() = runBlocking {

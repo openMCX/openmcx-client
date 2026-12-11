@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -50,6 +52,7 @@ class PreEstablishedTest {
     private val bob = "sip:bob.mcdata@mcx.test"
     private val group = "sip:operations@mcx.test"
     private val sessionUri = "sip:mcdata-session@mcx.test;mcdata-pre-session=ab12"
+    private val adhocGroup = "sip:adhoc-1@mcx.test"
     private val focus = "sip:mcdata-session@mcx.test;session=77"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val endpoint = PassiveEndpoint()
@@ -92,13 +95,24 @@ class PreEstablishedTest {
         val byes = CopyOnWriteArrayList<Dialog>()
         val answers = CopyOnWriteArrayList<Answer>()
         var inviteStatus = 200
+        /** The function answers the session "a=setup:active" and connects to the client for each communication. */
+        var active = false
+        /**
+         * Active: the function connects when it handles the REFER, before its "establish-success" re-INVITE (as
+         * openmcs-server's pre_session_attach does), rather than after it.
+         */
+        var connectEarly = false
+        /** Active, to an msrps session: the function connects as the TLS client of this context (RFC 4975 §14). */
+        var tls: javax.net.ssl.SSLContext? = null
         var referStatus = 200
         var reinviteStatus = 200
         var sessionExpires: String? = null
         /** What the function does after a REFER that starts a communication: the re-INVITE state it sends, or none. */
         var outcome: String? = "establish-success"
         var grant = McdataInfo()
+        private var adhocCommunication = false
         private val cseq = AtomicInteger(10)
+        override var protection: McdataProtection? = null
         override val userId = alice
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
@@ -107,7 +121,9 @@ class PreEstablishedTest {
         override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
             invites += parts to headers
             if (inviteStatus >= 300) return SipResponse(inviteStatus, "Forbidden", Headers().add("Warning", "399 mcdata \"226 function not allowed\"")) to null
-            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.text(), "passive", "sendrecv").encode()
+            val secure = MsrpMedia.parse(parts.first { it.mediaType == "application/sdp" }.text).secure
+            val answer = MsrpMedia("127.0.0.1", endpoint.uri.port, endpoint.uri.copy(secure = secure).text(), if (active) "active" else "passive",
+                "sendrecv", secure = secure).encode()
             val headersOut = Headers().add("Contact", "<$sessionUri>;+g.3gpp.mcdata.sds").add("Content-Type", "application/sdp")
             sessionExpires?.let { headersOut.add("Session-Expires", it) }
             return SipResponse(200, "OK", headersOut, answer.toByteArray()) to dialog()
@@ -123,8 +139,22 @@ class PreEstablishedTest {
             refers += Triple(uri, parts, headers)
             if (referStatus >= 300) return SipResponse(referStatus, "Forbidden", Headers().add("Warning", "399 mcdata \"233 not authorised\""))
             val leave = headers.first { it.first == "Refer-To" }.second.contains("method=BYE")
+            // TS 24.282 §24.3.2.2.1, §24.3.3.2.1: an ad hoc group communication's REFER, or its leave: the 2xx, no re-INVITE.
+            val adhoc = parts.firstOrNull { it.mediaType == McdataInfo.CONTENT_TYPE }?.let { McdataInfo.parse(it.text).requestType }?.startsWith("adhoc-") == true
+            if (adhoc || (leave && adhocCommunication)) {
+                adhocCommunication = adhoc
+                val out = Headers().add("Refer-Sub", "false")
+                if (leave) return SipResponse(200, "OK", out)
+                out.add("Contact", "<$focus>;isfocus").add("Content-Type", McdataInfo.CONTENT_TYPE)
+                return SipResponse(200, "OK", out, McdataInfo(callingGroupId = adhocGroup).encode().toByteArray())
+            }
             val state = if (leave) "terminated" else outcome
-            if (state != null) scope.launch { delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>") }
+            if (active && connectEarly && state == "establish-success") endpoint.connect(media.preSession.local!!.uri, ssl = tls)
+            if (state != null) scope.launch {
+                delay(30); send(state, if (state == "establish-success") grant else McdataInfo(), contact = if (state == "establish-success") "<$focus>;isfocus" else "<$sessionUri>")
+                // TS 24.582 §6.1.1.2.1 2.b: the active function connects to the session's MSRP URI and binds.
+                if (active && !connectEarly && state == "establish-success") endpoint.connect(media.preSession.local!!.uri, ssl = tls)
+            }
             return SipResponse(200, "OK", Headers().add("Refer-Sub", "false"))
         }
         override fun event(text: String) { println(text) }
@@ -161,10 +191,11 @@ class PreEstablishedTest {
 
     private fun dialog() = Dialog("pre@x", "lt", "rt", NameAddr(alice), NameAddr("sip:mcdata@mcx.test"), sessionUri, emptyList(), 1)
 
-    private fun services(function: Function): Pair<McdataService, McdataMediaService> {
+    private fun services(function: Function, acceptor: org.openmcx.client.msrp.MsrpAcceptor = org.openmcx.client.msrp.SocketMsrpAcceptor()):
+        Pair<McdataService, McdataMediaService> {
         val client = McxClient(scope, config(), noHttp, connector = { _, _ -> throw IllegalStateException("offline") })
         val sds = McdataService(client)
-        val media = McdataMediaService(scope, function, sds, SocketMsrpConnector())
+        val media = McdataMediaService(scope, function, sds, SocketMsrpConnector(), acceptor = acceptor)
         sds.media = media
         function.media = media
         return sds to media
@@ -208,14 +239,93 @@ class PreEstablishedTest {
         assertEquals("actpass", offer.setup)
         assertEquals("sendrecv", offer.direction)
         assertEquals(listOf(McdataService.SIGNALLING, McdataService.PAYLOAD), offer.acceptTypes)
-        // The one host candidate: TCP active, port 9 (RFC 6544 §4.5): the phone does not listen.
+        // "actpass" (RFC 4145 §4): the phone listens on the port of the session's MSRP URI; its host candidates are TCP
+        // active (port 9, RFC 6544 §4.5) and TCP passive on that port, the m= line's (RFC 8839 §5.1: the default one).
+        assertNotEquals(9, offer.port)
+        assertEquals(offer.port, offer.uri.port)
         assertTrue(sdp.contains(Regex("a=candidate:1 1 TCP \\d+ 127.0.0.1 9 typ host tcptype active")))
+        assertTrue(sdp.contains(Regex("a=candidate:2 1 TCP \\d+ 127.0.0.1 ${offer.port} typ host tcptype passive")))
         assertTrue(sdp.contains("a=ice-ufrag:") && sdp.contains("a=ice-pwd:"))
         val status = services.second.preSession.status.value!!
         assertEquals("established", status.state)
         assertEquals(sessionUri, status.uri)
         assertEquals("passive", status.setup)
         assertTrue(services.second.preSession.usable)
+    }
+
+    @Test fun anActiveFunctionConnectsToTheSessionsListenerForEachCommunication() = runBlocking {
+        val function = Function().apply { active = true }
+        val (sds, media) = services(function)
+        media.preSession.establish()
+        assertEquals("active", media.preSession.status.value!!.setup)
+        assertTrue(media.preSession.usable)
+        val port = media.preSession.local!!.port
+        val sent = sds.send(bob, "x".repeat(500), group = false)
+        // The function's binding SEND answered 200, then the SDS on its connection.
+        assertEquals(200, endpoint.next().status)
+        val bodies = endpoint.next().let { Multipart.parse(it.contentType, it.body) }
+        assertEquals(sent.messageId, SdsSignalling.decode(bodies[0].content).messageId)
+        waitFor("terminated") { media.preSession.status.value!!.terminated == 1 }
+        // The listener stays for the next communication.
+        sds.send(group, "y".repeat(500), group = true)
+        assertEquals(200, endpoint.next().status)
+        assertEquals("SEND", endpoint.next().method)
+        // Released, the session closes its listener.
+        media.preSession.release()
+        assertTrue(runCatching { java.net.Socket("127.0.0.1", port).close() }.isFailure)
+    }
+
+    @Test fun anMsrpsSessionAnsweredActiveTakesTheFunctionsTlsConnectionsMadeBeforeTheOutcome() = runBlocking {
+        // RFC 4975 §14 with TS 24.582 §12.1, §6.1.1.2.1 2.b: this client asks for TLS: the session's offer is
+        // TCP/TLS/MSRP, an msrps URI and the certificate's a=fingerprint, its listener a TLS server. The function answers
+        // "active" and, for each communication, connects as the TLS client, here before its "establish-success"
+        // re-INVITE (openmcs-server pre_session_attach): the connection waits on the listener and is taken for the
+        // communication; the communication's data go on it.
+        val function = Function().apply { active = true; connectEarly = true; tls = org.openmcx.client.http.TestTls.context }
+        val (sds, media) = services(function, org.openmcx.client.msrp.SocketMsrpAcceptor(org.openmcx.client.http.TestTls.context))
+        media.msrps = true
+        media.fingerprint = "sha-256 AB:CD"
+        media.preSession.establish()
+        val offer = MsrpMedia.parse(function.invites.single().first.first { it.mediaType == "application/sdp" }.text)
+        assertTrue(offer.secure)
+        assertTrue(offer.uri.secure)
+        assertEquals("sha-256 AB:CD", offer.fingerprint)
+        assertEquals("actpass", offer.setup)
+        assertTrue(media.preSession.listening!!.secure)
+        assertEquals("active", media.preSession.status.value!!.setup)
+        val sent = sds.send(bob, "x".repeat(500), group = false)
+        assertEquals(200, endpoint.next().status)
+        val bodies = endpoint.next().let { Multipart.parse(it.contentType, it.body) }
+        assertEquals(sent.messageId, SdsSignalling.decode(bodies[0].content).messageId)
+        assertTrue(endpoint.socket is javax.net.ssl.SSLSocket)
+        waitFor("terminated") { media.preSession.status.value!!.terminated == 1 }
+        // The next communication: a new TLS connection to the same listener.
+        sds.send(group, "y".repeat(500), group = true)
+        assertEquals(200, endpoint.next().status)
+        assertEquals("SEND", endpoint.next().method)
+        media.preSession.release()
+        Unit
+    }
+
+    @Test fun aCommunicationOfferedOverAnActiveSessionTakesTheFunctionsConnection() = runBlocking {
+        // TS 24.282 §9.2.5.2.1.2 with TS 24.582 §12.1: the function, answered the session "active", offers bob's SDS
+        // session by the re-INVITE "establish-request" with its own media "a=setup:active" (the session's SDP) and
+        // connects to the session's MSRP URI before it (openmcs-server media_deliver, pre_session_attach): this client
+        // answers "passive" and takes that connection.
+        val function = Function().apply { active = true }
+        val (_, media) = services(function)
+        media.preSession.establish()
+        endpoint.connect(media.preSession.local!!.uri)
+        val activeSdp = Part("application/sdp", MsrpMedia("127.0.0.1", 9, endpoint.uri.text(), "active", "sendrecv").encode().toByteArray())
+        val answer = function.send("establish-request", McdataInfo(requestType = "one-to-one-sds-session", callingUserId = bob),
+            contact = "<$focus>;isfocus", sdp = activeSdp)
+        assertEquals(200, answer.status)
+        assertEquals("passive", answer.sdp.setup)
+        assertEquals(media.preSession.local!!.path, answer.sdp.path)
+        val c = media.communications.value.single()
+        waitFor("open") { c.open }
+        assertEquals(200, endpoint.next().status)
+        assertEquals("passive", c.msrpRole)
     }
 
     @Test fun aRefusedSessionIsReported() = runBlocking {
@@ -286,6 +396,28 @@ class PreEstablishedTest {
         assertEquals("establish-fail", media.preSession.status.value!!.lastState)
     }
 
+    @Test fun aCommunicationLeftWhileBeingEstablishedFreesTheSession() = runBlocking {
+        // TS 24.282 §9.2.5.4.1.1 with §6.2.8.1.17: the REFER accepted, the "establish-success" held; the user leaves it.
+        val (function, services) = established()
+        function.outcome = null
+        val media = services.second
+        val open = scope.async { runCatching { media.openSession(group, group = true, priority = "emergency") } }
+        waitFor("REFER") { function.refers.size == 1 }
+        assertEquals("mcdatap.emergency", header(function.refers[0].third, "Resource-Priority"))
+        media.close()
+        // The REFER "BYE" naming the session (no MCData session identity known yet); its "terminated" frees the session.
+        waitFor("REFER BYE") { function.refers.size == 2 }
+        assertEquals("<$sessionUri;method=BYE>", header(function.refers[1].third, "Refer-To"))
+        waitFor("session free") { media.preSession.usable }
+        assertTrue(withTimeout(5000) { open.await() }.exceptionOrNull() is SdsError)
+        assertEquals("released", media.communications.value.single().state)
+        // MDEG 4 back to MDEG 1 (§6.2.8.1.17 1)b)): the next plain group session has no emergency Resource-Priority.
+        function.outcome = "establish-success"
+        media.openSession(group, group = true)
+        assertNull(header(function.refers[2].third, "Resource-Priority"))
+        assertFalse(info(entry(function.refers[2].second, function.refers[2].third).second).emergency == true)
+    }
+
     @Test fun aRefusedReferIsTheCommunicationsRefusal() = runBlocking {
         val (function, services) = established()
         function.referStatus = 403
@@ -342,6 +474,23 @@ class PreEstablishedTest {
         assertEquals(true, info(parts).emergency) // §9.2.5.2.1.1 1a)a)
         assertNull(header(headers, "Resource-Priority"))
         assertTrue(c.emergency)
+    }
+
+    /** TS 24.282 §9.2.5.2.1.1 1a)b) (§6.2.8.3.2 3)), 3)a)iii), 2)i): a one-to-one emergency with an alert over the session (D21). */
+    @Test fun aOneToOneAlertOverTheSession() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        media.alertLocation = { EmergencyLocation(48.85, 2.35) }
+        function.outcome = "establish-fail"
+        assertTrue(runCatching { media.openSession(bob, group = false, priority = "emergency", alert = true) }.isFailure)
+        assertEquals(McdataPriority.States(), media.priority.states)
+        assertFalse(media.priority.emergencyState)
+        function.outcome = "establish-success"
+        media.openSession(bob, group = false, priority = "emergency", alert = true)
+        val (_, parts, _) = function.refers.last()
+        assertEquals(true, info(parts).alert)
+        assertNotNull(parts.firstOrNull { it.mediaType == "application/vnd.3gpp.mcdata-location-info+xml" })
+        assertEquals(3, media.priority.states.mdpea)
     }
 
     @Test fun aCommunicationOfferedOverTheSessionAndReleasedByTheServer() = runBlocking {
@@ -442,5 +591,168 @@ class PreEstablishedTest {
         assertEquals(group, target)
         assertEquals("group-sds", info(back).requestType)
         assertTrue(back.first().text.contains("a=path:msrp://1.2.3.4:9/x;tcp"))
+    }
+
+    /** TS 24.282 §6.2.2.1 (DATA PAYLOAD) 2), TS 33.180 §8.3, §8.4: never in the clear while payload protection is on. */
+    @Test fun theCalledPartysSessionSdsOverTheSessionIsProtected() = runBlocking {
+        val keys = ProtectionFixture().also { it.addGmk(group) }
+        val (function, services) = established()
+        val media = services.second
+        function.protection = keys.alice
+        val (_, message) = keys.bob.pckFor(keys.aliceId)
+        val groupOffer = McdataInfo(requestType = "group-sds-session", callingUserId = keys.bobId, callingGroupId = group)
+        val oneToOne = McdataInfo(requestType = "one-to-one-sds-session", callingUserId = keys.bobId)
+        for ((offer, keyMgmt) in listOf(oneToOne to message, oneToOne to null, groupOffer to null)) {
+            function.send("establish-request", offer, contact = "<$focus>;isfocus", sdp = function.sessionSdp(keyMgmt = keyMgmt))
+            waitFor("open") { media.session != null }
+            media.sessionSend("secret")
+            var m = endpoint.next()
+            while (m.contentType?.startsWith("multipart/") != true) m = endpoint.next()
+            val payload = Multipart.parse(m.contentType, m.body).first { it.mediaType == McdataService.PAYLOAD }.content
+            assertEquals("secret", DataPayload.decode(keys.bob.open(payload, keys.aliceId, offer.callingGroupId)).payloads.single().text)
+            function.send("terminate-request")
+        }
+        // Without a key the SDS is not sent.
+        keys.alice.forget(keys.bobId)
+        function.send("establish-request", oneToOne, contact = "<$focus>;isfocus")
+        waitFor("open") { media.session != null }
+        assertTrue(runCatching { media.sessionSend("secret") }.exceptionOrNull() is SdsError)
+    }
+
+    /** §24.2.2.2.1 8), 12), §24.2.4.2.1, §24.2.3.2.1, §24.2.5.2.1 (D28): an ad hoc group session within the session. */
+    @Test fun anAdhocSessionLeftRejoinedAndReleased() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val carol = "sip:carol.mcdata@mcx.test"
+        val c = media.openSession("adhoc=$bob,$carol", group = false)
+        assertEquals(1, function.invites.size)
+        val (uri, parts, headers) = function.refers[0]
+        assertEquals(sessionUri, uri)
+        assertEquals("false", header(headers, "Refer-Sub"))
+        assertEquals("norefersub", header(headers, "Supported"))
+        assertEquals("multiple-refer", header(headers, "Require"))
+        assertEquals("pre@x;local-tag=lt;remote-tag=rt", header(headers, "Target-Dialog"))
+        assertEquals(Icsi.MCDATA_SDS, header(headers, "P-Preferred-Service"))
+        val contact = header(headers, "Contact")!!
+        assertTrue(contact, contact.contains(";+g.3gpp.mcdata.sds;+g.3gpp.mcdata;") && contact.contains("mcdata.sds,urn"))
+        assertTrue(headers.none { it.first == "Accept-Contact" })
+        // The SDP first, the list, the MCData-Info: bodies of the REFER itself.
+        assertEquals(listOf("application/sdp", ResourceLists.CONTENT_TYPE, McdataInfo.CONTENT_TYPE), parts.map { it.mediaType })
+        assertEquals("<" + header(headers, "Refer-To")!!.removePrefix("<cid:"), parts[1].headers.single { it.first == "Content-ID" }.second)
+        val entries = ResourceLists.parse(parts[1].text)
+        assertEquals(listOf(bob, carol), entries.map { it.substringBefore('?') })
+        val fields = entries[0].substringAfter('?').split('&').map { String(McdataPreSession.unescapeUriHeader(it)) }
+        assertEquals("Accept-Contact=*;+g.3gpp.mcdata.sds;require;explicit", fields[0])
+        assertTrue(fields[1], fields[1].startsWith("Accept-Contact=*;+g.3gpp.icsi-ref=") && "mcdata.sds" in fields[1])
+        val sdp = MsrpMedia.parse(parts[0].text)
+        assertEquals("actpass" to "sendrecv", sdp.setup to sdp.direction)
+        assertEquals("adhoc-group-sds-session", info(parts).requestType)
+        assertEquals("urn:uuid:1", info(parts).clientId)
+        // Its 2xx establishes it: the ad hoc group and the session identity.
+        assertTrue(c.open && c.preEstablished)
+        assertEquals(adhocGroup, c.group)
+        assertEquals(focus, c.sessionIdentity)
+        assertFalse(media.preSession.usable)
+        media.sessionSend("hello")
+        // §24.2.4.2.1: left by the REFER "BYE", whose 2xx frees the session.
+        media.close(c)
+        val leave = function.refers[1].third
+        assertEquals("<$focus;method=BYE>", header(leave, "Refer-To"))
+        assertNull(header(leave, "Reason"))
+        assertTrue(header(leave, "Contact")!!.contains("+g.3gpp.mcdata;"))
+        assertTrue(media.preSession.usable)
+        // §24.2.5.2.1: rejoined.
+        val again = media.rejoinAdhoc()
+        val (_, body, rejoin) = function.refers[2]
+        val referTo = header(rejoin, "Refer-To")!!.removeSurrounding("<", ">")
+        assertEquals(focus, referTo.substringBefore('?'))
+        assertEquals(2, Regex("[?&]Accept-Contact=").findAll(referTo).count())
+        val embedded = McdataPreSession.parseEntryUri(referTo).second.single()
+        assertEquals(McdataInfo.CONTENT_TYPE, embedded.mediaType)
+        assertEquals("adhoc-group-sds-session", McdataInfo.parse(embedded.text).requestType)
+        assertEquals(listOf("application/sdp", McdataInfo.CONTENT_TYPE), body.map { it.mediaType })
+        assertEquals(adhocGroup, info(body).requestUri)
+        assertTrue(again.open)
+        // §24.2.3.2.1 8A): released for all.
+        media.close(again, "SIP;cause=200;text=\"User requested release\"")
+        assertEquals("SIP;cause=200;text=\"User requested release\"", header(function.refers[3].third, "Reason"))
+        assertTrue(function.byes.isEmpty())
+        assertEquals(1, function.invites.size)
+    }
+
+    /** §24.2.2.2.1 9): by criteria, the Refer-To names the MCData-Info; 10): the group of an ad hoc alert, the list's entry. */
+    @Test fun adhocByCriteriaAndOnAnAlertsGroup() = runBlocking {
+        val (function, services) = established()
+        val (sds, media) = services
+        media.sendStandalone("adhoc=criteria=medics", "hello", group = false)
+        val (_, parts, headers) = function.refers[0]
+        assertEquals(2, headers.count { it.first == "Accept-Contact" })
+        assertEquals(listOf("application/sdp", McdataInfo.CONTENT_TYPE), parts.map { it.mediaType })
+        assertEquals("<" + header(headers, "Refer-To")!!.removePrefix("<cid:"), parts[1].headers.single { it.first == "Content-ID" }.second)
+        assertEquals("medics", info(parts).participantCriteria)
+        assertEquals("sendonly", MsrpMedia.parse(parts[0].text).direction)
+        waitFor("left") { function.refers.size == 2 && media.preSession.usable }
+        sds.adhocAlertGroup = { "sip:adhoc-a@mcx.test" }
+        media.close(media.openSession("adhoc=alert", group = false))
+        val alert = function.refers[2].second
+        assertEquals(listOf("sip:adhoc-a@mcx.test"), ResourceLists.parse(alert[1].text).map { it.substringBefore('?') })
+        assertEquals(true, info(alert).adhocAlertGroup)
+        // A refused one leaves the session free.
+        function.referStatus = 403
+        assertEquals(403, (runCatching { media.openSession("adhoc=$bob", group = false) }.exceptionOrNull() as SdsError).status)
+        assertTrue(media.preSession.usable)
+    }
+
+    /** §24.2.2.2.1 12), 13): a file to an ad hoc group: the FD ICSI, the file's SDP and the FD SIGNALLING PAYLOAD. */
+    @Test fun anAdhocFileWithinTheSession() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val c = media.sendFile("adhoc=$bob", group = false, name = "a.txt", contents = "file".toByteArray())
+        val (_, parts, headers) = function.refers[0]
+        assertEquals(Icsi.MCDATA_FD, header(headers, "P-Preferred-Service"))
+        assertTrue(header(headers, "Contact")!!.contains("+g.3gpp.mcdata.fd"))
+        assertEquals(listOf("application/sdp", ResourceLists.CONTENT_TYPE, McdataInfo.CONTENT_TYPE, McdataService.SIGNALLING), parts.map { it.mediaType })
+        val sdp = MsrpMedia.parse(parts[0].text)
+        assertEquals(listOf(McdataService.SIGNALLING), sdp.acceptTypes)
+        assertTrue(sdp.fileSelector!!.contains("a.txt"))
+        assertEquals("sendonly", sdp.direction)
+        assertEquals("adhoc-group-fd-session", info(parts).requestType)
+        assertEquals("delivered", c.state)
+        waitFor("left") { function.refers.size == 2 }
+        assertEquals(Icsi.MCDATA_FD, header(function.refers[1].third, "P-Preferred-Service"))
+        assertTrue(function.byes.isEmpty())
+        assertTrue(media.preSession.usable)
+    }
+
+    /** §18.3.4.1.2 1) (D36): a modification whose media or MSRP URI this client cannot use: 488, by re-INVITE or UPDATE. */
+    @Test fun anUnacceptableModificationIsRefused() = runBlocking {
+        val (function, services) = established()
+        val good = function.sessionSdp()
+        fun changed(change: (String) -> String) = Part("application/sdp", change(good.text).toByteArray())
+        val types = Regex("a=accept-types:[^\r]*")
+        assertTrue(good.text, types.containsMatchIn(good.text))
+        val bad = listOf(changed { it.replace(types, "a=accept-types:text/plain") }, changed { it.replace("m=message", "m=audio") },
+            changed { it.replace(Regex("a=path:[^\r]*"), "a=path:sip:x@y") }, changed { it.replace(Regex("m=message \\d+"), "m=message 0") })
+        for (sdp in bad) for (method in listOf("INVITE", "UPDATE"))
+            assertEquals("$method ${sdp.text}", 488, function.plain(method, listOf(sdp)).status)
+        for (sdp in listOf(good, changed { it.replace(types, "a=accept-types:*") })) for (method in listOf("INVITE", "UPDATE"))
+            assertEquals(200, function.plain(method, listOf(sdp)).status)
+        assertEquals(200, function.plain("UPDATE").status)
+        assertTrue(services.second.preSession.usable)
+    }
+
+    /** A known ad hoc group and a functional alias are not named in a REFER: these communications go on demand. */
+    @Test fun adhocGroupAndAliasTargetsGoOnDemand() = runBlocking {
+        val (function, services) = established()
+        val media = services.second
+        val targets = listOf("adhoc=group=$adhocGroup", "fa=sip:dispatcher.fa@mcx.test")
+        for (target in targets) runCatching { media.sendStandalone(target, "hello", group = false) }
+        for (target in targets) runCatching { media.openSession(target, group = false) }
+        assertTrue(function.refers.isEmpty())
+        // The session's own INVITE, then one for each communication.
+        assertEquals(5, function.invites.size)
+        assertEquals("adhoc-group-sds-session", info(function.invites[1].first).requestType)
+        assertEquals(true, info(function.invites[2].first).callToFunctionalAlias)
+        assertTrue(media.preSession.usable)
     }
 }

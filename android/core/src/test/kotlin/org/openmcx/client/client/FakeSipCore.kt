@@ -32,6 +32,8 @@ internal class FakeSipCore(
                             val headersFor: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
                             /** A body (content type and bytes) for the answer of a request (e.g. an INVITE's SDP), or null. */
                             val bodyFor: (SipRequest) -> Pair<String, ByteArray>? = { null },
+                            /** The body of a refusal ([statusFor]); none by default. */
+                            val refusalBodyFor: (SipRequest) -> Pair<String, ByteArray>? = { null },
                             /** Run as the client's answer to a request is written, before it is recorded (e.g. to hold the write). */
                             val onAnswer: (SipResponse) -> Unit = {},
                             /** What the core does after its 200 to a request (e.g. the NOTIFY that follows an affiliation PUBLISH). */
@@ -88,7 +90,9 @@ internal class FakeSipCore(
         }
         headersFor(request).forEach { (name, value) -> headers.add(name, value) }
         statusFor(request)?.let {
-            val refusal = SipResponse(it, "Refused", headers).encode()
+            val refused = refusalBodyFor(request)
+            if (refused != null) headers.add("Content-Type", refused.first)
+            val refusal = SipResponse(it, "Refused", headers, refused?.second ?: ByteArray(0)).encode()
             if (holdFor(request)) held += refusal else toClient.put(refusal)
             return
         }

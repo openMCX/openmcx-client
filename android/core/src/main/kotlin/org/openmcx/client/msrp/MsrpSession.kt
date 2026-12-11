@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,15 +20,21 @@ import org.openmcx.client.sip.Connection
 import org.openmcx.client.sip.tlsVersion
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
-// The MSRP endpoint of the MCData client: always the active one (RFC 6135), since the client never listens.
+// The MSRP endpoint of the MCData client, either side of RFC 6135 connection setup: the active endpoint connects to the
+// peer's MSRP URI and binds the connection with an empty SEND; the passive endpoint listens on the port of its own MSRP
+// URI, accepts the peer's connection and takes the peer's first SEND, which names this session in To-Path, as the
+// binding (answered 200).
 //
 // Specifications: RFC 4975 §5.1 (chunking), §7.1 (SEND, Success-Report, Failure-Report), §7.2 (responses), §7.1.2 and
-// §9 (REPORT); RFC 6135 §4 (the active endpoint binds the connection with an empty SEND); TS 24.582 §6.1.1.2.1, §7.1.2.1.
+// §9 (REPORT), §7.3 (481 for a request of another session), §14 (msrps); RFC 6135 §4 (connection setup, COMEDIA);
+// RFC 4145 §4 (a=setup); TS 24.582 §6.1.1.2.1 2., §6.1.1.3.1 2., §7.1.2.1 2).
 
 /** Opens the TCP or TLS connection of an MSRP session (`msrps`, RFC 4975 §14) to the passive endpoint's URI. */
 fun interface MsrpConnector {
@@ -69,6 +76,78 @@ class SocketMsrpConnector(
     }
 }
 
+/**
+ * A listening MSRP endpoint (RFC 6135 §4, the passive one): bound to [port], the port of the MSRP URI this client puts
+ * in its SDP (RFC 4975 §8.1), until [close]d.
+ */
+interface MsrpListening : AutoCloseable {
+    val port: Int
+    /** msrps: an accepted connection is TLS, this client the TLS server (RFC 4975 §14.1). */
+    val secure: Boolean
+    /** The next connection, or null when none came within [timeoutMs] or the endpoint was closed. */
+    suspend fun accept(timeoutMs: Long): Connection?
+    override fun close()
+}
+
+/** Opens [MsrpListening] endpoints. */
+fun interface MsrpAcceptor {
+    fun listen(secure: Boolean): MsrpListening
+
+    companion object {
+        /** No listening: every endpoint refuses (an MCData client that only connects). */
+        val NONE = MsrpAcceptor { throw MsrpError("this client does not listen for MSRP connections") }
+    }
+}
+
+/**
+ * [MsrpAcceptor] on plain server sockets, on an ephemeral port of every local address. msrps (RFC 4975 §14.1): each
+ * accepted connection becomes a TLS server socket of [ssl], presenting the client's certificate (the one of its SIP and
+ * HTTP flows) and asking the peer for its own.
+ */
+class SocketMsrpAcceptor(private val ssl: SSLContext? = null) : MsrpAcceptor {
+    override fun listen(secure: Boolean): MsrpListening {
+        if (secure && ssl == null) throw MsrpError("an msrps endpoint needs TLS")
+        val server = ServerSocket(0)
+        return object : MsrpListening {
+            override val port = server.localPort
+            override val secure = secure
+            override suspend fun accept(timeoutMs: Long): Connection? = withContext(Dispatchers.IO) {
+                val deadline = System.currentTimeMillis() + timeoutMs
+                var plain: Socket? = null
+                while (plain == null) {
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0 || server.isClosed) return@withContext null
+                    if (!isActive) return@withContext null
+                    server.soTimeout = minOf(left, 250L).toInt().coerceAtLeast(1)
+                    plain = try { server.accept() } catch (e: SocketTimeoutException) { null } catch (e: java.io.IOException) { return@withContext null }
+                }
+                plain.tcpNoDelay = true
+                val socket = if (secure) try {
+                    (ssl!!.socketFactory.createSocket(plain, plain.inetAddress.hostAddress, plain.port, true) as SSLSocket).apply {
+                        useClientMode = false
+                        wantClientAuth = true
+                        TlsProfile.apply(this)
+                        soTimeout = (deadline - System.currentTimeMillis()).coerceAtLeast(1).toInt()
+                        startHandshake()
+                        soTimeout = 0
+                    }
+                } catch (e: Exception) { runCatching { plain.close() }; throw MsrpError("TLS handshake of the MSRP connection failed: ${e.message}") }
+                else plain
+                object : Connection {
+                    override val input = socket.getInputStream()
+                    override val output = socket.getOutputStream()
+                    override val localHost: String = plain.localAddress.hostAddress
+                    override val localPort = plain.localPort
+                    override val transport = if (secure) "TLS" else "TCP"
+                    override val security: String? = (socket as? SSLSocket)?.session?.protocol?.let(::tlsVersion)
+                    override fun close() = socket.close()
+                }
+            }
+            override fun close() { runCatching { server.close() } }
+        }
+    }
+}
+
 /** What an [MsrpSession] reports: a complete received message, a REPORT on one of ours, the end of the connection. */
 interface MsrpListener {
     fun message(contentType: String, body: ByteArray, messageId: String) {}
@@ -77,8 +156,9 @@ interface MsrpListener {
 }
 
 /**
- * One MSRP session over one connection, this client the active endpoint (RFC 6135): [connect] opens the connection to
- * the passive peer's URI and binds it with an empty SEND, answered 200 (TS 24.582 §6.1.1.2.1 steps 1-4); [send] sends a
+ * One MSRP session over one connection. This client the active endpoint (RFC 6135): [connect] opens the connection to
+ * the passive peer's URI and binds it with an empty SEND, answered 200 (TS 24.582 §6.1.1.2.1 steps 1-4). This client the
+ * passive endpoint: [accept] takes the peer's connection on a listening endpoint and its binding SEND. [send] sends a
  * message in SEND chunks of at most [chunkSize] octets with Byte-Range (RFC 4975 §5.1, §7.1.1) and returns once every
  * chunk is answered 200, failing (and aborting the rest, `#`) on another status. Received SENDs are answered (unless
  * Failure-Report "no", or "partial" for a 200: §7.1.2), reassembled by Message-ID and Byte-Range, and reported with a
@@ -102,6 +182,8 @@ class MsrpSession(
     private val pending = ConcurrentHashMap<String, CompletableDeferred<MsrpMessage>>()
     private val partial = ConcurrentHashMap<String, Incoming>()
     private var reader: Job? = null
+    /** A connection [accept] is reading the binding of; closed with the session. */
+    @Volatile private var accepting: Connection? = null
     @Volatile var isConnected = false
         private set
     /** Completes when the connection ends (null when closed locally). */
@@ -127,6 +209,68 @@ class MsrpSession(
             messageId = MsrpMessage.newIdent())
         val answer = transact(bind)
         if (answer.status != 200) throw MsrpError("the binding SEND was answered ${answer.status} ${answer.comment ?: ""}", answer.status)
+    }
+
+    /**
+     * RFC 6135 §4 with TS 24.582 §6.1.1.2.1 2.b, §6.1.1.3.1 2., §7.1.2.1 2)b): this client the passive endpoint. The
+     * [peer] (the URI of its SDP a=path) connects to [listening]; its first request must be a SEND (the binding one,
+     * normally empty) whose To-Path names this session and whose From-Path names the peer's (RFC 4975 §7.3): it is
+     * answered 200 and the connection is the session's. Another connection is answered 481 and closed, and the next one
+     * waited for. Fails when none is bound within [timeoutMs]. [listening] stays open (the caller closes it).
+     */
+    suspend fun accept(listening: MsrpListening, peer: MsrpUri, timeoutMs: Long = 15_000) {
+        this.peer = peer
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            if (closed.isCompleted) throw MsrpError("the MSRP session is closed")
+            val left = deadline - System.currentTimeMillis()
+            val c = (if (left > 0) listening.accept(left) else null)
+                ?: throw MsrpError("no MSRP connection from ${peer.text()} within $timeoutMs ms", 408)
+            accepting = c
+            val decoder = MsrpDecoder(maxMessage)
+            // A peer that connects and sends nothing is cut at the deadline.
+            val watchdog = scope.launch { kotlinx.coroutines.delay(maxOf(1, deadline - System.currentTimeMillis())); runCatching { c.close() } }
+            val first = try { withContext(Dispatchers.IO) { firstMessages(c, decoder) } } catch (e: Exception) { null } finally { watchdog.cancel(); accepting = null }
+            val binding = first?.firstOrNull()
+            val refusal = when {
+                binding == null -> "closed before its first request"
+                !binding.isRequest || binding.method != "SEND" -> "first request ${binding.method ?: binding.status} is not a SEND"
+                binding.toPath.firstOrNull()?.sameSession(local) != true -> "To-Path ${binding.toPath.firstOrNull()} is not this session"
+                binding.fromPath.firstOrNull()?.sameSession(peer) != true -> "From-Path ${binding.fromPath.firstOrNull()} is not the peer's ${peer.text()}"
+                else -> null
+            }
+            if (refusal != null) {
+                trace("connection refused: $refusal")
+                // RFC 4975 §7.3: a request for a session this endpoint does not have.
+                if (binding?.isRequest == true && binding.method == "SEND" && binding.failureReport?.lowercase() != "no")
+                    runCatching { withContext(Dispatchers.IO) { c.output.write(binding.response(481, "Session Does Not Exist", local).encode()); c.output.flush() } }
+                runCatching { c.close() }
+                continue
+            }
+            connection = c
+            isConnected = true
+            if (closed.isCompleted) { isConnected = false; runCatching { c.close() }; throw MsrpError("the MSRP session is closed") }
+            val rest = first!!
+            // The binding SEND is answered before anything this client sends (TS 24.582 §6.1.1.2.1: the content after it).
+            val empty = binding!!.body.isEmpty() && binding.complete
+            if (empty) { trace("recv $binding (binding)"); answer(binding, 200, "OK") }
+            reader = scope.launch(Dispatchers.IO) {
+                for (m in if (empty) rest.drop(1) else rest) received(m)
+                read(c, decoder)
+            }
+            return
+        }
+    }
+
+    /** The messages of the first read(s) of [c], at least one; null when the connection closed first. */
+    private fun firstMessages(c: Connection, decoder: MsrpDecoder): List<MsrpMessage>? {
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val n = c.input.read(buffer)
+            if (n < 0) return null
+            val messages = decoder.feed(buffer, n)
+            if (messages.isNotEmpty()) return messages
+        }
     }
 
     /**
@@ -182,8 +326,7 @@ class MsrpSession(
         withContext(Dispatchers.IO) { c.output.write(bytes); c.output.flush() }
     }
 
-    private suspend fun read(c: Connection) {
-        val decoder = MsrpDecoder(maxMessage)
+    private suspend fun read(c: Connection, decoder: MsrpDecoder = MsrpDecoder(maxMessage)) {
         val buffer = ByteArray(16 * 1024)
         var cause: Throwable? = null
         try {
@@ -252,6 +395,7 @@ class MsrpSession(
     fun close() {
         isConnected = false
         runCatching { connection?.close() }
+        runCatching { accepting?.close() }
         reader?.cancel()
         if (closed.complete(null)) listener?.closed(null)
     }

@@ -139,4 +139,29 @@ class McpttSdpTest {
         assertEquals("sendrecv", answered("sendrecv"))
         assertEquals("recvonly", answered("sendrecv", local.copy(direction = "recvonly")))
     }
+
+    /** TS 24.380 §14.3.8: "mc_floor_ssrc" in the answer only when it was in the offer; §14.3.3 "mc_priority" returned. */
+    @Test fun anOfferWithoutFloorSsrc() {
+        val remote = McpttSdp.remote(McpttSdp.offer(local.copy(floorPriority = 3)).replace("mc_floor_ssrc=111;", ""))
+        assertTrue(remote.floorControl)
+        val answer = McpttSdp.answer(remote, local)
+        assertTrue(answer, answer.contains("m=application 20002 udp MCPTT\r\na=fmtp:MCPTT mc_priority=3\r\n"))
+        // No parameter at all: no fmtp line (§14.3.1).
+        val bare = McpttSdp.remote(McpttSdp.offer(local).replace("a=fmtp:MCPTT mc_floor_ssrc=111\r\n", ""))
+        assertTrue(McpttSdp.answer(bare, local).endsWith("m=application 20002 udp MCPTT\r\n"))
+        // One that is no SSRC is still refused.
+        org.junit.Assert.assertThrows(SdpNegotiationError::class.java) { McpttSdp.remote(McpttSdp.offer(local).replace("=111", "=x")) }
+    }
+
+    /** RFC 3264 §6: the answer has an m= line for each of the offer's, in its order; the ones not taken have port 0. */
+    @Test fun theAnswerHasTheOffersMediaLines() {
+        val sdp = McpttSdp.offer(local)
+        val audio = sdp.substring(sdp.indexOf("m=audio"), sdp.indexOf("m=application"))
+        val floor = sdp.substring(sdp.indexOf("m=application"))
+        val reordered = sdp.substringBefore("m=audio") + "m=video 9 RTP/AVP 97\r\n" + floor + audio
+        val lines = McpttSdp.answer(McpttSdp.remote(reordered), local).lines().filter { it.startsWith("m=") }
+        assertEquals(listOf("m=video 0 RTP/AVP 97", "m=application 20002 udp MCPTT", "m=audio 20000 RTP/AVP 96"), lines)
+        // Floor control not wanted here: its section is refused, not left out.
+        assertTrue(McpttSdp.answer(McpttSdp.remote(sdp), local.copy(floorControl = false)).contains("m=application 0 udp MCPTT\r\n"))
+    }
 }

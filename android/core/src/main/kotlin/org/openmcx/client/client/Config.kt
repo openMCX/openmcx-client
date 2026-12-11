@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -191,11 +192,16 @@ data class ClientConfig(
         val notification: String? = null,
         val msgstoreStore: String = "mcdata",
         /**
-         * TS 24.282 §24.1 (TS 33.180 §8.4): the preconfigured groups whose security related information may protect the
-         * payloads of an ad hoc group data communication end to end (`adhoc_security_groups`, as the Linux client's
-         * `mcdata.adhoc_security_groups`), used with [protectPayload]: their GMKs are subscribed to from the start, and
-         * the first is the one this client expects for a new ad hoc group (§24.2.2.1.1). Another group the server names
-         * is subscribed to then.
+         * TS 24.282 §9.2.1.2 7), 8), §10.2.1.2: the applications of this phone, known by their Application ID
+         * (`applications`) or Extended application ID (`extended_applications`); a message for any other is discarded.
+         */
+        val applications: List<Int> = emptyList(),
+        val extendedApplications: List<String> = emptyList(),
+        /**
+         * TS 24.282 §24.1 with TS 33.180 §5.7 and §8.4: the preconfigured groups whose GMK protects the payloads of
+         * end-to-end protected ad hoc group data communications (`adhoc_security_groups`, as the Linux client's
+         * `mcdata.adhoc_security_groups`): subscribed to from the start; with [protectPayload] an ad hoc group SDS to users
+         * or criteria is preceded by the ad hoc group determination (§24.2.7.2), and no ad hoc group payload goes in the clear.
          */
         val adhocSecurityGroups: List<String> = emptyList(),
     )
@@ -226,6 +232,8 @@ data class ClientConfig(
         val priority: Int? = null,
         /** TS 24.281 §22.1 (TS 33.180 §5.7): [Mcptt.adhocSecurityGroups] for MCVideo (`adhoc_security_groups`). */
         val adhocSecurityGroups: List<String> = emptyList(),
+        /** TS 24.281 §8: MCVideo pre-established sessions may be made (`pre_established`, default false). */
+        val preEstablished: Boolean = false,
     )
 
     /**
@@ -312,7 +320,9 @@ data class ClientConfig(
                         it.flag("protect_payload"), it.flag("protect_signalling"), it.flag("authenticate_payload"),
                         it.count("pck_lifetime_s", DEFAULT_PCK_LIFETIME_S, 1),
                         (it["ipconn"] as? JsonObject)?.optStr("address"), it.optStr("msgstore"), it.optStr("notification"),
-                        it.optStr("msgstore_store") ?: "mcdata", it.strings("adhoc_security_groups").onEach(::sipUri))
+                        it.optStr("msgstore_store") ?: "mcdata",
+                        (it["applications"] as? JsonArray)?.map { id -> id.jsonPrimitive.int } ?: emptyList(), it.strings("extended_applications"),
+                        it.strings("adhoc_security_groups").onEach(::sipUri))
                 },
                 media = Media(ports[0]..ports[1], media.int("amr_wb_mode", 2)),
                 mcvideo = (root["mcvideo"] as? JsonObject)?.let {
@@ -332,7 +342,7 @@ data class ClientConfig(
                         } ?: org.openmcx.client.mcvideo.TransmissionTimers(),
                         it.bool("queueing", false),
                         it.optStr("priority")?.let { p -> p.toIntOrNull()?.takeIf { v -> v in 0..255 } ?: throw ConfigError("mcvideo.priority must be 0 to 255") },
-                        it.strings("adhoc_security_groups").onEach(::sipUri))
+                        it.strings("adhoc_security_groups").onEach(::sipUri), it.bool("pre_established", false))
                 },
                 security = (root["security"] as? JsonObject)?.let {
                     val profile = it.obj("key_parameter_profile")

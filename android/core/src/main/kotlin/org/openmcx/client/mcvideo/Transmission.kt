@@ -40,16 +40,42 @@ object TxField {
     const val TRANSMITTING_USER_ID = 4
     const val PERMISSION_TO_REQUEST = 5
     const val USER_ID = 6
+    const val QUEUE_SIZE = 7
     const val MESSAGE_SEQUENCE = 8
+    const val QUEUED_USER_ID = 9
     const val SOURCE = 10
     const val MESSAGE_TYPE = 12
     const val INDICATOR = 13
     const val AUDIO_SSRC = 14
     const val RESULT = 15
+    const val MESSAGE_NAME = 16
+    const val OVERRIDING_ID = 17
+    const val OVERRIDDEN_ID = 18
     const val RECEPTION_PRIORITY = 19
+    const val GROUP_IDENTITY = 20
     const val FUNCTIONAL_ALIAS = 21
     const val RECEPTION_MODE = 22
     const val VIDEO_SSRC = 23
+}
+
+/**
+ * The Transmission Indicator field's bits (TS 24.581 §9.2.3.11, table 9.2.3.11-2): A normal call, B broadcast group
+ * call, C system call, D emergency call, E imminent peril call.
+ */
+object TxIndicator {
+    const val NORMAL = 0x8000
+    const val BROADCAST = 0x4000
+    const val SYSTEM = 0x2000
+    const val EMERGENCY = 0x1000
+    const val IMMINENT_PERIL = 0x0800
+
+    /**
+     * §6.2.4.3.2 step 2b and §6.2.5.3.3 step 1b: the indicator a Transmission Request or Receive Media Request of a
+     * broadcast group call, emergency call or imminent peril call carries ("indicating the relevant call types"), from the
+     * call's [priority] (`normal`, `emergency` or `imminent`) and [broadcast]; 0 (no field) for any other call.
+     */
+    fun of(priority: String, broadcast: Boolean = false): Int =
+        (if (broadcast) BROADCAST else 0) or when (priority) { "emergency" -> EMERGENCY; "imminent" -> IMMINENT_PERIL; else -> 0 }
 }
 
 /** One transmission control message (TS 24.581 §9.2): an RTCP APP packet. */
@@ -71,7 +97,7 @@ data class TransmissionMessage(
     val videoSsrc: Long? get() = ssrcField(TxField.VIDEO_SSRC)
     val transmittingUser: String? get() = field(TxField.TRANSMITTING_USER_ID)?.let { String(it, Charsets.UTF_8) }
     val userId: String? get() = field(TxField.USER_ID)?.let { String(it, Charsets.UTF_8) }
-    /** The Result field of a remote transmission response: true when done (§9.2.3.17). */
+    /** The Result field (§9.2.3.17): true when a remote transmission is done, or a Receive Media Request granted. */
     val result: Boolean? get() = field(TxField.RESULT)?.firstOrNull()?.let { it.toInt() == 1 }
     /** The Permission to Request the Transmission field: true for '1' (§9.2.3.7). */
     val permissionToRequest: Boolean? get() = u16(TxField.PERMISSION_TO_REQUEST)?.let { it == 1 }
@@ -98,24 +124,40 @@ data class TransmissionMessage(
     override fun hashCode() = type.hashCode() * 31 + ssrc.hashCode()
 
     companion object {
+        /** The APP names of transmission control (§9.1.2). */
+        private val NAMES = setOf("MCV0", "MCV1", "MCV2")
+
+        /**
+         * A received message. §9.1.4: one with an unknown subtype is refused (step 1, the whole message ignored); a
+         * syntactically incorrect field is left out and the rest of the message used (step 3).
+         */
         fun decode(data: ByteArray, length: Int = data.size): TransmissionMessage {
             val app = try { RtcpApp.decode(data, length) } catch (e: RtcpAppError) { throw TransmissionCodecError(e.message ?: "bad packet") }
-            if (app.name !in setOf("MCV0", "MCV1", "MCV2")) throw TransmissionCodecError("APP name ${app.name} is not MCVideo transmission control")
+            if (app.name !in NAMES) throw TransmissionCodecError("APP name ${app.name} is not MCVideo transmission control")
             val type = TxType.of(app.name, app.subtype and 0x0f) ?: throw TransmissionCodecError("unknown or void subtype ${app.subtype and 0x0f} of ${app.name}")
             val ack = app.subtype and 0x10 != 0
             if (ack && type == TxType.ACK) throw TransmissionCodecError("an ack cannot ask for an ack")
-            for ((id, value) in app.fields) when (id) {
-                TxField.AUDIO_SSRC, TxField.VIDEO_SSRC ->
-                    if (value.size != 6 || value[4].toInt() != 0 || value[5].toInt() != 0) throw TransmissionCodecError("invalid SSRC field")
-                TxField.DURATION, TxField.MESSAGE_SEQUENCE, TxField.SOURCE, TxField.INDICATOR, TxField.PERMISSION_TO_REQUEST ->
-                    if (value.size != 2) throw TransmissionCodecError("invalid field $id")
-                // §9.2.3.22: two octets, '0' (automatic) or '1' (manual reception).
-                TxField.RECEPTION_MODE ->
-                    if (value.size != 2 || value[0].toInt() != 0 || value[1].toInt() !in 0..1) throw TransmissionCodecError("invalid Reception Mode field")
-                TxField.TRANSMITTING_USER_ID, TxField.USER_ID, TxField.FUNCTIONAL_ALIAS ->
-                    if (value.isEmpty()) throw TransmissionCodecError("empty identity field")
-            }
-            return TransmissionMessage(type, app.ssrc, ack, app.fields)
+            return TransmissionMessage(type, app.ssrc, ack, app.fields.filter { (id, value) -> validField(id, value) })
+        }
+
+        /** Whether a field's value is coded as §9.2.3 says; unspecified fields are carried as they are (§9.1.4 step 2). */
+        private fun validField(id: Int, value: ByteArray): Boolean = when (id) {
+            // §9.2.3.2, §9.2.3.19: the priority and eight spare bits set to zero.
+            TxField.PRIORITY, TxField.RECEPTION_PRIORITY -> value.size == 2 && value[1].toInt() == 0
+            TxField.DURATION, TxField.QUEUE_INFO, TxField.QUEUE_SIZE, TxField.MESSAGE_SEQUENCE, TxField.SOURCE, TxField.INDICATOR -> value.size == 2
+            // §9.2.3.7, §9.2.3.22: two octets, '0' or '1'.
+            TxField.PERMISSION_TO_REQUEST, TxField.RECEPTION_MODE -> value.size == 2 && value[0].toInt() == 0 && value[1].toInt() in 0..1
+            TxField.REJECT_CAUSE -> value.size >= 2
+            // §9.2.3.17: '0' or '1', and spare bits.
+            TxField.RESULT -> value.size == 2 && value[0].toInt() in 0..1 && value[1].toInt() == 0
+            TxField.TRANSMITTING_USER_ID, TxField.USER_ID, TxField.QUEUED_USER_ID, TxField.OVERRIDING_ID, TxField.OVERRIDDEN_ID,
+            TxField.GROUP_IDENTITY, TxField.FUNCTIONAL_ALIAS -> value.isNotEmpty()
+            TxField.AUDIO_SSRC, TxField.VIDEO_SSRC -> value.size == 6 && value[4].toInt() == 0 && value[5].toInt() == 0
+            // §9.2.3.10: "000", the five bits of the subtype with the first one zero, and spare bits.
+            TxField.MESSAGE_TYPE -> value.size == 2 && value[0].toInt() in 0..0x0f && value[1].toInt() == 0
+            // §9.2.3.18: the name (MCV0 to MCV2) and 16 spare bits.
+            TxField.MESSAGE_NAME -> value.size == 6 && String(value, 0, 4, Charsets.ISO_8859_1) in NAMES && value[4].toInt() == 0 && value[5].toInt() == 0
+            else -> true
         }
 
         fun u16(value: Int) = byteArrayOf((value shr 8).toByte(), value.toByte())
@@ -123,9 +165,15 @@ data class TransmissionMessage(
         /** An SSRC field: four octets of SSRC and two spare (§9.2.3.15, §9.2.3.24). */
         fun ssrcValue(ssrc: Long) = byteArrayOf((ssrc shr 24).toByte(), (ssrc shr 16).toByte(), (ssrc shr 8).toByte(), ssrc.toByte(), 0, 0)
 
-        /** Transmission Request (§9.2.4), optionally with a priority. */
-        fun request(ssrc: Long, priority: Int? = null) =
-            TransmissionMessage(TxType.REQUEST, ssrc, fields = listOfNotNull(priority?.let { TxField.PRIORITY to byteArrayOf(it.toByte(), 0) }))
+        /**
+         * Transmission Request (§9.2.4), optionally with a priority (§6.2.4.3.2 step 2a) and the Transmission Indicator
+         * [indicator] of a broadcast, emergency or imminent peril call (step 2b, [TxIndicator]; 0 leaves it out).
+         */
+        fun request(ssrc: Long, priority: Int? = null, indicator: Int = 0) =
+            TransmissionMessage(TxType.REQUEST, ssrc, fields = listOfNotNull(priority?.let { TxField.PRIORITY to byteArrayOf(it.toByte(), 0) },
+                indicatorField(indicator)))
+
+        private fun indicatorField(indicator: Int) = indicator.takeIf { it != 0 }?.let { TxField.INDICATOR to u16(it) }
 
         fun release(ssrc: Long) = TransmissionMessage(TxType.RELEASE, ssrc)
 
@@ -138,10 +186,11 @@ data class TransmissionMessage(
 
         /**
          * Receive Media Request (§9.2.14): accept a notified transmission; with a Reception Priority field (§9.2.3.19,
-         * the priority then a spare octet, as the Transmission Priority) when [receptionPriority] is given.
+         * the priority then a spare octet, as the Transmission Priority) when [receptionPriority] is given (§6.2.5.3.3 step
+         * 1a), and with the Transmission Indicator [indicator] of a broadcast, emergency or imminent peril call (step 1b).
          */
-        fun receiveMedia(ssrc: Long, receptionPriority: Int? = null) = TransmissionMessage(TxType.RECEIVE_MEDIA_REQUEST, ssrc,
-            fields = listOfNotNull(receptionPriority?.let { TxField.RECEPTION_PRIORITY to byteArrayOf(it.toByte(), 0) }))
+        fun receiveMedia(ssrc: Long, receptionPriority: Int? = null, indicator: Int = 0) = TransmissionMessage(TxType.RECEIVE_MEDIA_REQUEST, ssrc,
+            fields = listOfNotNull(receptionPriority?.let { TxField.RECEPTION_PRIORITY to byteArrayOf(it.toByte(), 0) }, indicatorField(indicator)))
 
         /**
          * Media reception end request or response (§9.2.26, §9.2.27) naming the stream received: the User ID of the
@@ -149,14 +198,19 @@ data class TransmissionMessage(
          */
         fun receptionEnd(type: TxType, ssrc: Long, user: String?, audioSsrc: Long?, videoSsrc: Long?): TransmissionMessage {
             require(type == TxType.RECEPTION_END_REQUEST || type == TxType.RECEPTION_END_RESPONSE) { "not a media reception end message" }
-            return TransmissionMessage(type, ssrc, fields = listOfNotNull(
-                user?.takeIf { it.isNotEmpty() }?.let { TxField.TRANSMITTING_USER_ID to it.toByteArray() },
-                audioSsrc?.let { TxField.AUDIO_SSRC to ssrcValue(it) },
-                videoSsrc?.let { TxField.VIDEO_SSRC to ssrcValue(it) }))
+            return naming(type, ssrc, user, audioSsrc, videoSsrc)
         }
 
-        /** Transmission control ack (§9.2.29) for [type], from the participant (source 0). */
-        fun ack(ssrc: Long, type: TxType) = TransmissionMessage(TxType.ACK, ssrc,
-            fields = listOf(TxField.SOURCE to u16(0), TxField.MESSAGE_TYPE to byteArrayOf(type.subtype.toByte(), 0)))
+        /** Transmission end response (§9.2.21) naming the user whose transmission ends and its SSRCs, each left out when unknown. */
+        fun endResponse(ssrc: Long, user: String?, audioSsrc: Long?, videoSsrc: Long?) = naming(TxType.END_RESPONSE, ssrc, user, audioSsrc, videoSsrc)
+
+        private fun naming(type: TxType, ssrc: Long, user: String?, audioSsrc: Long?, videoSsrc: Long?) = TransmissionMessage(type, ssrc, fields = listOfNotNull(
+            user?.takeIf { it.isNotEmpty() }?.let { TxField.TRANSMITTING_USER_ID to it.toByteArray() },
+            audioSsrc?.let { TxField.AUDIO_SSRC to ssrcValue(it) },
+            videoSsrc?.let { TxField.VIDEO_SSRC to ssrcValue(it) }))
+
+        /** Transmission control ack (§9.2.31) for [type]: from the participant (Source '0'), with the name and type acknowledged. */
+        fun ack(ssrc: Long, type: TxType) = TransmissionMessage(TxType.ACK, ssrc, fields = listOf(TxField.SOURCE to u16(0),
+            TxField.MESSAGE_NAME to type.appName.toByteArray() + byteArrayOf(0, 0), TxField.MESSAGE_TYPE to byteArrayOf(type.subtype.toByte(), 0)))
     }
 }

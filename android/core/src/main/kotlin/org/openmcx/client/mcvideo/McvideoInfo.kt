@@ -27,6 +27,8 @@ data class McvideoInfo(
     val emergency: Boolean? = null,
     val alert: Boolean? = null,
     val imminentPeril: Boolean? = null,
+    /** <alert-ind-rcvd>: the server's receipt of an emergency alert or of its cancellation (§11.2.1.2). */
+    val alertReceived: Boolean? = null,
     /** Whose alert an authorised user cancels (§11.2.1.2). */
     val originatedBy: String? = null,
     /** The recording to pull from the server (§12.2.2.4). */
@@ -65,6 +67,30 @@ data class McvideoInfo(
     val emergencyAlertArea: Boolean? = null,
     val groupGeoArea: Boolean? = null,
     val associatedGroupId: String? = null,
+    /**
+     * In `<anyExt>`: the <request-type> or <response-type> of a MESSAGE (annex F.1.2): the binding of a functional alias
+     * with groups (§20.4.2.1.2 3)), with <binding-ind> and the alias bound or unbound; the remote change of the selected
+     * group (§9.2.4.2), with <affiliation-required> in the request and <selected-group-change-outcome> in the response.
+     */
+    val requestType: String? = null,
+    val responseType: String? = null,
+    val binding: Boolean? = null,
+    val bindingAlias: String? = null,
+    val unbindingAlias: String? = null,
+    val affiliationRequired: Boolean? = null,
+    val groupChangeOutcome: String? = null,
+    /**
+     * In `<anyExt>`: the <resp-type> of the server's response MESSAGE to this user's participant criteria modification
+     * of an ad hoc group emergency alert (TS 24.281 §12.1A.1.5), "ad-hoc-emergency-alert-participant-criteria-modification".
+     */
+    val respType: String? = null,
+    /**
+     * In `<anyExt>` (§6.2.0.1, §6.3.3.1.25): the notification of an ad hoc group call redirection (§22.2.7.1):
+     * <forwarding-reason> "migrated", the migrating user's <partner-mcvideo-id> and <primary-mcvideo-id>.
+     */
+    val forwardingReason: String? = null,
+    val partnerId: String? = null,
+    val primaryId: String? = null,
 ) {
     fun encode(): String = Xml.document("mcvideoinfo", NAMESPACE) {
         element("mcvideo-Params") {
@@ -77,14 +103,17 @@ data class McvideoInfo(
             wrapped("emergency-ind", emergency?.toString(), "mcvideoBoolean")
             wrapped("alert-ind", alert?.toString(), "mcvideoBoolean")
             wrapped("imminentperil-ind", imminentPeril?.toString(), "mcvideoBoolean")
-            wrapped("originated-by", originatedBy, "mcvideoURI")
-            wrapped("mcvideo-client-id", clientId, "mcvideoString")
-            wrapped("video-pull-url", videoPullUrl, "mcvideoURI")
             // Annex F.1.2 types <associated-group-id> xs:string: the group identity is its text.
             leaf("associated-group-id", associatedGroupId)
+            wrapped("originated-by", originatedBy, "mcvideoURI")
+            wrapped("mcvideo-client-id", clientId, "mcvideoString")
+            wrapped("alert-ind-rcvd", alertReceived?.toString(), "mcvideoBoolean")
+            wrapped("video-pull-url", videoPullUrl, "mcvideoURI")
             if (emergencyAlertArea != null || groupGeoArea != null || ambientViewingType != null || participantCriteria != null || adhocAlert != null || adhocAlertReceived != null || adhocEmergency != null ||
                 functionalAlias != null || calledFunctionalAlias != null || callToFunctionalAlias != null || reqType != null ||
-                endToEndSecurity != null || preconfiguredGroupId != null) element("anyExt") {
+                endToEndSecurity != null || preconfiguredGroupId != null || requestType != null || responseType != null || releaseReason != null ||
+                binding != null || bindingAlias != null || unbindingAlias != null || affiliationRequired != null || groupChangeOutcome != null ||
+                respType != null || forwardingReason != null || partnerId != null || primaryId != null) element("anyExt") {
                 leaf("ambient-viewing-type", ambientViewingType)
                 leaf("call-participants-criteria", participantCriteria)
                 leaf("adhoc-emergency-ind", adhocEmergency?.toString())
@@ -97,9 +126,22 @@ data class McvideoInfo(
                 // <mcvideoString>. The reader takes either form (the element's text).
                 wrapped("req-type", reqType, "mcvideoString")
                 leaf("end-to-end-security", endToEndSecurity?.toString())
-                wrapped("preconfigured-group-id", preconfiguredGroupId, "mcvideoURI")
+                // Annex F.1.2: of xs:anyURI, its value the element's text.
+                leaf("preconfigured-group-id", preconfiguredGroupId)
                 leaf("emergency-alert-area-ind", emergencyAlertArea?.toString())
                 leaf("group-geo-area-ind", groupGeoArea?.toString())
+                leaf("release-reason", releaseReason)
+                leaf("request-type", requestType)
+                leaf("response-type", responseType)
+                leaf("selected-group-change-outcome", groupChangeOutcome)
+                leaf("affiliation-required", affiliationRequired?.toString())
+                leaf("binding-ind", binding?.toString())
+                leaf("binding-fa-uri", bindingAlias)
+                leaf("unbinding-fa-uri", unbindingAlias)
+                wrapped("resp-type", respType, "mcvideoString")
+                wrapped("partner-mcvideo-id", partnerId, "mcvideoURI")
+                wrapped("primary-mcvideo-id", primaryId, "mcvideoURI")
+                leaf("forwarding-reason", forwardingReason)
             }
         }
     }
@@ -115,6 +157,8 @@ data class McvideoInfo(
         fun parse(text: String): McvideoInfo {
             val root = Xml.parse(text)
             val params = root.child("mcvideo-Params") ?: root
+            fun ext(name: String) = params.descendants(name).firstOrNull()?.text()?.trim()?.ifEmpty { null }
+            fun flag(name: String) = ext(name)?.let { it == "true" || it == "1" }
             fun value(name: String) = params.child(name)?.let { it.child("mcvideoURI") ?: it.child("mcvideoString") ?: it.child("mcvideoBoolean") ?: it }?.text()
             return McvideoInfo(
                 accessToken = value("mcvideo-access-token"),
@@ -128,6 +172,7 @@ data class McvideoInfo(
                 alert = value("alert-ind")?.toBooleanStrictOrNull(),
                 imminentPeril = value("imminentperil-ind")?.toBooleanStrictOrNull(),
                 originatedBy = value("originated-by"),
+                alertReceived = value("alert-ind-rcvd")?.trim()?.toBooleanStrictOrNull(),
                 videoPullUrl = value("video-pull-url"),
                 videoPushUrl = params.descendants("video-push-url").firstOrNull()?.text(),
                 ambientViewingType = params.descendants("ambient-viewing-type").firstOrNull()?.text(),
@@ -148,6 +193,11 @@ data class McvideoInfo(
                 // In <mcvideo-Params> (annex F.1), or in <anyExt> (§9.2.1.2.1.1 step 14 d) i)).
                 associatedGroupId = (value("associated-group-id") ?: params.descendants("associated-group-id").firstOrNull()
                     ?.let { it.child("mcvideoURI") ?: it }?.text())?.trim()?.ifEmpty { null },
+                requestType = ext("request-type"), responseType = ext("response-type"),
+                binding = flag("binding-ind"), bindingAlias = ext("binding-fa-uri"), unbindingAlias = ext("unbinding-fa-uri"),
+                affiliationRequired = flag("affiliation-required"), groupChangeOutcome = ext("selected-group-change-outcome"),
+                respType = ext("resp-type"), forwardingReason = ext("forwarding-reason"),
+                partnerId = ext("partner-mcvideo-id"), primaryId = ext("primary-mcvideo-id"),
             )
         }
     }

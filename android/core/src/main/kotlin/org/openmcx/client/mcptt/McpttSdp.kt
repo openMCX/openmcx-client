@@ -37,7 +37,13 @@ data class LocalMedia(val address: String, val audioPort: Int, val floorPort: In
                        * The speech direction (RFC 3264 §5.1): `sendrecv`, or for an ambient listening call (TS 24.379
                        * §6.2.1 item 2c) `recvonly` for the listening user and `sendonly` for the listened-to user.
                        */
-                      val direction: String = "sendrecv")
+                      val direction: String = "sendrecv",
+                      /**
+                       * A call without floor control whose SDP keeps the media plane control channel ("mc_no_floor_ctrl",
+                       * TS 24.380 §14.2.6: over a pre-established session, or so offered to us): its section is written with
+                       * that attribute alone. Not [floorControl] false, which leaves the section out (TS 24.379 §11.1.2.2).
+                       */
+                      val noFloorControl: Boolean = false)
 
 /** What the other side (the MCPTT server) negotiated. */
 data class RemoteMedia(
@@ -46,8 +52,11 @@ data class RemoteMedia(
     val floorPort: Int,
     val payloadType: Int,
     val octetAligned: Boolean,
-    /** The floor control server's `mc_floor_ssrc`: our floor messages carry it. */
-    val floorSsrc: Long,
+    /**
+     * The floor control server's `mc_floor_ssrc`, which our floor messages carry; null without one (no multiplexing,
+     * TS 24.380 §14.3.8; or "mc_no_floor_ctrl"): they then carry our own.
+     */
+    val floorSsrc: Long?,
     val floorPriority: Int?,
     /** False for an offer or answer without `m=application` (§11.1.2): no floor, both parties speak at once. */
     val floorControl: Boolean = true,
@@ -67,6 +76,8 @@ data class RemoteMedia(
     val direction: String = "sendrecv",
     /** "mc_no_floor_ctrl" (TS 24.380 §14.2.6): a call over a pre-established session without floor control. */
     val noFloorControl: Boolean = false,
+    /** The m= sections of the SDP, in order: an answer has one for each (RFC 3264 §6). */
+    val sections: List<MediaDescription> = emptyList(),
 )
 
 /**
@@ -123,14 +134,22 @@ object McpttSdp {
 
     /**
      * The media-floor control entity (TS 24.380 §14): [implicit] and [granted] only in an offer (an answer carries
-     * neither, §14.3.6: they are the server's).
+     * neither, §14.3.6: they are the server's), "mc_floor_ssrc" with [ssrc] (in an answer, when offered: §14.3.8).
      */
-    private fun floor(local: LocalMedia, priority: Int?, queueing: Boolean, implicit: Boolean = false, granted: Boolean = false) = MediaDescription(
+    private fun floor(local: LocalMedia, priority: Int?, queueing: Boolean, implicit: Boolean = false, granted: Boolean = false,
+                      ssrc: Boolean = true) = MediaDescription(
         "application", local.floorPort, "udp", listOf("MCPTT"),
-        attributes = listOf("fmtp" to "MCPTT mc_floor_ssrc=${local.floorSsrc}" + (priority?.let { ";mc_priority=$it" } ?: "") +
-            (if (queueing) ";mc_queueing" else "") + (if (implicit) ";mc_implicit_request" else "") +
-            if (implicit && granted) ";mc_granted" else ""),
+        attributes = listOfNotNull(
+            // §14.2.6: "mc_no_floor_ctrl", and "the floor control related fmtp attributes shall not be included".
+            (if (local.noFloorControl) listOf("mc_no_floor_ctrl")
+            else listOfNotNull(if (ssrc) "mc_floor_ssrc=${local.floorSsrc}" else null, priority?.let { "mc_priority=$it" },
+                if (queueing) "mc_queueing" else null, if (implicit) "mc_implicit_request" else null,
+                if (implicit && granted) "mc_granted" else null))
+                .takeIf { it.isNotEmpty() }?.let { "fmtp" to "MCPTT " + it.joinToString(";") }),
     )
+
+    private fun audioOf(sections: List<MediaDescription>) = sections.firstOrNull { it.media == "audio" && it.port != 0 }
+    private fun floorOf(sections: List<MediaDescription>) = sections.firstOrNull { it.media == "application" && "MCPTT" in it.formats && it.port != 0 }
 
     fun offer(local: LocalMedia, origin: Origin = Origin()): String = SessionDescription(
         origin = origin.next(local.address),
@@ -154,31 +173,43 @@ object McpttSdp {
     /**
      * Answer [offer]: its payload type and octet alignment, its floor priority echoed, queueing when both support it
      * (§14.2.2), the speech direction mirrored ([answerDirection]; TS 24.379 §11.1.1.2.1.3 step 5 for a re-INVITE).
+     * RFC 3264 §6: one m= section for each of the offer's, in its order, those not taken with port 0.
      */
     fun answer(offer: RemoteMedia, local: LocalMedia, origin: Origin = Origin(), keyMgmt: String? = null): String = SessionDescription(
         origin = origin.next(local.address),
         connection = "IN IP4 ${local.address}",
-        media = listOfNotNull(audio(local.copy(direction = answerDirection(offer.direction, local.direction)), offer.payloadType, offer.octetAligned),
+        media = answerSections(offer.sections,
+            audio(local.copy(direction = answerDirection(offer.direction, local.direction)), offer.payloadType, offer.octetAligned),
             // TS 24.380 §14.2.6, §14.3.7: an offer with "mc_no_floor_ctrl" (a call over a pre-established session
             // without floor control) is answered with it and none of the floor control attributes.
-            if (offer.floorControl && local.floorControl && offer.noFloorControl) MediaDescription("application", local.floorPort, "udp",
-                listOf("MCPTT"), attributes = listOf("fmtp" to "MCPTT mc_no_floor_ctrl"))
-            else if (offer.floorControl && local.floorControl) floor(local, offer.floorPriority, offer.queueing && local.queueing) else null),
+            if (offer.floorControl && local.floorControl) floor(local.copy(noFloorControl = offer.noFloorControl), offer.floorPriority,
+                offer.queueing && local.queueing, ssrc = offer.floorSsrc != null) else null),
         // TS 24.379 §11.1.1.2.1.2 step 5: a first-to-answer invitee's answer carries the PCK it made.
         attributes = listOfNotNull(keyMgmt?.let { "key-mgmt" to "mikey $it" }),
     ).encode()
 
+    /** The sections of an answer to an offer with the sections [offered]: our [audio] and [floor], the others refused. */
+    private fun answerSections(offered: List<MediaDescription>, audio: MediaDescription, floor: MediaDescription?): List<MediaDescription> {
+        if (offered.isEmpty()) return listOfNotNull(audio, floor)
+        val speech = audioOf(offered); val control = floorOf(offered)
+        return offered.map { m ->
+            if (m === speech) audio
+            else floor.takeIf { m === control } ?: MediaDescription(m.media, 0, m.proto, m.formats)
+        }
+    }
+
     /** The remote side of [sdp] (an offer or an answer). */
     fun remote(sdp: String): RemoteMedia {
         val session = SessionDescription.parse(sdp)
-        val audio = session.media.firstOrNull { it.media == "audio" && it.port != 0 } ?: throw SdpNegotiationError("no audio stream")
+        val audio = audioOf(session.media) ?: throw SdpNegotiationError("no audio stream")
         // No floor control stream: a private call without floor control (§11.1.2).
-        val floor = session.media.firstOrNull { it.media == "application" && "MCPTT" in it.formats && it.port != 0 }
+        val floor = floorOf(session.media)
         val pt = audio.formats.firstOrNull { audio.rtpmap[it.toIntOrNull()]?.startsWith("AMR-WB/16000", true) == true }?.toInt()
             ?: throw SdpNegotiationError("no AMR-WB payload type")
         val fmtp = params(audio.fmtp(pt.toString()) ?: "")
         val floorParams = params(floor?.fmtp("MCPTT") ?: "")
-        val ssrc = if (floor == null) 0L else floorParams["mc_floor_ssrc"]?.toLongOrNull() ?: throw SdpNegotiationError("no mc_floor_ssrc")
+        val ssrc = if ("mc_floor_ssrc" !in floorParams) null
+            else floorParams["mc_floor_ssrc"]?.toLongOrNull() ?: throw SdpNegotiationError("invalid mc_floor_ssrc")
         val address = session.address(audio) ?: throw SdpNegotiationError("no connection address")
         val modeSet = try { AmrWb.modeSet(fmtp["mode-set"]) } catch (e: IllegalArgumentException) { throw SdpNegotiationError(e.message ?: "mode-set") }
         return RemoteMedia(address, audio.port, floor?.port ?: 0, pt, fmtp["octet-align"] == "1", ssrc, floorParams["mc_priority"]?.toIntOrNull(),
@@ -189,6 +220,7 @@ object McpttSdp {
             grantedSsrc = floorParams["mc_ssrc"]?.toLongOrNull(),
             noFloorControl = floor != null && "mc_no_floor_ctrl" in floorParams,
             direction = audio.direction,
+            sections = session.media,
             keyMgmt = (session.attributes.firstOrNull { it.first == "key-mgmt" }?.second ?: audio.attribute("key-mgmt"))
                 ?.trim()?.takeIf { it.startsWith("mikey ") }?.removePrefix("mikey ")?.trim())
     }

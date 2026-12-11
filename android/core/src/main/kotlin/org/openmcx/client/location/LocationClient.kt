@@ -115,7 +115,7 @@ class LocationClient(
             }
             is Request -> {
                 event("request ${content.id}${if (content.refresh) " (refresh)" else ""}")
-                client.scope.launch { send(reporter.answer(content.id, now())) }
+                client.scope.launch { send(reporter.answer(content.id, now(), withCoordinate = service == LocationService.MCDATA)) }
             }
             is Report -> {
                 val who = content.reportingUri.ifEmpty { asserted ?: "" }

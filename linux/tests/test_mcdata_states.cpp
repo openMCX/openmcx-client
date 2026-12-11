@@ -249,6 +249,31 @@ void test_group_request_states() {
     d->mcdata_session_priority_state(other, group, true, true, false, false);
     check(d->mdeg_ == 2, "TS 24.282 6.2.8.1.1 p3 5): MDEG 2 stays MDEG 2");
   }
+  // the MCData emergency state set and the user's alert outstanding (MDEA 3): a new emergency request, with an alert
+  // asked for or not, carries no <alert-ind> and leaves the alert state alone (TS 24.282 6.2.8.1.1 p1 3), 4) apply
+  // only at "MDEA 1"); a later release of that request (6.2.8.1.17 1)c)) then cannot clear the live alert
+  for (const bool with_alert : {true, false}) {
+    auto c = data_client();
+    set_states(*c, 1, 1, 3, 1, 1);
+    c->mcdata_emergency_ = true;
+    Info info;
+    c->mcdata_session_priority_state(info, group, true, true, false, with_alert);
+    check(info.emergency == true && !info.alert.has_value(),
+          "TS 24.282 6.2.8.1.1 p1 3), 4): the alert outstanding (MDEA 3): no <alert-ind>");
+    check(c->mdea_ == 3, "TS 24.282 6.2.8.1.1 p1 3)a): MDEA 3 stays MDEA 3 (no MDEA 2 for the alert already up)");
+  }
+  // the MCData emergency state set and no alert (MDEA 1): p1 4) <alert-ind> false; clear: p2 4) false, p2 3)a) true
+  {
+    auto c = data_client();
+    c->mcdata_emergency_ = true;
+    Info info;
+    c->mcdata_session_priority_state(info, group, true, true, false, false);
+    check(info.alert == false, "TS 24.282 6.2.8.1.1 p1 4): MDEA 1, no alert asked for: <alert-ind> false");
+    auto d = data_client();
+    Info with;
+    d->mcdata_session_priority_state(with, group, true, true, false, true);
+    check(with.alert == true && d->mdea_ == 2, "TS 24.282 6.2.8.1.1 p2 3)a): <alert-ind> true, MDEA 2");
+  }
   {
     auto c = data_client();
     Info info;
@@ -352,6 +377,16 @@ void test_group_reinvite_states() {
     d->mcdata_session_priority(true, true, false);
     check(sent_info(mcx::fake_sip::last("re-INVITE")).alert == false && d->mdea_ == 1,
           "TS 24.282 6.2.8.1.1 4): no alert asked for: <alert-ind> false, MDEA 1");
+    // the MCData emergency state set and the user's alert outstanding (MDEA 3): no <alert-ind>, MDEA 3 kept
+    for (const bool with_alert : {true, false}) {
+      auto e = data_client();
+      open_session(*e, group);
+      set_states(*e, 1, 1, 3, 1, 1);
+      e->mcdata_emergency_ = true;
+      e->mcdata_session_priority(true, true, with_alert);
+      check(!sent_info(mcx::fake_sip::last("re-INVITE")).alert.has_value() && e->mdea_ == 3,
+            "TS 24.282 6.2.8.1.1 p1 3), 4): the alert outstanding: the upgrade carries no <alert-ind>, MDEA 3 kept");
+    }
   }
   // the emergency group communication cancelled, no alert (MDEA 1)
   {
@@ -360,6 +395,8 @@ void test_group_reinvite_states() {
     set_states(*c, 2, 3, 1, 1, 1);
     c->mcdata_emergency_ = true;
     c->mcdata_session_priority(true, false, false);
+    check(!sent_info(mcx::fake_sip::last("re-INVITE")).alert.has_value(),
+          "TS 24.282 6.2.8.1.3 p3 1): MDEA 1: <emergency-ind> false only, no <alert-ind>");
     check(!c->mcdata_emergency_, "TS 24.282 6.2.8.1.3 p3 2): the MCData emergency state cleared");
     check(c->mdeg_ == 3, "TS 24.282 6.2.8.1.3 p3 3): MDEG 3 (cancel-pending)");
     harness::answer_last("re-INVITE", response(200));

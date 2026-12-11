@@ -44,6 +44,9 @@ object ClientCredentials {
 
     fun remove() = keyStore().deleteEntry(ALIAS)
 
+    /** The installed certificate (the leaf of the chain), or null. */
+    fun certificate(): X509Certificate? = runCatching { keyStore().getCertificate(ALIAS) as? X509Certificate }.getOrNull()
+
     /**
      * Make a new EC P-256 key in the Keystore for activation (MCX Admin slice F2): it never
      * leaves the device; the Credential Service certifies it (installCertificate).
@@ -87,7 +90,11 @@ object ClientCredentials {
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?) = arrayOf(ALIAS)
         override fun getCertificateChain(alias: String?) = chain
         override fun getPrivateKey(alias: String?) = key
-        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = null
-        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = null
+        // The TLS server of an msrps connection the server opens to this client (RFC 4975 §14.1, RFC 6135): the same
+        // certificate, for a key of its type.
+        private fun serverAlias(keyType: String?) = ALIAS.takeIf { keyType == null || keyType.substringBefore('_') == key.algorithm }
+        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = serverAlias(keyType)?.let { arrayOf(it) }
+        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = serverAlias(keyType)
+        override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: SSLEngine?) = serverAlias(keyType)
     }
 }

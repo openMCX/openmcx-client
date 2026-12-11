@@ -95,7 +95,11 @@ class DebugControl(private val context: Context) {
         "fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCPTT)
         // The same for MCData (TS 24.282 §22) and MCVideo (TS 24.281 §20), as the reference client's mcdata-fa and mcvideo-fa.
         "mcdata-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCDATA)
-        "mcvideo-fa" -> functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
+        // mcvideo-fa bind|unbind <alias> <group>[,<group>...] (TS 24.281 §20.4.2.1, the Linux client's mcvideo-fa-bind)
+        "mcvideo-fa" -> if (args.firstOrNull() in setOf("bind", "unbind")) {
+            require(args.size == 3) { "usage: mcvideo-fa bind|unbind <alias> <group>[,<group>...]" }
+            resultJson(mcvideo().bindAlias(args[0] == "bind", args[1], args[2].split(',').filter { it.isNotEmpty() }))
+        } else functionalAlias(args, org.openmcx.client.body.McService.MCVIDEO)
         // sds-fa <alias> <text> [--disposition ...]: a one-to-one SDS to a functional alias (TS 24.282 §9.2.2.2.1 step 2b ii A)
         "sds-fa" -> sds(args, group = false, toAlias = true)
         // video-call-fa <alias> [manual] [notc]: a private video call to a functional alias (TS 24.281 §10.2.2.2.1, §20)
@@ -257,14 +261,18 @@ class DebugControl(private val context: Context) {
         "answer" -> mcptt().answer()
         "reject" -> mcptt().reject()
         "hangup" -> { mcptt().hangup(); "released" }
-        // floor [release|queue] [wav]: press or release PTT; `queue` requests without holding PTT, so a queued grant waits
-        // for floor-confirm (TS 24.380 §6.2.4.9.12) and lapses after T132 without it (§6.2.4.9.13). A WAV file (a path on
+        // floor [release|queue|preempt] [wav]: press or release PTT; `queue` requests without holding PTT, so a queued grant waits
+        // for floor-confirm (TS 24.380 §6.2.4.9.12) and lapses after T132 without it (§6.2.4.9.13); `preempt`
+        // requests with pre-emptive floor priority (§6.2.4.4.11 7.). A WAV file (a path on
         // the device) is what the burst sends, as for ptt.
         "floor" -> {
             args.firstOrNull { it.endsWith(".wav") }?.let { Engine.fileAudio?.nextSource = java.io.File(it) }
-            when (args.firstOrNull()) { "release" -> mcptt().pttRelease(); "queue" -> mcptt().pttPress(hold = false)
+            // A request that sends no Floor Request (the floor already granted, a request pending or queued) is
+            // an action not performed: false.
+            val sent = when (args.firstOrNull()) { "release" -> { mcptt().pttRelease(); true }; "queue" -> mcptt().pttPress(hold = false)
+                "preempt" -> mcptt().pttPress(preempt = true)
                 else -> mcptt().pttPress() }
-            "ok"
+            if (sent) "ok" else false
         }
         "floor-confirm" -> if (mcptt().confirmFloor()) "ok" else throw IllegalStateException("no queued floor grant awaiting confirmation")
         "queue-status" -> if (mcptt().requestQueuePosition()) "ok" else throw IllegalStateException("no queued floor request")
@@ -386,16 +394,24 @@ class DebugControl(private val context: Context) {
         // The MCData media plane (MSRP; the phone is the active endpoint). Targets are an MCData ID or group=<group>.
         // TS 24.282 §9.2.3.2.3: sds-media <target> <text…> [--disposition none|delivery|read|delivery-read]
         "sds-media" -> sdsMedia(args)
-        // §9.2.4.2.3: sds-session <target> [emergency|imminent] [alert] | send [delivery|read|both] <text…> | close [all]
+        // §9.2.4.2.3: sds-session <target> [emergency|imminent] [alert] | rejoin (the last ad hoc group one, §24.2.5) | send [delivery|read|both] <text…> | close [all]
         "sds-session" -> sdsSession(args)
-        // §6.2.8: sds-session-priority emergency|imminent on|off (a re-INVITE in the open session)
-        "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off"))
-        // §10.2.5.2.3: fd-media <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
+        // §6.2.8: sds-session-priority emergency|imminent on|off [alert] (a re-INVITE in the open session; "alert": the
+        // emergency alert raised or cancelled with it)
+        "sds-session-priority" -> mediaJson(media().setPriority(args[0] == "emergency", args.getOrNull(1) != "off",
+            cancelAlert = "alert" in args, alert = "alert" in args))
+        // §10.2.5.2.3: fd-media [conversation=|reply=|app=|ext-app=] <target> <path on the device> [name=<name>] [type=<MIME>] [mandatory] [completed] [emergency|imminent]
         "fd-media" -> fdMedia(args)
         // §10.2.5.2.4 7): fd-media-answer accept|decline|defer [<id>]; fd-media-policy ask|accept|decline
         "fd-media-answer" -> media().answerFile(args[0], args.getOrNull(1)?.toInt())
         "fd-media-policy" -> { val p = args[0]; require(p in setOf("ask", "accept", "decline")); media().fileDecision = { p }; p }
         "mcdata-media" -> JSONArray(media().communications.value.map(::mediaJson))
+        // RFC 4975 §14: mcdata-msrps [on|off]: this phone's own MCData media offers ask for MSRP over TLS (TCP/TLS/MSRP,
+        // its certificate's a=fingerprint); without an argument, the setting.
+        "mcdata-msrps" -> {
+            args.firstOrNull()?.let { require(it in setOf("on", "off")) { "on|off" }; media().msrps = it == "on" }
+            JSONObject().put("msrps", media().msrps).put("fingerprint", media().fingerprint ?: JSONObject.NULL)
+        }
         // TS 24.282 §18.3 (the Linux client's commands): mcdata-pre-establish | mcdata-pre-release | mcdata-pre-session;
         // while established, sds-media and sds-session go over it by REFER (§9.2.5).
         // TS 24.379 §8 (the Linux client's commands): pre-establish [implicit] | pre-session-modify [implicit|explicit]
@@ -405,6 +421,10 @@ class DebugControl(private val context: Context) {
             implicitFloor = if ("implicit" in args) true else if ("explicit" in args) false else null, update = "update" in args))
         "pre-session-release" -> mcpttPreJson(mcptt().preSession.release())
         "pre-session" -> mcptt().preSession.status.value?.let(::mcpttPreJson) ?: JSONObject.NULL
+        // TS 24.281 §8: video-pre-establish | video-pre-release | video-pre-session (mcvideo.pre_established provisioned).
+        "video-pre-establish" -> videoPreJson(mcvideo().preSession.establish())
+        "video-pre-release" -> videoPreJson(mcvideo().preSession.release())
+        "video-pre-session" -> mcvideo().preSession.status.value?.let(::videoPreJson) ?: JSONObject.NULL
         "mcdata-pre-establish" -> preJson(media().preSession.establish())
         "mcdata-pre-release" -> preJson(media().preSession.release())
         "mcdata-pre-session" -> media().preSession.status.value?.let(::preJson) ?: JSONObject.NULL
@@ -423,6 +443,14 @@ class DebugControl(private val context: Context) {
         "fd-download" -> fdJson(fd().download(args[0]))
         "fd-reject" -> fdJson(fd().reject(args[0]))
         "fd-cancel" -> { fd().cancel(args[0]); "ok" }
+        // TS 24.282 §9.2.1.2 7), 8): mcdata-apps [<Application ID>|<Extended application ID>...]: the phone's applications
+        "mcdata-apps" -> Engine.mcdata!!.applications.let { a ->
+            if (args.isNotEmpty()) { a.ids = args.mapNotNull { it.toIntOrNull() }.toSet(); a.extended = args.filter { it.toIntOrNull() == null && it != "none" }.toSet() }
+            JSONObject().put("applications", JSONArray(a.ids)).put("extended_applications", JSONArray(a.extended))
+        }
+        // §9.2.1.2 3), 4): mcdata-threads: the conversations and their messages
+        "mcdata-threads" -> JSONObject(Engine.mcdata!!.threads.all().entries.associate { (conversation, messages) ->
+            conversation.toString() to JSONArray(messages.map { JSONObject().put("message_id", it.messageId.toString()).put("in_reply_to", it.inReplyTo?.toString() ?: JSONObject.NULL) }) })
         "fd-files" -> JSONArray(fd().records.value.map(::fdJson))
         "fd-discover" -> fd().discover(args.firstOrNull())
         // TS 24.282 §6.2.2.4, §13.2.5.3.2.1, §13.2.4.5.2.2, §13.2.6.3.2.1, §13.2.6.3.2.3: the release of an FD over HTTP.
@@ -446,10 +474,13 @@ class DebugControl(private val context: Context) {
         // MCVideo private calls.
         "video-call" -> videoJson(mcvideo().privateCall(Engine.mcvideoId(args[0]),
             if ("manual" in args) Commencement.MANUAL else Commencement.AUTOMATIC, transmissionControl = "notc" !in args,
-            emergency = "emergency" in args, implicit = "implicit" in args))
-        // video-emergency on|off [alert=<MCVideo ID>]: with alert=, the cancellation also cancels that user's emergency alert.
-        "video-emergency" -> { mcvideo().setPriority(emergency = true, enabled = args.firstOrNull() != "off",
-            cancelAlertOf = args.firstOrNull { it.startsWith("alert=") }?.removePrefix("alert=")); mcvideo().active?.priority ?: "none" }
+            emergency = "emergency" in args, implicit = "implicit" in args, alert = "alert" in args))
+        // video-emergency on|off [alert | alert=<MCVideo ID>]: with alert, this user's emergency alert is raised or cancelled
+        // too; with alert=, the cancellation cancels that user's. Off outside a call ends the MCVideo emergency state.
+        "video-emergency" -> if (args.firstOrNull() == "off" && mcvideo().active == null) { mcvideo().clearEmergencyState(); "cleared" }
+        else { mcvideo().setPriority(emergency = true, enabled = args.firstOrNull() != "off",
+            cancelAlertOf = args.firstOrNull { it.startsWith("alert=") }?.removePrefix("alert="), alert = "alert" in args)
+            mcvideo().active?.priority ?: "none" }
         // TS 24.281 §22.2.2.1.1: video-adhoc <MCVideo ID>... | criteria=<criteria> [emergency|imminent] [implicit]
         "video-adhoc" -> videoJson(mcvideo().adhocCall(args.filter { it.startsWith("sip:") }.map { Engine.mcvideoId(it) },
             args.firstOrNull { it.startsWith("criteria=") }?.removePrefix("criteria="),
@@ -473,19 +504,22 @@ class DebugControl(private val context: Context) {
         "video-rejoinable" -> JSONObject().put("session", mcvideo().rejoinable?.first).put("group", mcvideo().rejoinable?.second)
             .put("type", mcvideo().rejoinable?.third)
         // §9.2.5.2.1: video-imminent-cancel [group]
-        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.groups.first()))
+        "video-imminent-cancel" -> JSONObject().put("state", mcvideo().cancelImminent(args.firstOrNull() ?: videoGroup()))
         "video-imminent" -> { mcvideo().setPriority(emergency = false, enabled = args.firstOrNull() != "off"); mcvideo().active?.priority ?: "none" }
-        "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull() ?: Engine.client!!.config.mcvideo!!.chatGroups.first()))
-        // video-alert on|off [latitude longitude] [group]: without coordinates the phone's own location is used.
+        // video-chat [group] [emergency [alert] | imminent]
+        "video-chat" -> videoJson(mcvideo().joinChat(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.chatGroups.first(),
+            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, alert = "alert" in args))
+        // video-alert on|off [latitude longitude] [group]: without coordinates the phone's own location is used; off ...
+        // emergency: the group's emergency state is cancelled too (§11.2.1.2 5)).
         "video-alert" -> {
             val on = args.firstOrNull() != "off"
             val numbers = args.drop(1).mapNotNull { it.toDoubleOrNull() }
-            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: Engine.client!!.config.mcvideo!!.groups.first()
+            val group = args.firstOrNull { it.startsWith("sip:") && !it.contains(".mcvideo@") } ?: videoGroup()
             // "for <MCVideo ID>": cancel that user's alert (an authorised user).
             val of = args.indexOf("for").takeIf { it >= 0 }?.let { args[it + 1] }
             val location = if (!on) null else if (numbers.size == 2) org.openmcx.client.mcvideo.EmergencyLocation(numbers[0], numbers[1])
-                else Engine.currentLocation(context) ?: throw IllegalStateException("this phone's location is not known")
-            mcvideo().sendAlert(group, on, location, of)
+                else Engine.currentLocation(context)
+            mcvideo().sendAlert(group, on, location, of, cancelEmergency = !on && "emergency" in args)
             JSONObject().put("alerting", JSONArray(mcvideo().alerting.value)).put("latitude", location?.latitude).put("longitude", location?.longitude)
         }
         // server-address <ip or host>   or   server-address reset
@@ -493,17 +527,19 @@ class DebugControl(private val context: Context) {
             .put("current", Engine.serverAddress.current).put("profile", Engine.serverAddress.profile).put("edited", Engine.serverAddress.edited)
         // The emergency alert of the Call tab: alert on|off [mcptt|mcdata|video]
         "alert" -> JSONObject().put("result", Engine.emergencyAlert(args.firstOrNull() != "off", args.getOrNull(1))).put("state", alertState())
-        // adhoc-alert <criteria> [mcptt|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
-        // (TS 24.379 §12.1A.1.2 4) e): another user's MCPTT ad hoc alert)   or   TS 24.281 §12.1A.1.4: adhoc-alert modify <criteria> (MCVideo)
+        // adhoc-alert <criteria> [mcptt|mcdata|video]   or   adhoc-alert cancel   or   adhoc-alert cancel <originator> [<ad hoc group>]
+        // (TS 24.379 §12.1A.1.2 4) e), TS 24.281 §12.1A.1.2: another user's ad hoc alert, of the service of the ID)
+        // or   TS 24.281 §12.1A.1.4, TS 24.282 §16.2A.1.4: adhoc-alert modify <criteria> [video|mcdata]
         "adhoc-alert" -> if (args.firstOrNull() == "modify") {
-            val video = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }
-                ?: throw IllegalStateException("MCVideo not provisioned")
-            video.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
+            val of = if (args.getOrNull(2) == "mcdata") org.openmcx.client.location.LocationService.MCDATA else org.openmcx.client.location.LocationService.MCVIDEO
+            val handler = Engine.alertHandlers.firstOrNull { it.service == of } ?: throw IllegalStateException("$of not provisioned")
+            handler.modifyAdhoc(args[1], Engine.positionOverride ?: Engine.currentLocation(context))
             JSONObject().put("criteria", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel" && args.size > 1) {
-            val mcptt = Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
-                ?: throw IllegalStateException("MCPTT not provisioned")
-            mcptt.cancelAdhoc(args[1], args.getOrNull(2))
+            val of = if (".mcvideo@" in args[1]) org.openmcx.client.location.LocationService.MCVIDEO
+                else if (".mcdata@" in args[1]) org.openmcx.client.location.LocationService.MCDATA else org.openmcx.client.location.LocationService.MCPTT
+            val handler = Engine.alertHandlers.firstOrNull { it.service == of } ?: throw IllegalStateException("$of not provisioned")
+            handler.cancelAdhoc(args[1], args.getOrNull(2))
             Engine.alertsChanged()
             JSONObject().put("cancel-requested", args[1]).put("state", alertState())
         } else if (args.firstOrNull() == "cancel") {
@@ -548,6 +584,8 @@ class DebugControl(private val context: Context) {
         "video-tamper-pck" -> { mcvideo().tamperNextPck = true; "next PCK tampered" }
         // TS 33.180 §5.2.8.2: video-pck-kms <KMS URI>: the next PCK names that receiver KMS (the key still under this
         // client's KMS), to see the server's KMS Redirect Response and the call keyed again.
+        // TS 33.180 §5.2.8.2.5: mcdata-pck-kms <KMS URI>: the next MCData PCK's receiver KMS named so, to see a KMS Redirect Response
+        "mcdata-pck-kms" -> { Engine.client!!.mcdataProtection!!.mislabelNextPckKms = args[0]; "next MCData PCK's receiver KMS ${args[0]}" }
         "video-pck-kms" -> { mcvideo().mislabelNextPckKms = args[0]; "next PCK's receiver KMS ${args[0]}" }
         "keys" -> JSONObject().put("kms", Engine.client?.keysOf(org.openmcx.client.body.McService.MCPTT)?.kms?.kmsUri)
             .put("csk_id", Engine.client?.cskOf(org.openmcx.client.body.McService.MCPTT)?.csbId)
@@ -569,11 +607,14 @@ class DebugControl(private val context: Context) {
         "video-pull-server" -> videoJson(mcvideo().pullFromServer(args[0]))
         "video-remote" -> { mcvideo().remoteTransmission(args[0], args.getOrNull(1) != "stop"); "requested" }
         "video-recordings" -> JSONArray(mcvideo().recordings.value)
-        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: Engine.client!!.config.mcvideo!!.groups.first(),
-            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args))
+        "video-group" -> videoJson(mcvideo().groupCall(args.firstOrNull { it.startsWith("sip:") } ?: videoGroup(),
+            when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }, implicit = "implicit" in args,
+            alert = "alert" in args))
         // TS 24.581 §6.2.4.9.3 and §6.2.5.5.3: the queue position while queued; stop receiving the current transmission.
         "video-queue-position" -> JSONObject().put("sent", mcvideo().queuePosition()).put("position", mcvideo().active?.media?.control?.queuePosition)
         "video-reception-end" -> JSONObject().put("sent", mcvideo().endReception())
+        // TS 24.581 §6.2.5.3.3: the user asks to receive the current transmission (false: nothing to receive).
+        "video-receive" -> mcvideo().receive()
         "video-profile" -> JSONObject().put("priority", mcvideo().configuredPriority)
             .put("private_call_kms", JSONObject(mcvideo().readProfile()?.privateCallKms ?: emptyMap<String, String>()))
         "video-transmit" -> videoTransmit(args.getOrNull(0)?.toDouble() ?: 5.0)
@@ -588,11 +629,24 @@ class DebugControl(private val context: Context) {
             if ((args.firstOrNull() == "front") != video.useFrontCamera) video.flip()
             JSONObject().put("selected", if (video.useFrontCamera) "front" else "back").put("active", video.activeCamera)
         }
+        // TS 24.281 §9.2.4: video-remote-select <MCVideo ID> <group>; the user's own choice: video-select <group>
+        "video-remote-select" -> {
+            require(args.size == 2) { "usage: video-remote-select <MCVideo ID> <group>" }
+            resultJson(mcvideo().groupSelection.changeSelectedGroup(Engine.mcvideoId(args[0]), args[1]))
+        }
+        "video-select" -> { mcvideo().groupSelection.select(args.single()); args.single() }
+        "video-selection" -> videoSelectionJson()
         "video-status" -> JSONObject().put("active", mcvideo().active?.let(::videoJson)).put("alerting", JSONArray(mcvideo().alerting.value)).put("decoded", Engine.video?.decoded?.get())
             .put("camera", Engine.video?.activeCamera).put("camera_frames", Engine.video?.activeCameraFrames).put("camera_switches", Engine.video?.switches?.get())
             .put("sending", Engine.video?.sending).put("device_orientation", Engine.video?.deviceOrientation)
             .put("remote_size", Engine.video?.remoteSize?.value?.let { "${it.width}x${it.height}" })
             .put("error", Engine.video?.lastError).put("history", JSONArray(mcvideo().history.map(::videoJson)))
+            // TS 24.281 §22.2.7.1 1): the ad hoc group call redirections the user was told of.
+            .put("adhoc_redirections", JSONArray(mcvideo().redirections.value.map { r -> JSONObject().put("group", r.group)
+                .put("partner", r.partner).put("primary", r.primary).put("in_call", r.inCall) }))
+            // TS 24.281 §21.2.1.3 1), 4): the regroups the user was told of, which this client is affiliated with.
+            .put("regroups", JSONArray(mcvideo().regroups.regroups.value.values.map { r -> JSONObject().put("uri", r.uri)
+                .put("preconfigured", r.preconfigured).put("groups", JSONArray(r.groups)).put("users", JSONArray(r.users)) }))
         "video-hashes" -> (mcvideo().active ?: mcvideo().history.lastOrNull())?.media?.stats?.let {
             JSONObject().put("sent", JSONObject(it.sent.toMap())).put("received", JSONObject(it.received.toMap()))
         } ?: JSONObject()
@@ -638,6 +692,11 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("enabled", p.protectsPayload).put("authenticate_payload", p.authenticates)
             .put("pck_contexts", p.pckContexts).put("sealed", p.sealed.get()).put("opened", p.opened.get())
             .put("signed", p.signed.get()).put("verified", p.verified.get()).put("failures", p.failures.get())
+            // TS 24.282 §24.1: each ad hoc group's preconfigured group, and the GMK-ID held of each such group (null: none yet).
+            .put("adhoc_security", JSONObject(p.adhocSecurity.mapValues { it.value ?: JSONObject.NULL }))
+            .put("adhoc_key_ids", JSONObject(p.adhocKeyIds.mapValues { it.value ?: JSONObject.NULL }))
+            .put("adhoc_determined", Engine.mcdata?.lastDetermination?.let { d -> JSONObject().put("status", d.status)
+                .put("group", d.group).put("preconfigured_group", d.preconfiguredGroup).put("criteria", d.criteria) } ?: JSONObject.NULL)
     }
 
     /** Open a flow to the SIP core with the provisioned TLS identity and send one unauthenticated REGISTER. */
@@ -701,7 +760,8 @@ class DebugControl(private val context: Context) {
         val group = args[0]
         val affiliated = org.openmcx.client.body.Affiliation.counts(client.status.value.mcvideo.affiliations[group])
         if (!affiliate && !affiliated) throw IllegalStateException("not affiliated to $group")
-        if (affiliate) client.changeAffiliation(video, listOf(group), emptyList()) else client.changeAffiliation(video, emptyList(), listOf(group))
+        // §8.2.1.2, §8.2.1.7.3: refused while a rule holds the group, or outside its geographic area.
+        client.locationRules.userAffiliation(video, group, affiliate)
         return JSONObject().put("affiliations", JSONObject(client.status.value.mcvideo.affiliations))
             .put("wanted_groups", JSONArray(client.wantedGroups(video)))
     }
@@ -836,7 +896,7 @@ class DebugControl(private val context: Context) {
         if (granted == null) {
             Engine.fileAudio?.nextSource = null
             service.pttRelease(call)
-            return JSONObject().put("granted", false).put("floor", call.floorEvents.lastOrNull())
+            return JSONObject().put("granted", false).put("floor", call.lastFloorEvent)
         }
         withTimeoutOrNull((seconds * 1000).toLong()) { media.floor.state.first { it != FloorState.HAS_PERMISSION } }
         service.pttRelease(call)
@@ -845,7 +905,7 @@ class DebugControl(private val context: Context) {
         return JSONObject().put("granted", true).put("frames", burst?.payloadHashes?.size ?: 0)
     }
 
-    /** `sds <target> <text…> [--disposition none|delivery|read|delivery-read]` */
+    /** `sds [conversation=|reply=|app=|ext-app=] [content=text|hyperlinks] <target> <text…> [--disposition none|delivery|read|delivery-read]` */
     private suspend fun sds(args: List<String>, group: Boolean, toAlias: Boolean = false): Any {
         val service = Engine.mcdata ?: throw IllegalStateException("MCData not provisioned")
         val words = args.toMutableList()
@@ -858,9 +918,23 @@ class DebugControl(private val context: Context) {
             }
             words.subList(flag, minOf(flag + 2, words.size)).clear()
         }
-        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, toAlias = toAlias)
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
+        val sent = service.send(words.first(), words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            toAlias = toAlias, payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("dppk_id", sent.dppkId ?: JSONObject.NULL).put("plane", sent.plane)
+    }
+
+    /** The MCVideo group calls and alerts go to unless another is named. */
+    private fun videoGroup(): String = mcvideo().groupSelection.selected ?: throw IllegalStateException("no MCVideo group")
+
+    private fun videoSelectionJson(): JSONObject {
+        val s = mcvideo().groupSelection.state.value
+        fun record(r: org.openmcx.client.mcptt.ServiceRecord?): Any = r?.let { JSONObject().put("type", it.type).put("peer", it.peer)
+            .put("target", it.target ?: JSONObject.NULL).put("outcome", it.outcome ?: JSONObject.NULL).put("at", it.at) } ?: JSONObject.NULL
+        return JSONObject().put("selected_group", mcvideo().groupSelection.selected ?: JSONObject.NULL).put("handled", record(s.handled))
+            .put("outcome", record(s.outcome)).put("last_request", s.lastRequest?.let(::resultJson) ?: JSONObject.NULL)
     }
 
     private fun mcpttPreJson(p: org.openmcx.client.mcptt.McpttPreSessionStatus): JSONObject = JSONObject().put("state", p.state)
@@ -870,7 +944,15 @@ class DebugControl(private val context: Context) {
         .put("refreshes", p.refreshes).put("modified", p.modified).put("resumed", p.resumed).put("reestablished", p.reestablished)
         .put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
         .put("audio_port", p.audioPort ?: JSONObject.NULL).put("floor_port", p.floorPort ?: JSONObject.NULL)
+        .put("ice", p.ice).put("ice_needs_updated_offer", p.iceNeedsUpdatedOffer).put("ice_selected", p.iceSelected ?: JSONObject.NULL)
+        .put("ice_restarts", p.iceRestarts)
         .put("usable", Engine.mcptt?.preSession?.usable == true).put("wanted", Engine.mcptt?.preSession?.wanted == true)
+
+    private fun videoPreJson(p: org.openmcx.client.mcvideo.McvideoPreSessionStatus): JSONObject = JSONObject().put("state", p.state)
+        .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL).put("call", p.call ?: JSONObject.NULL)
+        .put("calls", p.calls).put("refreshes", p.refreshes).put("modified", p.modified).put("resumed", p.resumed)
+        .put("reestablished", p.reestablished).put("error", p.error ?: JSONObject.NULL).put("release_reason", p.releaseReason ?: JSONObject.NULL)
+        .put("usable", Engine.mcvideo?.preSession?.usable == true).put("wanted", Engine.mcvideo?.preSession?.wanted == true)
 
     private fun preJson(p: org.openmcx.client.mcdata.PreSessionStatus): JSONObject = JSONObject().put("state", p.state)
         .put("uri", p.uri ?: JSONObject.NULL).put("call_id", p.callId ?: JSONObject.NULL)
@@ -896,8 +978,11 @@ class DebugControl(private val context: Context) {
         val words = args.toMutableList()
         val flag = words.indexOf("--disposition")
         val disposition = if (flag >= 0) disposition(words.getOrNull(flag + 1)).also { words.subList(flag, minOf(flag + 2, words.size)).clear() } else null
+        val ids = McdataCommands.messageIds(words)
+        val content = contentType(words)
         val (target, group) = mediaTarget(words.first())
-        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition)
+        val sent = media().sendStandalone(target, words.drop(1).joinToString(" "), group, disposition, ids.conversation(), ids.inReplyTo,
+            payloadType = content, applicationId = ids.applicationId, extendedApplicationId = ids.extendedApplicationId)
         Engine.sent(sent)
         return JSONObject().put("message_id", sent.messageId.toString()).put("status", sent.status).put("plane", sent.plane)
             .put("communication", media().communications.value.lastOrNull()?.let(::mediaJson))
@@ -905,10 +990,12 @@ class DebugControl(private val context: Context) {
 
     private suspend fun sdsSession(args: List<String>): Any = when (args.firstOrNull()) {
         "send" -> {
-            val d = disposition(args.getOrNull(1))
-            val text = args.drop(if (d != null) 2 else 1).joinToString(" ")
-            require(text.isNotBlank()) { "sds-session send [delivery|read|both] <text>" }
-            val sent = media().sessionSend(text, d)
+            val words = args.drop(1).toMutableList()
+            val ids = McdataCommands.messageIds(words)
+            val d = disposition(words.firstOrNull())
+            val text = words.drop(if (d != null) 1 else 0).joinToString(" ")
+            require(text.isNotBlank()) { "sds-session send [conversation=|reply=|app=|ext-app=] [delivery|read|both] <text>" }
+            val sent = media().sessionSend(text, d, ids = ids)
             Engine.sent(sent)
             JSONObject().put("message_id", sent.messageId.toString())
         }
@@ -917,6 +1004,7 @@ class DebugControl(private val context: Context) {
             media().close(reason = if (args.getOrNull(1) == "all") "SIP;cause=200;text=\"User requested release\"" else null)
             "released"
         }
+        "rejoin" -> mediaJson(media().rejoinAdhoc())
         null -> media().session?.let(::mediaJson) ?: JSONObject.NULL
         else -> {
             val (target, group) = mediaTarget(args[0])
@@ -925,7 +1013,9 @@ class DebugControl(private val context: Context) {
         }
     }
 
-    private suspend fun fdMedia(args: List<String>): Any {
+    private suspend fun fdMedia(words: List<String>): Any {
+        val args = words.toMutableList()
+        val ids = McdataCommands.messageIds(args)
         val (target, group) = mediaTarget(args[0])
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
@@ -933,20 +1023,24 @@ class DebugControl(private val context: Context) {
         val name = option("name") ?: source.name
         val priority = when { "emergency" in args -> "emergency"; "imminent" in args -> "imminent"; else -> "normal" }
         return mediaJson(media().sendFile(target, group, name, source.readBytes(), option("type") ?: AttachmentFiles.mediaType(null, name),
-            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority))
+            mandatory = "mandatory" in args, completion = "completed" in args, priority = priority, ids = ids))
     }
 
     private fun mediaJson(c: org.openmcx.client.mcdata.MediaCommunication): JSONObject = JSONObject()
         .put("id", c.id).put("kind", c.kind).put("outgoing", c.outgoing).put("peer", c.peer).put("group", c.group)
         .put("state", c.state).put("status", c.status).put("warning", c.warning).put("error", c.error)
         .put("emergency", c.emergency).put("imminent_peril", c.imminentPeril).put("message_id", c.messageId?.toString())
-        .put("adhoc", c.adhoc).put("key_group", c.keyGroup ?: JSONObject.NULL).put("protected", c.dppkId != null)
-        .put("dppk_id", c.dppkId ?: JSONObject.NULL).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
+        .put("adhoc", c.adhoc).put("sender_alias", c.senderAlias).put("called_alias", c.calledAlias)
+        .put("key_group", c.securityGroup).put("protected", c.keyId != null).put("dppk_id", c.keyId ?: JSONObject.NULL)
         .put("conversation_id", c.conversationId.toString()).put("security", c.security).put("release", c.release)
+        .put("msrp_role", c.msrpRole)
         .put("file", c.fileName).put("size", c.fileSize).put("sha256", c.sha256).put("path", c.filePath)
         .put("transferred_size", c.transferredSize).put("transferred_sha256", c.transferredSha256)
         .put("messages", JSONArray(c.messages.map { it.take(120) })).put("pre_established", c.preEstablished)
+        .put("session_identity", c.sessionIdentity)
         .put("resource_priority", c.resourcePriority)
+        .put("priority_states", Engine.mcdataMedia?.priority?.states?.let { JSONObject(it.names()) })
+        .put("application_id", c.applicationId).put("extended_application_id", c.extendedApplicationId?.data)
 
     private fun mcvideo(): McvideoService = Engine.mcvideo ?: throw IllegalStateException("MCVideo not provisioned")
 
@@ -1034,20 +1128,37 @@ class DebugControl(private val context: Context) {
             // TS 24.379 annex G.20: the MCPTT ad hoc group emergency alert state ("AH-MEA 3: adhoc-emergency-alert-initiated").
             .put("adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCPTT }
                 ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
+            // TS 24.282 annex G.4.13: the MCData one.
+            .put("mcdata_adhoc_alert_state", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCDATA }
+                ?.adhocAlertState?.value?.text ?: JSONObject.NULL)
+            // TS 24.281 annex G: MCVideo's emergency state, ad hoc alert state (AH-MEA) and group states (MVEG ... MVEA).
+            .put("video", Engine.alertHandlers.firstOrNull { it.service == org.openmcx.client.location.LocationService.MCVIDEO }?.let { h ->
+                JSONObject().put("emergency_state", h.inEmergencyState()).put("adhoc_alert_state", h.adhocAlertState.value.text)
+                    .put("groups", JSONObject(h.groupStore.all.value.mapValues { (_, g) -> videoStates(g.states.names()) }))
+            } ?: JSONObject.NULL)
             .put("events", JSONArray(Engine.alertHandlers.flatMap { h -> h.events.toList() }))
     }
+
+    /** Annex G states under their TS 24.281 names: {"mveg": "MVEG 2: in-progress", ...}. */
+    private fun videoStates(names: Map<String, String>) = JSONObject(names.entries.associate { (k, v) ->
+        k.replaceFirst("m", "mv") to org.openmcx.client.mcvideo.McvideoPriority.names(v) })
 
     private fun videoJson(call: VideoCall): JSONObject {
         val media = call.media
         return JSONObject().put("id", call.id).put("peer", call.peer).put("group", call.groupId).put("session_type", call.sessionType)
             .put("calling_alias", call.callingAlias).put("called_alias", call.calledAlias)
-            .put("outgoing", call.outgoing).put("state", call.state).put("priority", call.priority).put("push_url", call.pushUrl)
+            .put("outgoing", call.outgoing).put("state", call.state).put("pre_established", call.preEstablished)
+            .put("priority", call.priority).put("push_url", call.pushUrl)
             .put("protected", call.media?.local?.protected == true).put("pck_id", call.pckId)
             .put("control_protected", call.media?.protection?.protectsControl == true)
             .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId)
+            .put("gmk_ids", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkIds?.let { JSONArray(it) })
             .put("protection_failures", call.media?.protection?.failures)
             .put("security_group", call.securityGroup)
             .put("ambient_type", call.ambientType).put("ambient_role", call.ambientRole).put("may_release", call.mayRelease)
+            .put("hidden", call.hidden)
+            .put("states", if (call.isAdhoc) videoStates(call.adhocStates.names()) else if (call.sessionType == "private") videoStates(call.privateStates.names())
+                else call.groupId?.let { videoStates(mcvideo().groupStore.of(it).names()) })
             .put("reason", call.releaseReason).put("transmission_control", call.transmissionControl)
             .put("transmission", media?.takeIf { it.isStarted }?.control?.state?.value?.name)
             .put("transmitter", media?.takeIf { it.isStarted }?.control?.transmitter)
@@ -1065,13 +1176,28 @@ class DebugControl(private val context: Context) {
             .put("pictures_sent", media?.stats?.picturesSent?.get()).put("pictures_received", media?.stats?.picturesReceived?.get())
             .put("undecoded", media?.stats?.undecoded?.get()).put("skipped_before_key", media?.stats?.skippedBeforeKey?.get())
             .put("lost", media?.stats?.lost).put("audio_sent", media?.stats?.audioSent?.get()).put("audio_received", media?.stats?.audioReceived?.get())
+            .put("rtp_discarded", media?.stats?.rtpDiscarded?.get())
     }
 
     private fun fd(): FdService = Engine.fd ?: throw IllegalStateException("MCData not provisioned")
 
-    /** `fd-send <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
-    private suspend fun fdSend(args: List<String>, group: Boolean): Any {
+    /** `content=text|hyperlinks` taken off [words]: the payload content type (TS 24.282 table 15.2.13-2). */
+    private fun contentType(words: MutableList<String>): Int {
+        if (words.firstOrNull()?.startsWith("content=") != true) return org.openmcx.client.mcdata.PayloadType.TEXT
+        return when (words.removeAt(0).removePrefix("content=")) {
+            "text" -> org.openmcx.client.mcdata.PayloadType.TEXT
+            "hyperlinks" -> org.openmcx.client.mcdata.PayloadType.HYPERLINKS
+            else -> throw IllegalArgumentException("content= is text or hyperlinks")
+        }
+    }
+
+    /** `fd-send [conversation=|reply=|app=|ext-app=] [description=] <target> <path on the device> [name] [type]`: stage the file as the picker would, then send it. */
+    private suspend fun fdSend(words: List<String>, group: Boolean): Any {
         val service = fd()
+        val args = words.toMutableList()
+        val ids = McdataCommands.messageIds(args)
+        // TS 24.282 §15.2.17: the file-description
+        val description = args[0].takeIf { it.startsWith("description=") }?.also { args.removeAt(0) }?.removePrefix("description=")
         val source = java.io.File(args[1])
         if (!source.canRead()) throw IllegalArgumentException("cannot read ${args[1]}")
         val name = args.getOrNull(2) ?: source.name
@@ -1080,7 +1206,8 @@ class DebugControl(private val context: Context) {
             AttachmentFiles.stage(AttachmentFiles.stagingDirectory(context), name,
                 args.getOrNull(3) ?: AttachmentFiles.mediaType(null, name), source.length(), it, limit)
         }
-        return fdJson(service.send(args[0], group, file, metadata))
+        return fdJson(service.send(args[0], group, file,
+            metadata.copy(modified = source.lastModified() / 1000, description = description), ids))
     }
 
     private fun fdJson(r: FdRecord): JSONObject = JSONObject()
@@ -1089,7 +1216,11 @@ class DebugControl(private val context: Context) {
         .put("size", r.metadata.size).put("sha256", r.metadata.sha256).put("url", r.url).put("state", r.state.name.lowercase())
         .put("transferred", r.transferred).put("error", r.error).put("mandatory", r.mandatory)
         .put("notifications", JSONObject(r.notifications.mapValues { it.value.name.lowercase() }))
+        .put("notification_log", JSONArray(r.notificationLog.map { JSONObject().put("from", it.from).put("type", it.type.name.lowercase()) }))
         .put("openable", AttachmentFiles.openable(r) != null).put("release", r.release)
+        .put("available_until", r.metadata.availableUntil).put("modified", r.metadata.modified).put("description", r.metadata.description)
+        .put("release_reason", r.releaseReason).put("in_reply_to", r.inReplyTo)
+        .put("application_id", r.applicationId).put("extended_application_id", r.extendedApplicationId?.data)
 
     private fun annexG(call: Call): Any {
         val service = Engine.mcptt ?: return JSONObject.NULL
@@ -1117,11 +1248,6 @@ class DebugControl(private val context: Context) {
         .put("criteria", call.criteria ?: JSONObject.NULL).put("associated_group", call.associatedGroup ?: JSONObject.NULL)
         .put("floor_priority", call.floorPriority ?: JSONObject.NULL).put("session_uri", call.sessionUri ?: JSONObject.NULL)
         .put("last_modification", call.lastModification ?: JSONObject.NULL)
-        // TS 24.379 §6.3.3.3: an acknowledged group call that went ahead without required members (warning 111), and
-        // the members of the SIP INFO request that have not acknowledged it; null for any other call.
-        .put("acknowledged_call", if (!call.proceededWithoutRequired && call.nonAcknowledgedUsers.isEmpty()) JSONObject.NULL
-            else JSONObject().put("proceeded_without_required", call.proceededWithoutRequired)
-                .put("non_acknowledged_users", JSONArray(call.nonAcknowledgedUsers)))
         .put("ambient_type", call.ambientType ?: JSONObject.NULL).put("ambient_role", call.ambientRole ?: JSONObject.NULL)
         .put("hidden", call.hidden).put("may_release", call.mayRelease).put("service", call.service ?: JSONObject.NULL)
         .put("answer_mode", call.answerMode ?: JSONObject.NULL).put("forwarding_sequence", call.forwardingSequence)
@@ -1131,10 +1257,18 @@ class DebugControl(private val context: Context) {
         .put("conference", JSONObject().put("subscribed", call.conferenceSubscribed).put("version", call.conferenceVersion ?: JSONObject.NULL)
             .put("notifications", call.conferenceNotifications).put("participants", JSONObject(call.participants))
             .put("participant_aliases", JSONObject(call.participantAliases)))
+        // TS 24.379 §6.3.3.3: an acknowledged group call that went ahead without all required members (warning 111) or
+        // was abandoned (112), the <non-acknowledged-user> list of the SIP INFO and the in-dialog notices.
+        .put("acknowledged_call", if (call.acknowledgement == null && call.nonAcknowledgedUsers.isEmpty() && call.acknowledgementNotices == 0) JSONObject.NULL
+            else JSONObject().put("outcome", call.acknowledgement ?: JSONObject.NULL)
+                .put("proceeded_without_required", call.acknowledgement == "proceeded-without-required")
+                .put("non_acknowledged_users", JSONArray(call.nonAcknowledgedUsers)).put("notices", call.acknowledgementNotices))
         // TS 33.180 §7.3 with TS 24.379 §17.1: the speech protection, and an ad hoc call's preconfigured group.
         .put("protected", call.media?.local?.protected == true).put("security_group", call.securityGroup ?: JSONObject.NULL)
-        .put("pck_id", call.pckId ?: JSONObject.NULL)
+        .put("pck_id", call.offeredPckId ?: JSONObject.NULL)
         .put("gmk_id", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkId ?: JSONObject.NULL)
+        // TS 33.180 §5.7.1: the GMKs the call holds (several after a key change during it).
+        .put("gmk_ids", (call.media?.protection as? org.openmcx.client.mcvideo.CallProtection.Group)?.gmkIds?.let { JSONArray(it) } ?: JSONObject.NULL)
         .put("protection_failures", call.media?.protection?.failures ?: JSONObject.NULL)
         .put("bursts", JSONArray(call.media?.bursts?.map { b ->
             JSONObject().put("direction", b.direction).put("ssrc", b.ssrc).put("frames", b.payloadHashes.size)
@@ -1207,23 +1341,27 @@ class DebugControl(private val context: Context) {
                     .put("sender_alias", m.senderAlias).put("called_alias", m.calledAlias)
                     .put("disposition", m.disposition?.name).put("displayed", m.displayed).put("notified", m.notified?.name)
                     .put("protected", m.dppkId != null).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("authenticated", m.authenticated)
-                    .put("plane", m.plane).put("length", m.text.length).put("key_group", m.keyGroup ?: JSONObject.NULL)
+                    .put("key_group", m.keyGroup).put("plane", m.plane).put("length", m.text.length)
+                    .put("application_id", m.applicationId).put("extended_application_id", m.extendedApplicationId?.data)
+                    .put("in_reply_to", m.inReplyTo?.toString())
+                    .put("thread", m.thread?.let { JSONObject().put("new_conversation", it.newConversation).put("first", it.first.toString())
+                        .put("in_reply_to_known", it.inReplyToKnown) })
+                    .put("delivered_to", if (m.forApplication) "application" else "user")
             } ?: emptyList<JSONObject>()))
             .put("files", JSONArray(Engine.fd?.records?.value?.map(::fdJson) ?: emptyList<JSONObject>()))
             .put("media", JSONArray(Engine.mcdataMedia?.communications?.value?.map(::mediaJson) ?: emptyList<JSONObject>()))
-            // TS 24.282 §24.1: the preconfigured group each ad hoc group was given, the GMK-ID held of each such group
-            // (null: none yet) and the last determination (§24.2.7.2), as the reference client's status.
-            .put("mcdata_adhoc_security", JSONObject(Engine.client?.mcdataProtection?.adhocSecurityKnown ?: emptyMap<String, String>()))
-            .put("mcdata_adhoc_key_ids", JSONObject().also { o ->
-                Engine.client?.mcdataProtection?.adhocKeyIds?.forEach { (g, id) -> o.put(g, id ?: JSONObject.NULL) } })
-            .put("mcdata_adhoc_determined", McdataCommands.determinedJson(Engine.mcdata?.adhocDetermined?.value))
             .put("pre_session", Engine.mcptt?.preSession?.status?.value?.let(::mcpttPreJson) ?: JSONObject.NULL)
+            .put("mcvideo_pre_session", Engine.mcvideo?.preSession?.status?.value?.let(::videoPreJson) ?: JSONObject.NULL)
             .put("mcdata_pre_session", Engine.mcdataMedia?.preSession?.status?.value?.let(::preJson) ?: JSONObject.NULL)
+            .put("mcdata_regroups", JSONObject().also { o ->
+                McdataExtras.regroups?.state?.value?.regroups?.forEach { (uri, r) ->
+                    o.put(uri, JSONObject().put("type", if (r.userRegroup) "user" else "group").put("preconfigured", r.preconfigured)
+                        .put("groups", JSONArray(r.groups)).put("users", JSONArray(r.users)))
+                } })
             .put("outbox", JSONArray(Engine.mcdata?.outbox?.value?.map { m ->
                 JSONObject().put("message_id", m.messageId.toString()).put("target", m.target).put("group", m.group)
                     .put("text", m.text).put("status", m.status).put("dppk_id", m.dppkId ?: JSONObject.NULL).put("plane", m.plane)
-                    .put("key_group", m.keyGroup ?: JSONObject.NULL)
-                    .put("notifications", JSONObject(m.notifications.mapValues { it.value.name }))
+                    .put("key_group", m.keyGroup).put("notifications", JSONObject(m.notifications.mapValues { it.value.name }))
             } ?: emptyList<JSONObject>()))
     }
 

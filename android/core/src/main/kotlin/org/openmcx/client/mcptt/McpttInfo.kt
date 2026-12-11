@@ -98,8 +98,8 @@ data class McpttInfo(
      */
     val forwardingLists: ForwardingLists? = null,
     /**
-     * In `<anyExt>` (annex F.1.2, F.1.3 n)): one <non-acknowledged-user> per invited member of an acknowledged group
-     * call that has not sent a SIP 200 (OK) (§6.3.3.3), its MCPTT ID in <mcpttURI>.
+     * In `<anyExt>` (annex F.1.3 n)): one <non-acknowledged-user> per MCPTT ID, the required members of an acknowledged
+     * group call that have not answered, in the controlling function's SIP INFO request (TS 24.379 §6.3.3.3).
      */
     val nonAcknowledgedUsers: List<String> = emptyList(),
     val extra: Map<String, String> = emptyMap(),
@@ -144,8 +144,8 @@ data class McpttInfo(
                 for (name in SERVICE_ELEMENTS) leaf(name, if (name == "forwarding-sequence-number") forwardingSequenceNumber?.toString() else service[name])
                 leaf("release-reason", releaseReason)
                 wrapped("preconfigured-group-id", preconfiguredGroupId, "mcpttURI")
-                for (user in nonAcknowledgedUsers) wrapped("non-acknowledged-user", user, "mcpttURI")
                 remotelyInitiatedCallRequest?.let { wrapped("remotely-initiated-call-request-ind", it.toString(), "mcpttBoolean") }
+                for (user in nonAcknowledgedUsers) wrapped("non-acknowledged-user", user, "mcpttURI")
                 forwardingLists?.let { lists ->
                     for ((name, entries) in listOf("forwarding-immediate-list" to lists.immediate, "forwarding-other-list" to lists.other))
                         element(name) {
@@ -241,8 +241,8 @@ data class McpttInfo(
                     val immediate = list("forwarding-immediate-list"); val other = list("forwarding-other-list")
                     if (immediate == null && other == null) null else ForwardingLists(immediate.orEmpty(), other.orEmpty())
                 },
-                nonAcknowledgedUsers = params.child("anyExt")?.children("non-acknowledged-user").orEmpty()
-                    .map { (it.child("mcpttURI") ?: it).text().trim() }.filter { it.isNotEmpty() },
+                nonAcknowledgedUsers = params.child("anyExt")?.descendants("non-acknowledged-user")?.filter { !inList(it) }
+                    ?.mapNotNull { (it.child("mcpttURI") ?: it).text().trim().ifEmpty { null } }.orEmpty(),
                 extra = params.children().filter { it.localName !in known }.associate { it.localName to it.text() },
             )
         }

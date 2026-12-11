@@ -122,6 +122,11 @@ class MediaSession(
      */
     @Volatile var keepPorts = false
     @Volatile var externalFloor = false
+    /**
+     * RFC 7983 with RFC 8445 §7: the STUN packets (ICE checks and keep-alives) of the speech socket, for the
+     * pre-established session's ICE agent during a call over it; without one they are dropped.
+     */
+    @Volatile var stunSink: ((ByteArray, InetSocketAddress) -> Unit)? = null
     @Volatile private var stopped = false
 
     /** Listener for the call's own floor events (the UI and the service). */
@@ -148,7 +153,7 @@ class MediaSession(
     fun start(remote: RemoteMedia, priority: Int? = remote.floorPriority, implicit: Boolean = false, grantedSsrc: Long? = null,
               indicator: () -> Int = { FloorIndicator.NORMAL }, speakLater: Boolean = false) {
         this.remote = remote
-        floor = FloorParticipant(scope, remote.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
+        floor = FloorParticipant(scope, remote.floorSsrc ?: local.floorSsrc, ::sendFloor, this, priority, indicator = indicator)
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         if (!remote.floorControl) {
             if (!speakLater) speakWithoutFloor()
@@ -194,6 +199,7 @@ class MediaSession(
             try { ports.floor.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue }
             catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
+            if (org.openmcx.client.mcvideo.CallProtection.isStun(raw)) continue
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("floor: packet failed authentication, dropped"); null } } ?: raw
             if (clear == null) continue
             val message = try { FloorMessage.decode(clear) } catch (e: FloorCodecError) {
@@ -206,29 +212,61 @@ class MediaSession(
 
     private suspend fun receiveAudio() {
         val buffer = ByteArray(1500)
-        var burst: TalkBurst? = null
         while (scope.isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
             try { ports.audio.receive(packet) } catch (e: java.net.SocketTimeoutException) { if (stopped) return else continue } catch (e: Exception) { return }
             if (stopped) return
-            val received = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue }
-            val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, packet.length)) ?: continue
-            if (!duplex) {
-                val expected = floor.currentMediaSsrc
-                if (floor.state.value == FloorState.HAS_PERMISSION) continue // our own floor: ignore stray media
-                if (expected != null && rtp.ssrc != expected) continue
+            if (org.openmcx.client.mcvideo.CallProtection.isStun(buffer, packet.length)) {
+                stunSink?.let { sink -> runCatching { sink(buffer.copyOf(packet.length), packet.socketAddress as InetSocketAddress) } }
+                continue
             }
-            if (burst == null || burst.ssrc != rtp.ssrc) {
-                burst = TalkBurst("received", rtp.ssrc, System.currentTimeMillis()).also { bursts += it }
-                receivingSsrc = rtp.ssrc
-                jitter.reset()
-            }
-            // Playout stops after a second without speech; it starts again with the next packet.
-            startPlayout(burst)
-            burst.payloadHashes += hash(rtp.payload)
-            val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { continue }
-            jitter.push(rtp.timestamp, frames, System.currentTimeMillis())
+            audioPacket(buffer, packet.length)
         }
+    }
+
+    private var burst: TalkBurst? = null
+    private val audioLock = Any()
+
+    /**
+     * A speech packet of this call read by another reader of its speech socket: the pre-established session's, which
+     * reads it until the call's media start ([McpttPreSession]) and may hold the first packet when they do.
+     */
+    fun audioPacket(data: ByteArray) {
+        if (stopped || !isStarted) return
+        audioPacket(data, data.size)
+    }
+
+    private fun audioPacket(buffer: ByteArray, length: Int): Unit = synchronized(audioLock) {
+        val received = protection?.let { it.unprotectRtp(buffer.copyOf(length)) ?: return }
+        val rtp = (if (received != null) RtpPacket.parse(received, received.size) else RtpPacket.parse(buffer, length)) ?: return
+        if (!duplex && !floor.renders(rtp.ssrc)) return
+        val current = burst?.takeIf { it.ssrc == rtp.ssrc } ?: TalkBurst("received", rtp.ssrc, System.currentTimeMillis()).also {
+            bursts += it
+            burst = it
+            receivingSsrc = rtp.ssrc
+            jitter.reset()
+        }
+        // Playout stops after a second without speech; it starts again with the next packet.
+        startPlayout(current)
+        current.payloadHashes += hash(rtp.payload)
+        val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { return }
+        jitter.push(rtp.timestamp, frames, System.currentTimeMillis())
+        reportRendering()
+    }
+
+    /** The floor participant state the rendering of the current talk burst was last reported in. */
+    @Volatile private var rendering: FloorState? = null
+
+    /**
+     * TS 24.380 §6.2.4.3.4, §6.2.4.4.7, §6.2.4.6.6 ("shall request the MCPTT client to start rendering the received RTP
+     * media packets"): reported once per talk burst and again in each floor participant state it goes on in.
+     */
+    private fun reportRendering() {
+        if (duplex) return
+        val state = floor.state.value
+        if (state == rendering || state == FloorState.START_STOP || state == FloorState.HAS_PERMISSION || state == FloorState.RELEASING) return
+        rendering = state
+        floorEvents?.rendering(state)
     }
 
     private fun startPlayout(burst: TalkBurst) {
@@ -289,6 +327,7 @@ class MediaSession(
     // FloorListener: the participant's decisions drive the media.
 
     override fun granted(mediaSsrc: Long, durationSeconds: Int?) {
+        rendering = null
         floorEvents?.granted(mediaSsrc, durationSeconds)
         val r = remote ?: return
         talking?.cancel()
@@ -335,8 +374,8 @@ class MediaSession(
         if (job != null && job != currentCoroutineContext()[Job]) job.cancelAndJoin()
         floorEvents?.stopTalking()
     }
-    override fun taken(party: String?, mediaSsrc: Long?) { floorEvents?.taken(party, mediaSsrc) }
-    override fun idle() { floorEvents?.idle() }
+    override fun taken(party: String?, mediaSsrc: Long?) { rendering = null; floorEvents?.taken(party, mediaSsrc) }
+    override fun idle() { rendering = null; floorEvents?.idle() }
     override fun denied(cause: Int?, text: String?) { cancelPrepared(); floorEvents?.denied(cause, text) }
     override fun revoked(cause: Int?) { cancelPrepared(); floorEvents?.revoked(cause) }
     override fun requestFailed() { cancelPrepared(); floorEvents?.requestFailed() }
@@ -344,6 +383,9 @@ class MediaSession(
     override fun queuedGrantOffered(seconds: Int) { floorEvents?.queuedGrantOffered(seconds) }
     override fun queuedGrantLapsed() { cancelPrepared(); floorEvents?.queuedGrantLapsed() }
     override fun queueTimeout() { cancelPrepared(); floorEvents?.queueTimeout() }
+
+    /** TS 24.380 §6.2.4.7.2: the call is about to be released (BYE) or left (REFER "BYE"): its floor control ends now. */
+    suspend fun releaseCall() { if (this::floor.isInitialized) floor.releaseCall() }
 
     suspend fun stop() {
         stopped = true
@@ -354,12 +396,6 @@ class MediaSession(
         playout?.cancel()
         jobs.forEach { it.cancel() }
         if (!keepPorts) ports.close()
-    }
-
-    /** TS 24.380 §8.3, §13.3.2 step 6: a pre-established session call control message on the call's control channel. */
-    suspend fun sendControl(data: ByteArray, address: String, port: Int) {
-        val out = protection?.let { it.protectControl(data) ?: return onEvent("MCPC not sent: no usable floor key") } ?: data
-        kotlinx.coroutines.withContext(Dispatchers.IO) { ports.floor.send(DatagramPacket(out, out.size, InetSocketAddress(address, port))) }
     }
 
     private fun hash(payload: ByteArray): String =

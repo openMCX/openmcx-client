@@ -7,6 +7,7 @@ package org.openmcx.client.app.attachments
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -59,7 +60,14 @@ object AttachmentFiles {
         val displayName = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
         val type = mediaType(resolver.getType(uri), displayName)
         val input = resolver.openInputStream(uri) ?: throw AttachmentError("cannot read the selected file")
+        // When the file was last changed (TS 24.282 §15.2.17 file-date), where its provider says.
+        val modified = runCatching {
+            resolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) / 1000 else null
+            }
+        }.getOrNull()?.takeIf { it > 0 }
         input.use { stage(stagingDirectory(context), displayName, type, size, it, maxBytes) }
+            .let { (file, metadata) -> file to metadata.copy(modified = modified) }
     }
 
     /**

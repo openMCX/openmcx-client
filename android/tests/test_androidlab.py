@@ -128,6 +128,17 @@ class AdhocSecurityGroups(unittest.TestCase):
         self.assertNotIn("adhoc_security_groups", bundle["mcptt"])
         self.assertNotIn("adhoc_security_groups", bundle["mcvideo"])
 
+    def test_mcdata_groups_provisioned(self):
+        """TS 24.282 clause 24.1 (the fixture's --mcdata-adhoc-security): the reference client's
+        mcdata.adhoc_security_groups reach the phone's MCData configuration."""
+        ref = self.ref()
+        ref["mcdata"] = {"user_id": "sip:alice.mcdata@mcx.test", "service_uri": "sip:mcdata@mcx.test", "group_id": "sip:operations@mcx.test",
+                         "protect_payload": True, "adhoc_security_groups": ["sip:adhoc-security@mcx.test"]}
+        bundle = androidlab.provisioning(ref, {"domain": "mcx.test"}, "client-a", True)
+        self.assertEqual(bundle["mcdata"]["adhoc_security_groups"], ["sip:adhoc-security@mcx.test"])
+        del ref["mcdata"]["adhoc_security_groups"]
+        self.assertNotIn("adhoc_security_groups", androidlab.provisioning(ref, {"domain": "mcx.test"}, "client-a", True)["mcdata"])
+
 
 if __name__ == "__main__":
     unittest.main()

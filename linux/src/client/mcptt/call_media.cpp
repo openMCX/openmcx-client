@@ -236,7 +236,7 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
       mcdata_media_dialog_.clear();
       if (mcdata_media_result_.is_object() && mcdata_media_result_.value("state", "") != "sent")
         mcdata_media_result_["state"] = "released";
-      mcdata_media_.reset();
+      mcdata_media_release_endpoint();
       mcdata_media_pending_.clear();
       mcdata_media_role_.clear();
       mcdata_media_session_ = false;

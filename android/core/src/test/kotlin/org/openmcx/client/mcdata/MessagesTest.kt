@@ -79,6 +79,57 @@ class MessagesTest {
         assertThrows(McdataCodecError::class.java) { DataPayload.decode(hex("03 02 78 00 02 01 41")) }
         assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(byteArrayOf(0x41) + exampleA.copyOfRange(1, exampleA.size)) }
     }
+
+    /**
+     * TS 24.282 §15.1.1 with TS 24.379 §I.2.2.7, §I.2.2.8: an IE the message does not define is skipped: bit 8 set one octet
+     * (type 1 or 2), bits 7 to 4 set TLV-E, any other TLV; an IEI defined in other MCData messages has its format there.
+     */
+    @Test
+    fun unknownIesAreSkipped() {
+        val unknown = hex("e1 f3 7c 00 02 aa bb 33 03 01 02 03 7c 00 00 52 00 01 aa")
+        assertEquals(SdsSignalling.decode(exampleA), SdsSignalling.decode(exampleA + unknown))
+        assertEquals(SdsSignalling.decode(exampleA), SdsSignalling.decode(exampleA.copyOfRange(0, exampleA.size - 1) + unknown + exampleA.last()))
+        val payload = DataPayload(listOf(Payload.text("Hello Bob")))
+        assertEquals(payload, DataPayload.decode(payload.encode() + unknown + hex("21") + ByteArray(16) + hex("22 07")))
+        val n = SdsNotification(DispositionNotification.READ, time, conversation, message, sender = "sip:b@x")
+        assertEquals(n, SdsNotification.decode(n.encode() + unknown + hex("21") + ByteArray(16)))
+        val fd = FdSignalling(time, conversation, message, "https://content/f", mandatoryDownload = true)
+        assertEquals(fd, FdSignalling.decode(fd.encode() + unknown))
+        val notice = FdNotification(FdNotificationType.ACCEPTED, time, conversation, message)
+        assertEquals(notice, FdNotification.decode(notice.encode() + unknown))
+        val network = FdNetworkNotification(FdNetworkNotificationType.EXPIRED, time, conversation, message, 7)
+        assertEquals(network, FdNetworkNotification.decode(network.encode() + unknown))
+        val termination = FdHttpTermination(conversation, message, TerminationType.RESPONSE, releaseSucceeded = true)
+        assertEquals(termination, FdHttpTermination.decode(termination.encode() + unknown))
+        val release = CommunicationRelease(ReleaseType.INTENT_TO_RELEASE, remainingDataQuery = true)
+        assertEquals(release, CommunicationRelease.decode(release.encode() + unknown))
+        // Not skippable: longer than the message.
+        assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7c 00 05 01")) }
+    }
+
+    /** TS 24.282 §15.2.24: the Extended application ID is a content type (1 TEXT, 2 URI) and the data, in every message that has it. */
+    @Test
+    fun extendedApplicationId() {
+        val map = ExtendedApplicationId.of("map")
+        val uri = ExtendedApplicationId.of("urn:app:map")
+        assertEquals(ExtendedApplicationId.TEXT to ExtendedApplicationId.URI, map.type to uri.type)
+        val sds = SdsSignalling(time, conversation, message, extendedApplicationId = map)
+        assertArrayEquals(exampleA.copyOfRange(0, exampleA.size - 1) + hex("7d 00 04 01 6d 61 70"), sds.encode())
+        assertEquals(sds, SdsSignalling.decode(sds.encode()))
+        val n = SdsNotification(DispositionNotification.READ, time, conversation, message, extendedApplicationId = uri)
+        assertEquals(n, SdsNotification.decode(n.encode()))
+        val fd = FdSignalling(time, conversation, message, "https://content/f", extendedApplicationId = uri)
+        assertEquals(uri, FdSignalling.decode(fd.encode()).extendedApplicationId)
+        assertEquals(map, FdNotification.decode(FdNotification(FdNotificationType.ACCEPTED, time, conversation, message,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        assertEquals(map, FdNetworkNotification.decode(FdNetworkNotification(FdNetworkNotificationType.EXPIRED, time, conversation, message,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        assertEquals(map, FdHttpTermination.decode(FdHttpTermination(conversation, message, TerminationType.REQUEST,
+            extendedApplicationId = map).encode()).extendedApplicationId)
+        // Any other content type is reserved, and an empty one names nothing.
+        assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7d 00 02 03 41")) }
+        assertThrows(McdataCodecError::class.java) { SdsSignalling.decode(exampleA + hex("7d 00 00")) }
+    }
 }
 
 class McdataInfoTest {

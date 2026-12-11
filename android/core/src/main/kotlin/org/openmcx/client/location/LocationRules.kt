@@ -60,7 +60,8 @@ data class ProfileRules(val aliases: List<AliasAreaRule> = emptyList(), val rule
         /**
          * The rules of an MCPTT (`<MCPTTGroupInfo>` `<entry>`: group in `<uri-entry>`, rules in its `<anyExt>`), MCData
          * (`<MCDataGroupInfo>`: group in `<MCData-Group-ID>/<uri-entry>`, rules in its `<anyExt>`, TS 24.484 §10.3.2.1
-         * item 9 b vii) or MCVideo user profile (aliases only); the aliases from `<OnNetwork>/<anyExt>/<FunctionalAliasList>`.
+         * item 9 b vii) or MCVideo user profile (the same shape with `<MCVideoGroupInfo>` and `<MCVideo-Group-ID>`, §9.3.2.1
+         * item 9 b); the aliases from `<OnNetwork>/<anyExt>/<FunctionalAliasList>`.
          */
         fun parse(text: String): ProfileRules {
             val root = Xml.parse(text)
@@ -81,11 +82,13 @@ data class ProfileRules(val aliases: List<AliasAreaRule> = emptyList(), val rule
                         if (group.isEmpty()) throw RulesError("an MCPTT group entry without its URI")
                         groupRules(ext, ns, group, rules, locked)
                     }
-                    MCDATA_NS -> for (info in on.kids("MCDataGroupInfo", ns)) {
-                        val ext = info.kids("anyExt", ns).firstOrNull() ?: continue
-                        val group = info.kids("MCData-Group-ID", ns).firstOrNull()?.kids("uri-entry", ns)?.firstOrNull()?.text().orEmpty()
-                        if (group.isEmpty()) throw RulesError("an MCData group entry without its URI")
-                        groupRules(ext, ns, group, rules, locked)
+                    else -> (if (ns == MCDATA_NS) "MCData" else "MCVideo").let { service ->
+                        for (info in on.kids("${service}GroupInfo", ns)) {
+                            val ext = info.kids("anyExt", ns).firstOrNull() ?: continue
+                            val group = info.kids("$service-Group-ID", ns).firstOrNull()?.kids("uri-entry", ns)?.firstOrNull()?.text().orEmpty()
+                            if (group.isEmpty()) throw RulesError("an $service group entry without its URI")
+                            groupRules(ext, ns, group, rules, locked)
+                        }
                     }
                 }
             }
@@ -297,9 +300,11 @@ class LocationRuleEngine(val groupAreasApply: Boolean = true) {
      * §9.2.1.7.2 (TS 24.282 §8.2.6.2: "evaluated ... whenever a functional alias is activated or deactivated"): the
      * active aliases changed from [before] to [after]; a rule one of whose aliases became active is fulfilled when its
      * location criterion is met at the last position (inside an area it enters, outside one it leaves; none: met).
+     * An alias a location criterion activated stays so (TS 24.282 §22.2.1.2) until it is no longer active: one of [awaited],
+     * asked for and not active yet, is not ended by a change of the others.
      */
-    @Synchronized fun aliasesChanged(before: Set<String>, after: Set<String>): RuleActions {
-        aliasesByLocation.retainAll(after)
+    @Synchronized fun aliasesChanged(before: Set<String>, after: Set<String>, awaited: Set<String> = emptySet()): RuleActions {
+        aliasesByLocation.retainAll { it in after || (it in awaited && it !in before) }
         val fulfilled = mutableMapOf<String, Pair<Boolean, Boolean>>()
         for (rule in rules.rules) {
             if (rule.aliases.isEmpty() || rule.aliases.none { it in after && it !in before }) continue

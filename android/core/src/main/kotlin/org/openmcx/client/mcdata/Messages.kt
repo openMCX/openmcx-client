@@ -65,6 +65,29 @@ private object Iei {
     const val PROTECTED_PAYLOAD = 0x7A
 }
 
+/**
+ * Extended application ID (TS 24.282 §15.2.24): the content type of table 15.2.24-2 ([TEXT] or [URI], any other reserved)
+ * and the data, which names the application.
+ */
+data class ExtendedApplicationId(val type: Int, val data: String) {
+    fun encode(): ByteArray = byteArrayOf(type.toByte()) + data.toByteArray(Charsets.UTF_8)
+
+    companion object {
+        const val TEXT = 1
+        const val URI = 2
+        private val scheme = Regex("[A-Za-z][A-Za-z0-9+.-]*:.+")
+
+        /** The application the user names: a URI when [name] has a scheme (RFC 3986 §3.1), else text (as the Linux client). */
+        fun of(name: String) = ExtendedApplicationId(if (scheme.matches(name)) URI else TEXT, name)
+
+        fun decode(value: ByteArray): ExtendedApplicationId {
+            val type = value.firstOrNull()?.toInt() ?: throw McdataCodecError("empty Extended application ID IE")
+            if (type != TEXT && type != URI) throw McdataCodecError("reserved Extended application ID content type $type")
+            return ExtendedApplicationId(type, String(value, 1, value.size - 1, Charsets.UTF_8))
+        }
+    }
+}
+
 /** SDS SIGNALLING PAYLOAD (§15.1.2). */
 data class SdsSignalling(
     val time: Long,
@@ -73,7 +96,7 @@ data class SdsSignalling(
     val inReplyTo: UUID? = null,
     val applicationId: Int? = null,
     val disposition: DispositionRequest? = null,
-    val extendedApplicationId: ByteArray? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
     val sender: String? = null,
 ) {
     fun encode(): ByteArray = Writer().apply {
@@ -82,15 +105,9 @@ data class SdsSignalling(
         inReplyTo?.let { u8(Iei.IN_REPLY_TO); uuid(it) }
         applicationId?.let { u8(Iei.APPLICATION_ID); u8(it) }
         disposition?.let { u8((Iei.DISPOSITION_HALF shl 4) or it.code) }
-        extendedApplicationId?.let { tlvE(Iei.EXTENDED_APPLICATION_ID, it) }
+        extendedApplicationId?.let { tlvE(Iei.EXTENDED_APPLICATION_ID, it.encode()) }
         sender?.let { tlvE(Iei.SENDER, it.toByteArray()) }
     }.bytes()
-
-    override fun equals(other: Any?) = other is SdsSignalling && time == other.time && conversationId == other.conversationId &&
-        messageId == other.messageId && inReplyTo == other.inReplyTo && applicationId == other.applicationId &&
-        disposition == other.disposition && sender == other.sender &&
-        (extendedApplicationId ?: ByteArray(0)).contentEquals(other.extendedApplicationId ?: ByteArray(0))
-    override fun hashCode() = messageId.hashCode()
 
     companion object {
         fun decode(data: ByteArray): SdsSignalling {
@@ -98,21 +115,21 @@ data class SdsSignalling(
             r.expectType(MessageType.SDS_SIGNALLING_PAYLOAD)
             val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
             var inReplyTo: UUID? = null; var app: Int? = null; var disposition: DispositionRequest? = null
-            var ext: ByteArray? = null; var sender: String? = null
+            var ext: ExtendedApplicationId? = null; var sender: String? = null
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val octet = r.u8()
                 val iei = if (octet shr 4 == Iei.DISPOSITION_HALF) Iei.DISPOSITION_HALF else octet
-                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
                 when (iei) {
                     Iei.IN_REPLY_TO -> inReplyTo = r.uuid()
                     Iei.APPLICATION_ID -> app = r.u8()
                     Iei.DISPOSITION_HALF -> disposition = DispositionRequest.of(octet and 0x0f)
-                    Iei.EXTENDED_APPLICATION_ID -> ext = r.lengthValue()
+                    Iei.EXTENDED_APPLICATION_ID -> ext = ExtendedApplicationId.decode(r.lengthValue())
                     Iei.SENDER -> sender = String(r.lengthValue())
                     Iei.USER_LOCATION, Iei.APPLICATION_METADATA -> r.lengthValue()
-                    else -> throw McdataCodecError("unknown IE 0x%02x in SDS SIGNALLING PAYLOAD".format(octet))
+                    else -> { r.skipUnknown(octet); continue }
                 }
+                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
             }
             return SdsSignalling(time, conversation, message, inReplyTo, app, disposition, ext, sender)
         }
@@ -157,7 +174,7 @@ data class DataPayload(val payloads: List<Payload>) {
                         payloads += Payload(value[0].toInt() and 0xff, value.copyOfRange(1, value.size))
                     }
                     Iei.PROTECTED_PAYLOAD -> throw McdataCodecError("protected payloads are not supported")
-                    else -> throw McdataCodecError("unknown IE 0x%02x in DATA PAYLOAD".format(iei))
+                    else -> r.skipUnknown(iei)
                 }
             }
             if (payloads.size != count) throw McdataCodecError("DATA PAYLOAD announces $count payloads, has ${payloads.size}")
@@ -173,21 +190,16 @@ data class SdsNotification(
     val conversationId: UUID,
     val messageId: UUID,
     val applicationId: Int? = null,
-    val extendedApplicationId: ByteArray? = null,
+    val extendedApplicationId: ExtendedApplicationId? = null,
     val sender: String? = null,
 ) {
     fun encode(): ByteArray = Writer().apply {
         u8(MessageType.SDS_NOTIFICATION); u8(type.code)
         dateTime(time); uuid(conversationId); uuid(messageId)
         applicationId?.let { u8(Iei.APPLICATION_ID); u8(it) }
-        extendedApplicationId?.let { tlvE(Iei.EXTENDED_APPLICATION_ID, it) }
+        extendedApplicationId?.let { tlvE(Iei.EXTENDED_APPLICATION_ID, it.encode()) }
         sender?.let { tlvE(Iei.SENDER, it.toByteArray()) }
     }.bytes()
-
-    override fun equals(other: Any?) = other is SdsNotification && type == other.type && time == other.time &&
-        conversationId == other.conversationId && messageId == other.messageId && applicationId == other.applicationId &&
-        sender == other.sender && (extendedApplicationId ?: ByteArray(0)).contentEquals(other.extendedApplicationId ?: ByteArray(0))
-    override fun hashCode() = messageId.hashCode() * 31 + type.hashCode()
 
     companion object {
         fun decode(data: ByteArray): SdsNotification {
@@ -195,17 +207,17 @@ data class SdsNotification(
             r.expectType(MessageType.SDS_NOTIFICATION)
             val type = DispositionNotification.of(r.u8())
             val time = r.dateTime(); val conversation = r.uuid(); val message = r.uuid()
-            var app: Int? = null; var ext: ByteArray? = null; var sender: String? = null
+            var app: Int? = null; var ext: ExtendedApplicationId? = null; var sender: String? = null
             val seen = mutableSetOf<Int>()
             while (r.remaining > 0) {
                 val iei = r.u8()
-                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
                 when (iei) {
                     Iei.APPLICATION_ID -> app = r.u8()
-                    Iei.EXTENDED_APPLICATION_ID -> ext = r.lengthValue()
+                    Iei.EXTENDED_APPLICATION_ID -> ext = ExtendedApplicationId.decode(r.lengthValue())
                     Iei.SENDER -> sender = String(r.lengthValue())
-                    else -> throw McdataCodecError("unknown IE 0x%02x in SDS NOTIFICATION".format(iei))
+                    else -> { r.skipUnknown(iei); continue }
                 }
+                if (!seen.add(iei)) throw McdataCodecError("duplicate IE 0x%02x".format(iei))
             }
             return SdsNotification(type, time, conversation, message, app, ext, sender)
         }
@@ -257,5 +269,20 @@ internal class Reader(private val data: ByteArray) {
         val length = (u8() shl 8) or u8()
         need(length)
         return data.copyOfRange(pos, pos + length).also { pos += length }
+    }
+
+    /**
+     * Skips the IE of [iei], just read, which the message does not define (TS 24.282 §15.1.1 with TS 24.379 §I.2.2.7,
+     * §I.2.2.8: it is no error). An IEI other MCData messages define has its format there (TS 24.282 tables 15.1.2.1-1 to
+     * 15.1.13.1-1: '21' and '22' TV, '51' to '53' TLV-E); any other: bit 8 set, one octet; bits 7 to 4 set, TLV-E; else TLV.
+     */
+    fun skipUnknown(iei: Int) {
+        when {
+            iei and 0x80 != 0 -> Unit
+            iei == Iei.IN_REPLY_TO -> uuid()
+            iei == Iei.APPLICATION_ID -> u8()
+            iei and 0x78 == 0x78 || iei in 0x51..0x53 -> lengthValue()
+            else -> { val length = u8(); need(length); pos += length }
+        }
     }
 }

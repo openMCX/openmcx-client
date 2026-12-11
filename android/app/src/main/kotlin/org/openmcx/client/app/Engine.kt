@@ -270,17 +270,24 @@ object Engine {
             }
             mcdata = service
             c.handlers += service
-            // The media plane: the phone connects to the server's MSRP stream (it never listens), TLS with the flow's keys.
+            // The media plane: the phone connects to the server's MSRP stream, or listens for it when the server connects
+            // (RFC 6135; TS 24.582 §6.1.1.2.1 2.b), TLS with the flow's keys (the TLS server of an msrps connection it accepts).
             val media = org.openmcx.client.mcdata.McdataMediaService(scope, org.openmcx.client.mcdata.ClientMediaPeer(c), service,
-                org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints))
+                org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints),
+                acceptor = org.openmcx.client.msrp.SocketMsrpAcceptor(ssl))
             media.fileDirectory = File(AttachmentFiles.fdDirectory(context), "media")
+            // RFC 4975 §14.4: the fingerprint of the certificate this phone presents on an msrps connection, in its msrps media.
+            media.fingerprint = ClientCredentials.certificate()?.let { org.openmcx.client.mcdata.MsrpMedia.fingerprint(it.encoded) }
             // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
             media.fileDecision = { "ask" }
             media.listener = object : org.openmcx.client.mcdata.MediaListener {
+                override fun alertCancelled(communication: org.openmcx.client.mcdata.MediaCommunication, originator: String, by: String?) {
+                    log.add("the MCData emergency alert of $originator was cancelled by ${by ?: "the server"}")
+                }
                 override fun changed(communication: org.openmcx.client.mcdata.MediaCommunication) {
                     if (communication.kind == "fd" && !communication.outgoing && communication.state == "offered")
                         log.add("file ${communication.fileName} offered by ${communication.peer} over the media plane")
-                    if (communication.kind == "fd" && communication.state in setOf("received", "delivered"))
+                    if (communication.kind == "fd" && communication.state in setOf("received", "delivered") && (communication.outgoing || !communication.forApplication))
                         store.put(HistoryEntry("file", "media-${communication.startedAt}-${communication.id}", if (communication.outgoing) "out" else "in",
                             communication.peer ?: communication.group, communication.group, "${communication.fileName} (media plane)", System.currentTimeMillis()))
                 }
@@ -301,6 +308,8 @@ object Engine {
             c.handlers.add(0, media)
             val files = FdService(scope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
                 AttachmentFiles.fdDirectory(context), AttachmentStore(context))
+            files.applications = service.applications
+            files.threads = service.threads
             files.onOffer = { record ->
                 store.put(fileEntry(record))
                 notify.attachment(record)
@@ -311,13 +320,14 @@ object Engine {
             McdataExtras.start(c, scope, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy))
         }
         config.mcvideo?.let {
-            val devices = AndroidVideo(context.applicationContext).also { v -> video = v }
+            val devices = AndroidVideo(context.applicationContext, testPattern = BuildConfig.DEBUG).also { v -> video = v }
             val service = McvideoService(c, devices, MediaCodecAmrWb, audio)
             val settings = prefs ?: context.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p -> prefs = p }
             if (settings.getBoolean(RING_FIRST, false)) service.answerMode = "manual"
             service.listener = object : VideoCallListener {
                 override fun incoming(call: VideoCall) { notify.incomingVideoCall(call) }
                 override fun alert(alert: org.openmcx.client.mcvideo.VideoAlert) { alertsChanged() }
+                override fun priorityStates() { alertsChanged() }
                 override fun changed(call: VideoCall) {
                     if (call.state != "ringing") notify.cancelIncomingVideo(call)
                     notify.videoCallChanged(call)
@@ -332,9 +342,16 @@ object Engine {
                         if (call.outgoing) "out" else "in", call.peer, null, "video call: ${call.releaseReason ?: "ended"}", call.startedAt))
                 }
             }
+            service.groupSelection.listener = { record -> notify.callService(record) }
             mcvideo = service
             // Before MCPTT, which would take any INVITE it does not recognise.
             c.handlers.add(0, service)
+            // TS 24.281 §8: the pre-established session the user asked for is made again on each new MCVideo authorisation.
+            scope.launch {
+                c.status.map { it.mcvideo.authorisations }.distinctUntilChanged().collect { n ->
+                    if (n > 0) runCatching { service.preSession.resume() }
+                }
+            }
         }
         // Location reporting for each provisioned service, ahead of the services, which take any MESSAGE in a call.
         val services = buildList {
@@ -364,12 +381,15 @@ object Engine {
             config.mcdata?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCDATA, it.psi, it.userId)) }
             config.mcvideo?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCVIDEO, it.psi, it.userId)) }
         }
-        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }) { service -> groupsOf(service) }
+        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }, { service -> groupsOf(service) },
+            mcdataAdhoc = { c.mcdataProfile?.allows("allow-activate-adhoc-group-emergency-alert") == true })
         alerts = center
         alertHandlers.forEach { h ->
             h.listener = alertListener
             h.position = { lastPosition() }
-            h.defaultGroup = { center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.282 §16.2.1.5 -> §16.2.1.1 p3: for MCData the user has named no group.
+            h.defaultGroup = { if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.alertTarget(null)
+                else center.groupFor(h.service, selectedGroup.value) }
             // TS 24.379 §6.2.9.1 2) c): the alert's report as the service's location configuration asks for it.
             h.emergencyReport = { locations.firstOrNull { it.service == h.service }?.emergencyAlertReport() }
             if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) mcvideo?.emergencyReport = h.emergencyReport
@@ -377,6 +397,16 @@ object Engine {
             if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.onGroupState = { group, user, emergency, imminent ->
                 mcdataMedia?.priority?.groupReceived(org.openmcx.client.mcdata.McdataInfo(callingGroupId = group, callingUserId = user,
                     emergency = emergency, imminentPeril = imminent), config.mcdata?.userId)
+            }
+            // TS 24.282 annex G.4: one MDEA, of the alerts sent by MESSAGE and those of the communications.
+            if (h.service == org.openmcx.client.location.LocationService.MCDATA) mcdataMedia?.let { m ->
+                m.priority.alerts = h.groupStore
+                // TS 24.282 §6.2.7.4 3)b)ii): an alert cancelled together with a communication's emergency.
+                // TS 24.282 §24.2.2.1.1 NOTE 1: the ad hoc group of an ad hoc alert, for a communication that follows it.
+                mcdata?.adhocAlertGroup = { h.adhocAlertGroup() }
+                // TS 24.282 §16.2A.1.1, §16.2A.1.5: the ad hoc alert's group comes in a MESSAGE of its own, after the 2xx.
+                c.scope.launch { h.adhoc.collect { alertsChanged() } }
+                m.onAlertCancelled = { group, originator, by -> h.cancelledInCall(group, originator, by); alertsChanged() }
             }
             // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.
             if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onAlertCancelledInCall = { group, originator, by ->
@@ -409,13 +439,17 @@ object Engine {
                 // TS 24.281 §11.2.1.5 and §6.2.8.1.27: MCVideo's group alert is the McvideoService's, and so is the
                 // user profile that authorises an ad hoc alert.
                 h.serviceGroupAlert = object : org.openmcx.client.alert.EmergencyAlerts.ServiceGroupAlert {
-                    override fun alerting(): Set<String> = mcvideo?.emergencyState?.value.orEmpty()
+                    override fun alerting(): Set<String> = mcvideo?.emergencyGroups().orEmpty()
                     override suspend fun raise(group: String, location: org.openmcx.client.mcvideo.EmergencyLocation) {
                         (mcvideo ?: throw IllegalStateException("MCVideo not started")).sendAlert(group, true, location)
                         alertsChanged()
                     }
                 }
                 h.authoriseAdhoc = { cancel -> mcvideo?.authoriseAdhocAlert(cancel) }
+                // TS 24.281 annex G: the calls, the group alerts and the ad hoc alert move one set of states.
+                mcvideo?.groupStore = h.groupStore
+                // TS 24.281 §6.2.8.1.1 2) b), §6.2.9.1: where the alert of an emergency call is.
+                mcvideo?.alertLocation = { h.position() }
             }
             c.handlers.add(0, h)
         }
@@ -597,7 +631,9 @@ object Engine {
         val service = alertService(only)
         if (!on) return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.cancel(service), "cancel"))
         val location = appContext?.let { runCatching { currentLocation(it) }.getOrNull() } ?: lastPosition()
-            ?: return alertDone("Emergency alert not sent: this phone's location is not known yet")
+        // TS 24.281 §11.2.1.1 6): without a position, the report the MCVideo location configuration asks for may still be there.
+        if (location == null && locations.none { it.service == org.openmcx.client.location.LocationService.MCVIDEO && it.emergencyAlertReport() != null })
+            return alertDone("Emergency alert not sent: this phone's location is not known yet")
         return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.raise(selectedGroup.value, service, location), "send"))
     }
 

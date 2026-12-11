@@ -44,6 +44,25 @@ class FloorParticipantTest {
         listOf(FloorField.SEQUENCE to FloorMessage.u16(seq), FloorField.GRANTED_PARTY to party.toByteArray()))
 
     /**
+     * TS 24.380 §6.2.4.3.4: a Floor Request goes only from 'U: has no permission'; with the permission (the server's
+     * grant of a queued request, TS 37.579-2 6.2.2 step 9 on the real server) the user's request sends nothing, and says
+     * so (the debug control's "floor request" answers false: an action not performed).
+     */
+    @Test
+    fun aRequestWithThePermissionSendsNothing() = runTest {
+        val p = participant()
+        p.start()
+        assertTrue(p.request()); runCurrent()
+        assertEquals(FloorType.REQUEST, sent.last().type)
+        p.receive(granted(0x11223344L)); runCurrent()
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+        val before = sent.size
+        assertFalse(p.request()); runCurrent()
+        assertEquals(before, sent.size)
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+    }
+
+    /**
      * TS 24.379 §6.4 (§11.1.6.2.1.2): a client asked to take the floor (the listened-to user of a remotely initiated
      * ambient listening call) takes a Floor Granted that comes without a request; any other ignores it.
      */
@@ -333,5 +352,92 @@ class FloorParticipantTest {
         assertEquals(1, events.count { it.startsWith("granted") })
         advanceTimeBy(5000)
         assertEquals(0, sent.count { it.type == FloorType.REQUEST })
+    }
+
+    /**
+     * TS 24.380 §6.2.4.7.2 ('MCPTT call release - 1'): 1. floor control messages and timers stop, 2. the media stops, 3.
+     * 'Releasing', in which nothing received is handled; the Floor Release of a talker who hangs up goes once.
+     */
+    @Test
+    fun callReleaseStopsFloorControl() = runTest {
+        val p = participant()
+        p.start(); p.request(); runCurrent()
+        p.receive(granted(5)); sent.clear()
+        p.releaseCall()
+        assertEquals(FloorState.RELEASING, p.state.value)
+        assertEquals("stop", events.last())
+        p.receive(idle(1)); p.receive(granted(6)); p.request(); p.release(); p.releaseCall()
+        advanceTimeBy(10_000)
+        assertEquals("one Floor Release, no T100, no Floor Ack", listOf(FloorType.RELEASE), sent.map { it.type })
+        assertEquals(FloorState.RELEASING, p.state.value)
+        p.stop()
+        assertEquals(FloorState.START_STOP, p.state.value)
+    }
+
+    /** §6.2.4.7.2 1. in 'U: pending Request' (T101), 'U: queued' (T104) and 'U: pending Release' (T100). */
+    @Test
+    fun callReleaseStopsTheTimersOfEachState() = runTest {
+        val pending = participant()
+        pending.start(); pending.request(); runCurrent(); sent.clear()
+        pending.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(emptyList<FloorMessage>(), sent)
+        val queued = participant()
+        queued.start(); queued.request(); runCurrent()
+        queued.receive(FloorMessage(FloorType.QUEUE_POSITION_INFO, 1, false, listOf(FloorField.QUEUE_INFO to byteArrayOf(2, 1))))
+        assertTrue(queued.requestQueuePosition()); runCurrent(); sent.clear()
+        queued.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(emptyList<FloorMessage>(), sent)
+        // The user releases PTT and at once hangs up: the one Floor Release is not lost.
+        val releasing = participant()
+        releasing.start(); releasing.request(); runCurrent(); releasing.receive(granted(5)); sent.clear()
+        releasing.release(); releasing.releaseCall(); advanceTimeBy(10_000)
+        assertEquals(listOf(FloorType.RELEASE), sent.map { it.type })
+        assertFalse("no request given up after the release", "failed" in events || "queue timeout" in events)
+    }
+
+    /**
+     * TS 24.380 §6.2.4.4.11 7.: a Floor Taken while a request with pre-emptive floor priority is pending leaves it pending
+     * with T101 running (the talker is heard meanwhile); the next ordinary request is ended by one ("otherwise").
+     */
+    @Test
+    fun takenWhileAPreemptiveRequestIsPending() = runTest {
+        val p = participant()
+        p.start(); p.request(preemptive = true); runCurrent()
+        p.receive(taken(1, "sip:bob.mcptt@mcx.test"))
+        assertEquals(FloorState.PENDING_REQUEST, p.state.value)
+        assertEquals("sip:bob.mcptt@mcx.test", p.talker)
+        advanceTimeBy(1001)
+        assertEquals("T101 runs on", 2, sent.count { it.type == FloorType.REQUEST })
+        p.receive(granted(5))
+        assertEquals(FloorState.HAS_PERMISSION, p.state.value)
+        p.release(); runCurrent(); p.receive(idle(2))
+        p.request(); runCurrent()
+        p.receive(taken(3, "sip:bob.mcptt@mcx.test"))
+        assertEquals(FloorState.NO_PERMISSION, p.state.value)
+    }
+
+    /**
+     * TS 24.380 §6.2.4.6.6 1., 4.: media received in 'U: pending Release' is rendered, whoever sends it (the first sender
+     * heard); this client's own SSRC of the talk burst that ended excludes nobody, after T100's last expiry either.
+     */
+    @Test
+    fun mediaInPendingReleaseIsRendered() = runTest {
+        val p = participant()
+        p.start(); p.request(); runCurrent()
+        p.receive(granted(5))
+        assertFalse("not while talking", p.renders(6))
+        p.release(); runCurrent()
+        assertEquals(FloorState.PENDING_RELEASE, p.state.value)
+        assertTrue(p.renders(6))
+        assertFalse("the first sender is followed", p.renders(7))
+        assertTrue(p.renders(6))
+        assertEquals(FloorState.PENDING_RELEASE, p.state.value)
+        advanceTimeBy(5000)
+        assertEquals(FloorState.NO_PERMISSION, p.state.value)
+        assertTrue(p.renders(7))
+        // A Floor Taken names the talker's SSRC.
+        p.receive(FloorMessage(FloorType.TAKEN, 1, false, listOf(FloorField.SEQUENCE to FloorMessage.u16(1),
+            FloorField.SSRC to byteArrayOf(0, 0, 0, 8, 0, 0))))
+        assertTrue(p.renders(8)); assertFalse(p.renders(6))
     }
 }

@@ -10,9 +10,13 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** RFC 5547 selector and RFC 5322 availability in the FD Metadata IE. */
+/**
+ * The FD Metadata IE (TS 24.282 §15.2.17): the RFC 5547 file-selector; the file-date ([modified], Unix seconds), the
+ * file-availability ([availableUntil], an RFC 5322 date-time) and the file-description, each when known.
+ */
 data class FileMetadata(val name: String, val mediaType: String, val size: Long,
-                        val sha256: String? = null, val availableUntil: Long? = null) {
+                        val sha256: String? = null, val availableUntil: Long? = null,
+                        val modified: Long? = null, val description: String? = null) {
     fun encode(): String {
         require(size >= 0 && name.isNotBlank() && name.none { it.isISOControl() }) { "invalid file metadata" }
         require(mediaType.matches(Regex("[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+"))) { "invalid MIME type" }
@@ -21,10 +25,12 @@ data class FileMetadata(val name: String, val mediaType: String, val size: Long,
         return buildString {
             append("file-selector:name:\"$safeName\" type:$mediaType size:$size")
             sha256?.let { append(" hash:sha-256:"); append(it.chunked(2).joinToString(":").uppercase(Locale.ROOT)) }
+            modified?.let { append("\r\nfile-date:modification:\"${date.format(Instant.ofEpochSecond(it))}\"") }
             availableUntil?.let {
                 require(it >= 0) { "negative availability" }
                 append("\r\nfile-availability:"); append(date.format(Instant.ofEpochSecond(it)))
             }
+            description?.let { text -> append("\r\nfile-description:"); append(text.map { if (it.isISOControl()) ' ' else it }.joinToString("")) }
         }
     }
 
@@ -47,7 +53,11 @@ data class FileMetadata(val name: String, val mediaType: String, val size: Long,
                     .getOrElse { throw McdataCodecError("invalid file availability") }
             }
             if (availability != null && availability < 0) throw McdataCodecError("negative file availability")
-            return FileMetadata(name, type, size, hash, availability)
+            // The date and description only inform the user: an unreadable one is left out.
+            val modified = lines.firstOrNull { it.startsWith("file-date:") }?.let { Regex("modification:\"([^\"]+)\"").find(it)?.groupValues?.get(1) }
+                ?.let { runCatching { OffsetDateTime.parse(it, date).toEpochSecond() }.getOrNull() }
+            val description = lines.firstOrNull { it.startsWith("file-description:") }?.substringAfter(':')?.ifEmpty { null }
+            return FileMetadata(name, type, size, hash, availability, modified, description)
         }
     }
 }

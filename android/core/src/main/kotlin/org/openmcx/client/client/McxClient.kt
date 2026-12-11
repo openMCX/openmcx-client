@@ -322,10 +322,17 @@ class McxClient(
     /** The GMKs of the MCPTT groups (the MCPTT service's, TS 33.180 clause 5.7), which also protect MCData payloads. */
     @Volatile var mcpttGroupKeys: org.openmcx.client.security.GroupKeys? = null
 
+    /**
+     * The GMK of a group, subscribed to (TS 24.481 §6.3.13.2.1) unless held or subscribed already, and awaited: the MCPTT
+     * service's, which holds the GMKs MCData payloads use too (the preconfigured group of an MCData ad hoc group, TS 24.282
+     * §24.1).
+     */
+    @Volatile var mcpttGroupKeyFetch: (suspend (String) -> org.openmcx.client.security.KeyMessage)? = null
+
     /** MCData payload protection (TS 24.282 clause 6.6.3, TS 33.180 clause 8.5), when MCData is configured. */
     val mcdataProtection: org.openmcx.client.mcdata.McdataProtection? = config.mcdata?.let {
         org.openmcx.client.mcdata.McdataProtection(it, config.security?.wireProfile, { keyClients[McService.MCDATA] },
-            { mcpttGroupKeys }, clock)
+            { mcpttGroupKeys }, clock, { group -> mcpttGroupKeyFetch?.invoke(group) })
     }
 
     private suspend fun provisionKeys(service: McService, token: String) {
@@ -407,6 +414,18 @@ class McxClient(
      */
     @Volatile var mcdataTxLimits: org.openmcx.client.mcdata.McdataTxLimits? = null
         internal set // set by the module's tests too
+    /** TS 24.484 §10.3: the MCData user profile read at the login (null: not read, the server then decides). */
+    @Volatile var mcdataProfile: org.openmcx.client.mcdata.McdataProfile? = null
+        internal set // set by the module's tests too
+    /**
+     * TS 24.282 §16.2.1.1 p3: the group of this client's most recent MCData group communication or affiliation request since
+     * it last acquired the MCData service; null: none.
+     */
+    @Volatile var mcdataLastGroup: String? = null
+        internal set
+    /** TS 24.282 §24.2.2.1.1 p1: whether the MCData service configuration allows ad hoc group communications (null: not read). */
+    @Volatile var mcdataAdhocSupported: Boolean? = null
+        internal set
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
@@ -440,12 +459,15 @@ class McxClient(
      */
     val videoProcedures: ServiceProcedures? by lazy { config.mcvideo?.let { ServiceProcedures(this, McService.MCVIDEO) } }
 
-    /** The procedures of [service], when it has them (MCPTT and MCVideo). */
+    /** Those of MCData the client has: the subscription to a group's dynamic data (TS 24.282 §8.2.7); null without MCData. */
+    val dataProcedures: ServiceProcedures? by lazy { config.mcdata?.let { ServiceProcedures(this, McService.MCDATA) } }
+
+    /** The procedures of [service], when it has them all (MCPTT and MCVideo). */
     fun proceduresOf(service: McService): ServiceProcedures? = when (service) {
         McService.MCPTT -> procedures; McService.MCVIDEO -> videoProcedures; McService.MCDATA -> null
     }
 
-    private val allProcedures: List<ServiceProcedures> get() = listOfNotNull(procedures, videoProcedures)
+    private val allProcedures: List<ServiceProcedures> get() = listOfNotNull(procedures, videoProcedures, dataProcedures)
     /** Location based functional aliases and rules based affiliation (TS 24.379 §9A.2.1.4, §9.2.1.7; TS 24.282 §22.2.1.4, §8.2.6.2). */
     val locationRules: LocationRuleProcedures by lazy { LocationRuleProcedures(this) }
     /** The SEAL location management client (TS 24.545), reporting the position the location rules last had. */
@@ -930,6 +952,7 @@ class McxClient(
         // configuration document; without them, emergency and imminent peril requests cannot be made.
         for (service in listOfNotNull("mcptt".takeIf { config.mcptt != null && !onNotify }, "mcvideo".takeIf { config.mcvideo != null },
                 "mcdata".takeIf { config.mcdata != null })) readServiceConfiguration(service, t.accessToken)
+        config.mcdata?.let { readMcdataProfile(it.userId, t.accessToken) }
         val subscribedGroups = if (onNotify && groupDocumentsSubscribed()) config.mcptt?.groups.orEmpty().toSet() else emptySet()
         for (group in ((config.mcptt?.groups ?: emptyList()) + (config.mcdata?.groups ?: emptyList())).distinct() - subscribedGroups)
             readGroupDocument(group, t.accessToken)
@@ -950,6 +973,14 @@ class McxClient(
             .onFailure { event("user profile: ${it.message}") }
     }
 
+    /** TS 24.484 §10.3.1A: the MCData user profile, for TS 24.282 §6.2.8.1.6 to §6.2.8.3.1; one of another user is not taken. */
+    internal suspend fun readMcdataProfile(userId: String, token: String) {
+        mcdataProfile = runCatching {
+            org.openmcx.client.mcdata.McdataProfile.parse(documents.serviceProfile("mcdata", userId, config.mcptt?.profileIndex ?: 1, token))
+                .also { check(it.userId == null || it.userId == userId) { "profile of ${it.userId}" } }
+        }.onFailure { event("MCData user profile: ${it.message}") }.getOrNull()
+    }
+
     /** A CMS document by its path under the XCAP root, with the current access token (the MCVideo user profile). */
     suspend fun cmsDocument(path: String): String =
         documents.cmsDocument(path, tokens?.accessToken ?: throw IllegalStateException("not logged in"))
@@ -961,6 +992,7 @@ class McxClient(
                 if (service == "mcptt") mcpttAdhocSupported = ServiceConfig.adhocSupport(text)
                 if (service == "mcptt") mcpttFloorQueue = ServiceConfig.floorQueue(text)
                 serviceProtection = serviceProtection + (service to ServiceConfig.signallingProtection(text))
+                if (service == "mcdata") mcdataAdhocSupported = ServiceConfig.mcdataAdhocSupport(text)
                 if (service == "mcdata") mcdataTxLimits = runCatching { org.openmcx.client.mcdata.McdataTxLimits.parse(text) }
                     .onFailure { event("service configuration mcdata: <tx-and-rx-control>: ${it.message}") }.getOrNull()
                 ServiceConfig.resourcePriorities(text)
@@ -992,10 +1024,19 @@ class McxClient(
         documents.gmsUserRequest(method, config.mcptt?.userId ?: throw IllegalStateException("MCPTT not provisioned"), document,
             tokens?.accessToken ?: throw IllegalStateException("not signed in"), contentType, body)
 
+    /** Told of each group document read (MCPTT: the temporary group formed from the group, TS 24.380 §13.3.3 2. A)). */
+    @Volatile var groupDocumentRead: ((GroupDocument) -> Unit)? = null
+
+    /** The temporary group [uri] is torn down (TS 24.481 §6.3.15): no group document held says so any more. */
+    internal fun temporaryGroupRemoved(uri: String) {
+        groupDocuments = groupDocuments.mapValues { (_, d) -> if (uri in d.regroupedInto) d.copy(regroupedInto = d.regroupedInto - uri) else d }
+    }
+
     private suspend fun readGroupDocument(group: String, token: String) {
         runCatching { documents.group(group, token) }
             .onSuccess {
                 groupDocuments = groupDocuments + (group to it)
+                groupDocumentRead?.invoke(it)
                 event("group $group: services ${it.services.map { s -> s.substringAfterLast('.') }}")
             }
             .onFailure { event("group $group: ${it.message}") }
@@ -1483,6 +1524,7 @@ class McxClient(
             (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
         response.headers["SIP-ETag"]?.let { authEtags[service] = it }
         cskUploads.remove(service) // the server has the CSK
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1) }
         event("${service.name} authorised")
         return true
@@ -1517,6 +1559,7 @@ class McxClient(
             (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
         registered(request, response, registerExpires())
         cskUploads.remove(service)
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
         updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1, byRegister = true) }
         event("${service.name} authorised by REGISTER")
         if (!renewal) proceduresOf(service)?.let { procedures ->
@@ -1774,6 +1817,9 @@ class McxClient(
         val parts = listOf(infoPart(service, requestUri = ownId(service)), Part(Affiliation.CONTENT_TYPE, body.toByteArray()))
         // The groups this PUBLISH gives up: affiliated now, not wanted any more.
         val leaving = subscription.affiliations.filter { (g, st) -> g !in groups && Affiliation.counts(st) }.keys
+        // TS 24.282 §16.2.1.1 p3: the group newly asked for, or (the first request of all) the first one affiliated to.
+        if (service == McService.MCDATA) (groups.firstOrNull { !Affiliation.counts(subscription.affiliations[it]) }
+            ?: groups.firstOrNull().takeIf { mcdataLastGroup == null })?.let { mcdataLastGroup = it }
         // §9.2.1.2 steps 4 and 5: Expires 0 when no group is wanted.
         val expires = if (groups.isEmpty()) "0" else "4294967295"
         val request = serviceRequest(service, "PUBLISH", "presence", parts).also { it.headers.add("Expires", expires) }
@@ -1977,6 +2023,9 @@ class McxClient(
         if (others.isNotEmpty()) { channel.takeOverWanted += others; publishAliases(channel, action, others, false) }
     }
 
+    /** The aliases of [service] asked for: in the status change not yet notified, or standing (activated or activating). */
+    internal fun aliasesAwaited(service: McService): Set<String> = aliasChannels[service]?.let { it.wanted ?: it.state.value.standing }.orEmpty().toSet()
+
     /** The alias presented on this user's outgoing requests of [service] (§11.1.1.2.1.1 step 14c), or none. */
     fun useAlias(alias: String?, service: McService = McService.MCPTT) {
         val channel = aliasChannels[service] ?: throw IllegalStateException("${service.name} not provisioned")
@@ -2152,6 +2201,9 @@ class McxClient(
         val phase = _status.value.phase
         try { affiliate(service, wantedGroups(service)) } finally { if (_status.value.phase.startsWith("affiliating")) setPhase(phase) }
     }
+
+    /** This client's affiliation status of [service], by group, as the server last notified it. */
+    fun affiliationsOf(service: McService): Map<String, String> = serviceState(service).affiliations
 
     private fun serviceState(service: McService): ServiceState = when (service) {
         McService.MCPTT -> _status.value.mcptt; McService.MCDATA -> _status.value.mcdata; McService.MCVIDEO -> _status.value.mcvideo

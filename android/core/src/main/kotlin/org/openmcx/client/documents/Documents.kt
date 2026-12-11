@@ -54,8 +54,24 @@ data class UserProfile(
      */
     val locationRules: ProfileRules = ProfileRules(),
     val locationRulesError: String? = null,
+    /**
+     * TS 24.484 §8.3.2.3: the <entry> of <MCPTTGroupInitiation> of <EmergencyCall> of <MCPTT-group-call>, of the
+     * <ImminentPerilCall> of <MCPTT-group-call>, and of <MCPTTPrivateRecipient> of <EmergencyCall> of <PrivateCall>
+     * (TS 24.379 §6.2.8.1.8, §6.2.8.3.1.1); null when the profile has none.
+     */
+    val emergencyGroupEntry: ProfileEntry? = null,
+    val imminentGroupEntry: ProfileEntry? = null,
+    val emergencyPrivateEntry: ProfileEntry? = null,
+    /**
+     * The MCPTT rights alone: the elements of the MCPTT user profile namespace (and the OpenMCS extension), without the
+     * MCData user profile's elements of the same name (TS 24.282 <allow-emergency-group-call>, <allow-imminent-peril-call>,
+     * <allow-cancel-imminent-peril>, …) that a profile carrying both services also has. Null: [actions].
+     */
+    val mcpttActions: Set<String>? = null,
 ) {
     fun allows(action: String) = action in actions
+    /** An MCPTT right (TS 24.484 §8.3.2.1), not granted by the MCData element of the same name. */
+    fun allowsMcptt(action: String) = action in (mcpttActions ?: actions)
 
     companion object {
         const val NS = "urn:3gpp:mcptt:user-profile:1.0"
@@ -79,6 +95,7 @@ data class UserProfile(
                 // <OnNetwork>/<MCPTTGroupInfo>/<entry>/<uri-entry>
                 groups = root.kids("OnNetwork").flatMap { it.kids("MCPTTGroupInfo") }.flatMap { it.kids("entry") }.mapNotNull { it.uriEntry() },
                 actions = rights(root),
+                mcpttActions = rights(root, setOf(NS, EXTENSION_NS)),
                 // <Common>/<PrivateCall>/<PrivateCallList>/<PrivateCallURI>/<uri-entry>
                 privateCallTargets = common.flatMap { it.kids("PrivateCall") }.flatMap { it.kids("PrivateCallList") }
                     .flatMap { it.kids("PrivateCallURI") }.mapNotNull { it.uriEntry() },
@@ -90,10 +107,21 @@ data class UserProfile(
                     ?.text()?.trim()?.toIntOrNull(),
                 emergencyAlertEntry = common.flatMap { it.kids("MCPTT-group-call") }.flatMap { it.kids("EmergencyAlert") }
                     .flatMap { it.kids("entry") }.firstOrNull()?.let { it.getAttribute("entry-info").trim() to it.uriEntry() },
+                emergencyGroupEntry = entryAt(common, "MCPTT-group-call", "EmergencyCall", "MCPTTGroupInitiation"),
+                imminentGroupEntry = entryAt(common, "MCPTT-group-call", "ImminentPerilCall", "MCPTTGroupInitiation"),
+                emergencyPrivateEntry = entryAt(common, "PrivateCall", "EmergencyCall", "MCPTTPrivateRecipient"),
             ).let { profile ->
                 runCatching { ProfileRules.parse(text) }
                     .fold({ profile.copy(locationRules = it) }, { profile.copy(locationRulesError = it.message) })
             }
+        }
+
+        /** The first <entry> of the element at [path] under [from] (EntryType: "entry-info" and <uri-entry>). */
+        private fun entryAt(from: List<Element>, vararg path: String): ProfileEntry? {
+            var level = from
+            for (name in path) level = level.flatMap { it.kids(name) }
+            return level.flatMap { it.kids("entry") }.firstOrNull()
+                ?.let { ProfileEntry(it.getAttribute("entry-info").trim(), listOfNotNull(it.uriEntry())) }
         }
 
         /**
@@ -101,12 +129,12 @@ data class UserProfile(
          * their `<anyExt>`; the MCData rights are elements of the MCData user profile (10.3.2.3). A right
          * is granted when its element is true.
          */
-        private fun rights(root: Element): Set<String> {
+        private fun rights(root: Element, namespaces: Set<String> = setOf(NS, MCDATA_NS, EXTENSION_NS)): Set<String> {
             val out = mutableSetOf<String>()
             fun collect(list: Element) {
                 for (e in list.children()) {
                     if (e.localName == "anyExt" && e.namespaceURI == NS) { collect(e); continue }
-                    if (e.namespaceURI !in setOf(NS, MCDATA_NS, EXTENSION_NS)) continue
+                    if (e.namespaceURI !in namespaces) continue
                     if (e.text().trim() in setOf("true", "1")) out += e.localName
                 }
             }
@@ -116,6 +144,9 @@ data class UserProfile(
         }
     }
 }
+
+/** An <entry> of the user profile (TS 24.484 §8.3.2.3 EntryType): its "entry-info" and <uri-entry> values. */
+data class ProfileEntry(val entryInfo: String, val uris: List<String> = emptyList())
 
 /**
  * A group document (TS 24.481 §7.2), the parts this client uses. Phase 2: [type] "chat" for a chat group
@@ -186,6 +217,14 @@ object ServiceConfig {
             call.descendants("allow-adhoc-group-call-support").any { it.text().let { v -> v == "true" || v == "1" } }
         }
     }.getOrDefault(false)
+
+    /**
+     * TS 24.282 §24.2.2.1.1 p1 (TS 24.484 §10.4.2.1): <on-network>/<anyExt>/<adhoc-group-data-comn>/
+     * <allow-adhoc-group-data-comn-support> "true" in the MCData service configuration [text]; absent: not supported.
+     */
+    fun mcdataAdhocSupport(text: String): Boolean = Xml.parse(text).descendants("adhoc-group-data-comn").any { comn ->
+        comn.descendants("allow-adhoc-group-data-comn-support").any { it.text().trim() in setOf("true", "1") }
+    }
 
     private val levels = mapOf("emergency" to "emergency-resource-priority",
         "imminent" to "imminent-peril-resource-priority", "normal" to "normal-resource-priority")

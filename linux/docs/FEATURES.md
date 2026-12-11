@@ -177,6 +177,14 @@ has it: the lab scenarios run each server feature through this client.
 - Short data service over the signalling plane and the media plane (MSRP): one-to-one, group and ad hoc, and SDS
   sessions; delivery and read notifications
 - File distribution over HTTP and over the media plane: offers, acceptance, rejection, deferral, extension and release
+- MSRP either endpoint (RFC 6135, RFC 4145; TS 24.582 clauses 6.1.1.2.1 2., 6.1.1.3.1 2., 7.1.2.1 2)): offered or
+  answered `a=setup:active`, the client listens, takes only the connection whose binding SEND names its session in
+  To-Path and the peer's `a=path` in From-Path (else 481, RFC 4975 sections 5.4, 7.3), and releases the communication
+  if none comes within 15 s; the pre-established session's listener serves every communication when the
+  participating function answers `active`. `TCP/TLS/MSRP` (answered as offered; offered with `mcdata.msrp_tls`): the
+  client is the TLS server or client with its own credentials (`tls.cert_file`, `tls.key_file`, `tls.ca_file`;
+  its SDP carries its certificate's `a=fingerprint` and the peer's pins the peer's certificate, RFC 4975 section 14.4;
+  without one, `mcdata.msrp_tls_name` is the name it expects of a server it connects to, default the peer's host)
 - Emergency alerts, emergency and imminent-peril communications
 - IP connectivity, enhanced status, communication release
 - Pre-established session for SDS (TS 24.282 clauses 18.3 and 9.2.5, TS 24.582 clause 12): `mcdata-pre-establish`,
@@ -260,5 +268,9 @@ has it: the lab scenarios run each server feature through this client.
 - A jitter buffer with a playout delay, decoder-based loss concealment (the lost speech is silence), and reordering
   or concealment for multi-talker mixing, live audio (`media.live`) and video
 - NAT keepalives for MCVideo, MCData and pre-established sessions; ICE outside pre-established sessions
+- The `<MCDataPrivateRecipient>` check before an MCData private emergency communication (TS 24.282 §6.2.8.3.1.1 a), b)):
+  only `<allow-emergency-private-call>` is checked; the recipient entry of the profile's
+  `<One-to-One-Communication>/<anyExt>/<EmergencyCall>` is not read (to be fixed; the shared profile parser,
+  `McdataProfile` in the server's `include/mcx/protocol.hpp` and `src/protocol/profiles.cpp`, does not parse it yet)
 - Whatever the OpenMCS servers do not support either: see their
   [limitations](https://github.com/openMCS/openmcs-server/blob/main/docs/LIMITATIONS.md)

@@ -82,11 +82,9 @@ data class CallItem(
     val service: String? = null,
     /** TS 24.379 §11.1.6.2.2.4: the ambient listening call is being terminated, with this release reason. */
     val terminating: String? = null,
-    /**
-     * TS 24.379 §6.3.3.3: the outcome of an acknowledged group call that went ahead without all its required members
-     * (warning 111), with the members that have not acknowledged it once the SIP INFO request named them; else null.
-     */
-    val acknowledgement: String? = null,
+    /** TS 24.379 §6.3.3.3: the group call went ahead without all its required members; those that did not answer. */
+    val withoutRequired: Boolean = false,
+    val nonAcknowledged: List<String> = emptyList(),
     /** The functional alias a participant has bound to the group, from the conference event package (TS 24.379 §10.1.3.2 2)). */
     val memberAliases: Map<String, String> = emptyMap(),
 )
@@ -380,6 +378,8 @@ interface UiActions {
     fun videoPull(target: String) {}
     /** An ambient viewing call: view [target]'s camera, or with [local] let them view ours. */
     fun videoAmbient(target: String, local: Boolean) {}
+    /** End the ambient viewing call this user asked for, which is not shown (TS 24.281 §15.2.1.1 200 (OK) 3)). */
+    fun videoAmbientStop(target: String) {}
     /** Record this phone's video on the MCVideo server, or play a recording back. */
     fun videoPushToServer() {}
     fun videoPullFromServer(url: String) {}
@@ -492,7 +492,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         val state = when (floor?.state?.value) {
             FloorState.HAS_PERMISSION -> "talking"
             FloorState.PENDING_REQUEST -> "requesting"
-            FloorState.PENDING_RELEASE -> "releasing"
+            FloorState.PENDING_RELEASE, FloorState.RELEASING -> "releasing"
             FloorState.QUEUED -> if (floor.offered.value) "offered" else "queued"
             FloorState.NO_PERMISSION -> if (floor.talker != null) "taken" else "idle"
             else -> "idle"
@@ -514,10 +514,10 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         // The role first when a functional alias is involved (TS 24.379 §9A): "Call to <role>", "<role> (<caller>)", "as <role>".
         val shown = if (call.type == CallType.PRIVATE) CallDisplay.privateCall(call.outgoing, call.peer, call.callingAlias, call.calledAlias)
             else CallDisplay.groupCall(title, call.outgoing, call.callingAlias)
-        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.floorEvents.lastOrNull(), limit, call.startedAt, members,
+        return CallItem(call.id, shown.title, call.type, call.state, state, floor?.talker, call.lastFloorEvent, limit, call.startedAt, members,
             call.floorControl, call.media?.muted == true, call.priority, floor?.queuePosition?.value, shown.subtitle,
             call.broadcast, call.firstToAnswer, call.criteria, call.ambientRole, call.mayRelease, call.service, call.terminating,
-            CallDisplay.acknowledgement(call.proceededWithoutRequired, call.nonAcknowledgedUsers),
+            call.acknowledgement == "proceeded-without-required" || call.acknowledgementNotices > 0, call.nonAcknowledgedUsers,
             memberAliases = if (call.type == CallType.PRIVATE) emptyMap() else call.participantAliases)
     }
     // A hidden ambient listening call (the listened-to user's, TS 24.379 §11.1.6.2.0, §11.1.6.2.1.1, §11.1.6.2.1.2) is not shown.
@@ -531,7 +531,8 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
         "pre-established" -> " · pre-established session"; "pre-established-session" -> " · session (pre-established)"; else -> "" }
     val media = Engine.mcdataMedia?.communications?.value ?: emptyList()
     val messages = buildList {
-        mcdata?.inbox?.value?.forEach {
+        // TS 24.282 §9.2.1.2, §10.2.1.2: what is for an application is not shown to the user.
+        mcdata?.inbox?.value?.filter { !it.forApplication }?.forEach {
             add(MessageItem(it.messageId.toString(), true, it.sender, it.group, org.openmcx.client.app.McdataExtras.displayText(it),
                 (if (it.displayed) "read" else "new") + plane(it.plane), it.at, it.displayed))
         }
@@ -540,11 +541,11 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             add(MessageItem(m.messageId.toString(), false, m.target, if (m.group) m.target else null, m.text, status + plane(m.plane), m.at, true))
         }
         // Files over the media plane (TS 24.282 §10.2.5), shown as a line with their state.
-        media.filter { it.kind == "fd" && it.state != "offered" }.forEach { c ->
+        media.filter { it.kind == "fd" && it.state != "offered" && (it.outgoing || !it.forApplication) }.forEach { c ->
             add(MessageItem("media-${c.id}-${c.startedAt}", !c.outgoing, c.peer ?: c.group ?: "", c.group,
                 "File: ${c.fileName} (${c.fileSize?.let(AttachmentFiles::readableSize) ?: "?"})", "${c.state} · media plane", c.startedAt, true))
         }
-        Engine.fd?.records?.value?.forEach { r ->
+        Engine.fd?.records?.value?.filter { !it.incoming || !it.forApplication }?.forEach { r ->
             add(MessageItem(r.id, r.incoming, r.peer, r.group, r.metadata.name, fileStatus(r), r.at, true, fileItem(r)))
         }
     }.sortedBy { it.at }
@@ -602,7 +603,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             SessionItem(c.id, (if (c.group != null) "Group session: " else "Session with ") + target.short(), target, c.group != null, c.emergency, c.imminentPeril)
         },
         preSessions = Engine.preSessionLine(),
-        fileOffers = media.filter { it.kind == "fd" && it.state == "offered" && !it.outgoing }
+        fileOffers = media.filter { it.kind == "fd" && it.state == "offered" && !it.outgoing && !it.forApplication }
             .map { FileOfferItem(it.id, it.peer ?: "", it.group, it.fileName ?: "file", it.fileSize) },
         history = Engine.history?.recent(50) ?: emptyList(),
         error = status.lastError ?: listOfNotNull(status.mcptt.refused, status.mcdata.refused, status.mcvideo.refused)
@@ -676,7 +677,7 @@ fun snapshot(batteryExempt: Boolean = true): UiState {
             "Reported to the MC service for ${configured.joinToString { it.service.name }}" +
                 (last?.let { ", last at ${it.substringAfter('T').removeSuffix("Z")} UTC" } ?: "")
         },
-        // The viewed-to user of a remotely initiated ambient viewing call is shown nothing (§15.2.1.2 NOTE 4).
+        // The viewed-to user of an ambient viewing call is shown nothing (§15.2.1.1 200 (OK) 3), §15.2.1.2 NOTE 4).
         videoCall = Engine.mcvideo?.active?.takeUnless { it.hidden }?.let { v ->
             val media = v.media?.takeIf { it.isStarted }
             val tx = when (media?.control?.state?.value) {
@@ -904,6 +905,9 @@ object EngineActions : UiActions {
     override fun videoPull(target: String) = videoStart("Video pull from ${target.short()}") { it.pull(Engine.mcvideoId(target)) }
     override fun videoAmbient(target: String, local: Boolean) =
         videoStart(if (local) "Ambient viewing by ${target.short()}" else "Ambient viewing of ${target.short()}") { it.ambient(Engine.mcvideoId(target), local) }
+    override fun videoAmbientStop(target: String) = videoStart("Ending the ambient viewing by ${target.short()}") { service ->
+        service.calls.value.firstOrNull { it.hidden && !it.concealed && it.peer == Engine.mcvideoId(target) && it.state != "released" }?.let { service.hangup(it) }
+    }
     override fun videoPushToServer() = videoStart("Recording on the server") { it.pushToServer() }
     override fun videoPullFromServer(url: String) = videoStart("Playing the recording") { it.pullFromServer(url) }
     override fun videoRemote(user: String, start: Boolean) = videoStart(if (start) "Starting ${user.short()}'s video" else "Stopping ${user.short()}'s video") {

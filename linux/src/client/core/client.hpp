@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <ctime>
@@ -2853,6 +2854,32 @@ private:
   };
   std::optional<McdataMsrpRefusal> mcdata_media_refused_;
   void mcdata_media_send_failed(const McdataMsrpRefusal &refusal);
+  // RFC 6135 section 4 with TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1 2.b and 7.1.2.1 2)b): this client
+  // the passive MSRP endpoint; the time by which the peer's connection has to be bound (mcdata_media_tick), and
+  // whether mcdata_media_ is the pre-established session's listener, lent to the communication over it (TS 24.582
+  // clause 12.1), which goes back to the session when the communication ends (mcdata_media_release_endpoint).
+  std::chrono::steady_clock::time_point mcdata_media_accept_deadline_{};
+  bool mcdata_media_on_pre_listener_ = false;
+  static constexpr std::chrono::seconds mcdata_media_accept_limit{15};
+  // The MSRP endpoint callbacks of a communication this client originated (a "sent" acknowledgement, a refusal that
+  // releases it) or answered.
+  msrp::Endpoint::Callbacks mcdata_media_callbacks(bool originating);
+  // RFC 4975 section 14: the TLS of an msrps connection, with the client's own credentials (tls.cert_file,
+  // tls.key_file, the ones of its SIP and HTTP flows) and trust (tls.ca_file): the TLS server of a connection it
+  // accepts, the TLS client of one it opens, checking the name mcdata.msrp_tls_name (default: the peer's host).
+  // fingerprint: the "a=fingerprint" of the peer's SDP (RFC 4975 section 14.4, RFC 8122): the peer's certificate is
+  // checked by it instead of by name.
+  msrp::TlsConfig mcdata_msrp_tls(const std::string &peer_host = {}, const std::string &fingerprint = {}) const;
+  // RFC 8122 section 5 (RFC 4975 section 14.4): the fingerprint of the client's certificate, for its msrps SDP; empty
+  // without one.
+  std::string mcdata_msrp_fingerprint() const;
+  // Whether this client offers MSRP over TLS ("TCP/TLS/MSRP", mcdata.msrp_tls; default TCP/MSRP).
+  bool mcdata_msrp_offer_tls() const;
+  // This client the passive endpoint of the open communication: the peer (the SDP's a=path) is expected to connect.
+  void mcdata_media_await(const msrp::Uri &peer, const std::string &fingerprint = {});
+  // The communication's MSRP endpoint released: the pre-established session's listener goes back to the session (its
+  // connection ended), any other is closed.
+  void mcdata_media_release_endpoint();
   // The media plane communications closed so far: a received message of the open SDS session carries the current
   // value, so that its disposition notification goes in that session (TS 24.582 clause 6.1.2.5).
   std::uint64_t mcdata_media_serial_ = 0;

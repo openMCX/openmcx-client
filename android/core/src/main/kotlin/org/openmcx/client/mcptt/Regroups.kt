@@ -67,6 +67,14 @@ data class Regroup(val action: String, val uri: String, val preconfigured: Strin
         fun keyGroup(group: String, regroups: Map<String, Regroup>): String =
             regroups[group]?.preconfigured?.trim()?.takeIf { it.isNotEmpty() } ?: group
 
+        /**
+         * TS 24.380 §13.3.3: 1. A) a call on a group that is no constituent of a temporary group under the group's own GMK
+         * ([keyGroup]); 2. A) on a constituent of one ([temporary], its document's <on-network-regrouped>), under the
+         * temporary group's GMK once received ([held]), until then the constituent's own.
+         */
+        fun callKeyGroup(group: String, regroups: Map<String, Regroup>, temporary: List<String>, held: (String) -> Boolean): String =
+            keyGroup(group, regroups).takeIf { it != group } ?: temporary.firstOrNull(held) ?: group
+
         fun parse(text: String): Regroup {
             val root = Xml.parse(text)
             require(root.localName == "mcpttregroup" && root.namespaceURI == NAMESPACE) { "not a regroup document" }
@@ -206,12 +214,16 @@ class Regroups(private val client: McxClient) {
         if (regroup.action == "create") regroup.preconfigured?.takeIf { it !in client.groupDocuments }?.let { group ->
             client.scope.launch { runCatching { client.refreshGroupDocument(group) } }
         }
-        if (regroup.action == "create") created(regroup)
+        if (regroup.action == "create") created(regroup) else client.temporaryGroupRemoved(regroup.uri)
         return true
     }
 
     /** The regroup [group] is, if this client was told of it. */
     fun regroupOf(group: String): Regroup? = _state.value.regroups[group]
+
+    /** TS 24.380 §13.3.3 1. A), 2. A): the group whose GMK keys a call on [group] ([Regroup.callKeyGroup]), those [held]. */
+    fun callKeyGroupOf(group: String, held: (String) -> Boolean): String =
+        Regroup.callKeyGroup(group, _state.value.regroups, client.groupDocuments[group]?.regroupedInto.orEmpty(), held)
 
     /** TS 33.180 §7.3.11, §7.3.12: the group whose GMK keys a call on [group] ([Regroup.keyGroup]). */
     fun keyGroupOf(group: String): String = Regroup.keyGroup(group, _state.value.regroups)

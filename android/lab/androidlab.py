@@ -20,6 +20,7 @@ redroid containers as the MC UEs, each running the Android client.
     lab/androidlab.py admin-activate m1 client-a --user p1   # a new user in MCX Admin, activated on the phone from its code
     lab/androidlab.py admin-activate m1 --user p2 --qr       # the same for a phone the lab does not drive: shows its QR code
     lab/androidlab.py down a1               # the containers and lab/run/a1 (--keep keeps the directory)
+    lab/androidlab.py create --name n1 --pre-established --nat-client client-a   # client-a behind a NAT router (nat_client)
 
 The server side comes from OpenMCS's own fixture generator (tools/prepare-prearranged-test.py),
 unchanged: its SIP core reaches these clients, which have no listener, over the connections
@@ -164,8 +165,8 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
         for key in ("protect_payload", "protect_signalling", "authenticate_payload"):
             if key in mcdata:
                 bundle["mcdata"][key] = bool(mcdata[key])
-        # TS 24.282 clause 24.1 (TS 33.180 clause 8.4): the preconfigured groups of end-to-end protected ad hoc group data
-        # communications, as the reference client has them (the fixture's --mcdata-adhoc-security).
+        # TS 24.282 clause 24.1 (the fixture's --mcdata-adhoc-security): the preconfigured groups whose GMK protects the
+        # ad hoc groups' payloads end to end.
         if mcdata.get("adhoc_security_groups"):
             bundle["mcdata"]["adhoc_security_groups"] = list(mcdata["adhoc_security_groups"])
     mcvideo = ref.get("mcvideo")
@@ -399,6 +400,82 @@ def remove_run(name: str, image: str | None = None) -> None:
     print(f"removed {lab}")
 
 
+NAT_ROUTER_IMAGE = "mcx-natrouter:1"  # lab/natrouter
+
+
+def nat_subnet() -> str:
+    """A /24 for a NAT client's network that no Docker network uses yet (192.168.200.0 to 192.168.249.0)."""
+    used = set()
+    ids = subprocess.run(["docker", "network", "ls", "-q"], capture_output=True, text=True).stdout.split()
+    if ids:
+        out = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids],
+                             capture_output=True, text=True).stdout
+        used = set(out.split())
+    for n in range(200, 250):
+        if f"192.168.{n}.0/24" not in used:
+            return f"192.168.{n}.0/24"
+    sys.exit("no free 192.168.200-249.0/24 subnet for --nat-client")
+
+
+def nat_client(compose: dict, generated: Path, role: str, template: dict, mcptt_server: str) -> dict:
+    """--nat-client: the Android client [role] behind a NAT. Its container is only on its own internal network
+    "nat" (no Docker gateway); the router (lab/natrouter) is on that network and on the lab network, and maps the
+    client's address and ports to its own on the lab network (iptables MASQUERADE: endpoint-independent mapping,
+    RFC 4787) and answers its DNS (dnsmasq, forwarding to Docker's resolver of the lab network). The client's default
+    route goes through the router (set at up: nat_routes). The servers see the router's address as the client's: SIP
+    and HTTP over their connections work as before; media sent to the SDP's address (the client's private one) does
+    not arrive, unless ICE (a pre-established session, RFC 8445) or latching (RFC 4961) gives the mapped address. The
+    MCPTT server's configuration names the client's private address as its device host ("peers"), the address of its
+    SDP. Returns the NAT's addresses, for lab.json."""
+    if subprocess.run(["docker", "image", "inspect", NAT_ROUTER_IMAGE], capture_output=True).returncode:
+        subprocess.run(["docker", "build", "-q", "-t", NAT_ROUTER_IMAGE, str(ROOT / "lab" / "natrouter")], check=True)
+    subnet = nat_subnet()
+    prefix = subnet.rsplit(".", 1)[0]
+    router, client = f"{prefix}.2", f"{prefix}.10"
+    compose.setdefault("networks", {})["nat"] = {"internal": True, "ipam": {"config": [{"subnet": subnet}]}}
+    lab_network = next(iter(template["networks"])) if isinstance(template["networks"], dict) else template["networks"][0]
+    compose["services"]["nat-router"] = {
+        "image": NAT_ROUTER_IMAGE,
+        "cap_add": ["NET_ADMIN"],
+        "sysctls": {"net.ipv4.ip_forward": "1"},
+        "networks": {lab_network: {}, "nat": {"ipv4_address": router}},
+        "command": ["sh", "-c", f"iptables-nft -t nat -A POSTROUTING -s {subnet} ! -d {subnet} -j MASQUERADE && "
+                    f"exec dnsmasq -k --no-resolv --server=127.0.0.11 --listen-address={router} --bind-interfaces"],
+    }
+    service = compose["services"][role]
+    service["networks"] = {"nat": {"ipv4_address": client}}
+    service["command"] = [c if not c.startswith("androidboot.redroid_net_dns1=") else f"androidboot.redroid_net_dns1={router}"
+                          for c in service["command"]]
+    service["depends_on"] = list(service.get("depends_on") or []) + ["nat-router"] if isinstance(service.get("depends_on"), list) \
+        else {**(service.get("depends_on") or {}), "nat-router": {"condition": "service_started"}}
+    server = generated / f"{mcptt_server}.json"
+    cfg = json.loads(server.read_text())
+    user = json.loads((generated / f"{role}.json").read_text())["mcptt"]["user_id"]
+    cfg.setdefault("peers", {})[user] = client
+    server.write_text(json.dumps(cfg, indent=2) + "\n")
+    return {"subnet": subnet, "router": router, "address": client}
+
+
+def nat_routes(name: str) -> None:
+    """--nat-client: the client's default route through the NAT router, in the main table and in the table Android's
+    netd made for its interface (policy routing by the socket's network), from a helper in its network namespace."""
+    m = meta(name)
+    for role, nat in (m.get("nat_clients") or {}).items():
+        # Once Android booted: netd has made its interface's table by then.
+        Device(name, role).connect()
+        container = f"{m['project']}-{role}-1"
+        script = (f"ip route replace default via {nat['router']} dev eth0; "
+                  f"for t in $(ip rule show | sed -n 's/.* lookup \\([^ ]*\\).*/\\1/p' | sort -u); do "
+                  f"case $t in local|main|default|local_network|legacy_system|legacy_network|unreachable) continue;; esac; "
+                  f"ip route show table $t 2>/dev/null | grep -q 'dev eth0' && ip route replace default via {nat['router']} dev eth0 table $t; done; "
+                  f"ip route show table all | grep default")
+        out = subprocess.run(["docker", "run", "--rm", "--net", f"container:{container}", "--cap-add", "NET_ADMIN",
+                              NAT_ROUTER_IMAGE, "sh", "-c", script], capture_output=True, text=True)
+        if out.returncode:
+            sys.exit(f"{role}: NAT route failed: {out.stderr.strip()}")
+        print(f"{role}: behind the NAT router {nat['router']} ({nat['address']}); routes: {out.stdout.strip()}")
+
+
 def create(args) -> None:
     openmcx = Path(args.openmcx).resolve()
     lab = RUNS / args.name
@@ -537,6 +614,29 @@ def create(args) -> None:
             for user in site["users"]:
                 if user.get("mcvideo_id") == video_id:
                     user.setdefault("mcvideo", {}).setdefault("adhoc_call", {"allow": True, "participation": True}).update(emergency=True, imminent=True)
+    if args.mcdata_pre_established and args.priority:
+        # MCData ad hoc group emergency alerts (TS 24.282 clause 16.2A) by client-a: its MCData user profile's
+        # <allow-activate-adhoc-group-emergency-alert> and <allow-cancel-adhoc-group-emergency-alert>. Not in the labs
+        # without MCData pre-established sessions: S14 expects client-a's ad hoc alert on MCPTT and MCVideo only.
+        alice = json.loads((generated / "client-a.json").read_text())["mcptt"]["user_id"]
+        for user in site["users"]:
+            if user["mcptt_id"] == alice:
+                user["mcdata"].update(adhoc_alert=True, adhoc_alert_cancel=True)
+    if "--mcdata-adhoc-security" in (args.fixture_arg or []) and "client-d" in (args.reference_client or []):
+        # TS 24.282 clause 24.1 between the phones and the Linux reference client: client-d (which the fixture lets
+        # receive only) may send SDS and files, take part in ad hoc group data communications and start them
+        # (<allow-adhoc-group-data-comn-participation>, clause 24.3.2.1.2 step 5).
+        linux_id = json.loads((generated / "client-d.json").read_text())["mcdata"]["user_id"]
+        for user in site["users"]:
+            if user.get("mcdata_id") == linux_id and isinstance(user.get("mcdata"), dict):
+                user["mcdata"].update(transmit_data=True, adhoc=True, adhoc_participation=True)
+    if args.mcdata_lab_hooks:
+        # The MCData server's lab-only reactions (openmcs-server src/mcdata/lab_hooks.hpp; mcdata.lab_hooks): off unless a
+        # scenario commands one ("lab <verb>" on its control FIFO, Scenarios.mcdata_lab), e.g. msrp-active (S68).
+        server_file = generated / "mcdata-server.json"
+        server = json.loads(server_file.read_text())
+        server["mcdata"]["lab_hooks"] = True
+        server_file.write_text(json.dumps(server, indent=2) + "\n")
     for spec in getattr(args, "mcvideo_priority", None) or []:
         role, _, value = spec.partition("=")
         level, _, cap = value.partition(":")
@@ -561,6 +661,16 @@ def create(args) -> None:
             sys.exit("--location-rules needs --location and --functional-alias")
         location_rules(site, generated)
     (generated / "site.json").write_text(json.dumps(site, indent=2) + "\n")
+    if args.mcvideo_pre_established:
+        # MCVideo pre-established sessions (TS 24.281 clause 8): allowed by the MCVideo server, resource sharing left to the
+        # PCC deployment; an ad hoc group call reaches a member over the session by re-INVITE (clause 22.2.2.2.2).
+        if not args.mcvideo:
+            sys.exit("--mcvideo-pre-established needs --mcvideo")
+        for path in generated.glob("mcvideo-*.json"):
+            video = json.loads(path.read_text())
+            if isinstance(video.get("mcvideo"), dict):
+                video["mcvideo"].update(resource_sharing="rx", pre_session_adhoc_reinvite=True)
+                path.write_text(json.dumps(video, indent=2) + "\n")
     template = compose["services"]["client-a"]
     for role in ["client-a", "client-b", "client-c", "client-d"]:
         # A reference client stays: the C++ mcx-client of the fixture, as a third party beside the phones.
@@ -580,6 +690,8 @@ def create(args) -> None:
         bundle = lab / "provisioning" / role
         bundle.mkdir(parents=True)
         config = provisioning(ref, site, role, args.debug_sip, fd if role in phones else None)
+        if args.mcvideo_pre_established:
+            config["mcvideo"]["pre_established"] = True
         if args.kms_via_proxy and "security" in config:
             config["security"]["kms_via_proxy"] = True
         if role in phones:
@@ -632,6 +744,11 @@ def create(args) -> None:
             # the health service reports no battery and nothing is requested.
             "tmpfs": ["/sys/class/power_supply"],
         }
+    nat_clients = {}
+    for role in args.nat_client or []:
+        if role in phones or role not in compose["services"] or args.phones_only:
+            sys.exit(f"--nat-client {role}: not a redroid client of this lab")
+        nat_clients[role] = nat_client(compose, generated, role, template, mcptt_server_name(compose["services"]))
     if phones:
         # The phone reaches the servers through the host: publish the SIP core, the IdMS, the HTTP
         # proxy (8443 is taken by the IdMS, so on 8444) and the MCPTT server's media ports.
@@ -705,10 +822,13 @@ def create(args) -> None:
                 "priority": args.priority, "floor_queue": args.floor_queue, "mcvideo_priority": args.mcvideo_priority or [],
                 "chat": args.chat, "broadcast": args.broadcast, "regroup": args.regroup, "private_services": args.private_services,
                 "pre_established": args.pre_established, "mcdata_pre_established": args.mcdata_pre_established,
+                "mcvideo_pre_established": args.mcvideo_pre_established, "mcdata_lab_hooks": args.mcdata_lab_hooks,
                 "reference_clients": args.reference_client or [], "client_image": args.client_image,
                 "admin": args.admin, "admin_image": args.admin_image, "keycloak": args.keycloak,
                 "mcptt_server": mcptt_server_name(compose["services"]), "fixture_args": args.fixture_arg or [],
                 "clients": [] if args.phones_only else [c for c in CLIENTS if c not in phones and c not in (args.reference_client or [])]}
+    if nat_clients:
+        meta_doc["nat_clients"] = nat_clients
     if phones:
         meta_doc["phones"] = phones
         meta_doc["host_ip"] = hostip
@@ -1084,6 +1204,8 @@ def main() -> None:
     c.add_argument("--phone-device", action="append", metavar="ROLE:SERIAL:IP",
                    help="a real phone takes ROLE's place (repeatable: one per phone)")
     c.add_argument("--phones-only", action="store_true", help="no redroid clients: only the phones")
+    c.add_argument("--nat-client", action="append", choices=CLIENTS, metavar="ROLE",
+                   help="this redroid client behind a NAT router (its own network, MASQUERADE; see nat_client)")
     c.add_argument("--sip-port", type=int, default=PHONE_SIP_PORT, help="host port published for the SIP core")
     c.add_argument("--idms-port", type=int, default=PHONE_IDMS_PORT, help="host port published for the IdMS")
     c.add_argument("--proxy-port", type=int, default=PHONE_PROXY_PORT, help="host port published for the HTTP proxy")
@@ -1103,6 +1225,11 @@ def main() -> None:
                    help="the MCPTT server allows pre-established sessions (TS 24.379 clause 8; mcptt.resource_sharing rx)")
     c.add_argument("--mcdata-pre-established", action="store_true",
                    help="the MCData server allows pre-established sessions (TS 24.282 clause 18.3; mcdata.resource_sharing rx)")
+    c.add_argument("--mcdata-lab-hooks", action="store_true",
+                   help="the MCData server's lab-only reactions, commanded by scenarios (mcdata.lab_hooks; S68: msrp-active)")
+    c.add_argument("--mcvideo-pre-established", action="store_true",
+                   help="with --mcvideo: MCVideo pre-established sessions (TS 24.281 clause 8; mcvideo.resource_sharing rx, ad hoc "
+                        "group calls offered by re-INVITE in them), and the clients provisioned for them")
     c.add_argument("--broadcast", action="store_true", help="broadcast group calls by client-a and client-b (TS 24.379 clause 6.2.8.2)")
     c.add_argument("--regroup", action="store_true",
                    help="regroups and temporary groups (TS 24.379 clause 16, TS 24.481 clause 6.3.14): constituent groups "
@@ -1184,6 +1311,7 @@ def main() -> None:
         create(args)
     elif args.action == "up":
         compose(args.name, "up", "-d", "--wait")
+        nat_routes(args.name)
         install(args.name)
         media_hairpin(args.name)
         for role, phone in (meta(args.name).get("phones") or {}).items():

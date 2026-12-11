@@ -37,6 +37,7 @@ class AdhocMediaTest {
     private val bob = "sip:bob.mcdata@mcx.test"
     private val carol = "sip:client-c.mcdata@mcx.test"
     private val alias = "sip:dispatcher.fa@mcx.test"
+    private val identity = "sip:mcdata@mcx.test;mcdata-session=77"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val endpoints = CopyOnWriteArrayList<PassiveEndpoint>()
 
@@ -44,12 +45,18 @@ class AdhocMediaTest {
 
     private inner class Server(var redirect: String? = null, val adhocGroup: String? = null) : McdataMediaPeer {
         val invites = CopyOnWriteArrayList<List<Part>>()
+        val uris = CopyOnWriteArrayList<String?>()
+        var supported: Boolean? = null
+        override val adhocSupported get() = supported
         override val userId = alice
         override val clientId = "urn:uuid:1"
         override fun localAddress() = "127.0.0.1"
         override fun contact(feature: String) = "<sip:alice@127.0.0.1>;+g.3gpp.mcdata.$feature"
         override fun resourcePriority(level: String): String? = null
-        override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>): Pair<SipResponse, Dialog?> {
+        override suspend fun inviteTo(uri: String, parts: List<Part>, headers: List<Pair<String, String>>) = invite(uri, parts)
+        override suspend fun invite(parts: List<Part>, headers: List<Pair<String, String>>) = invite(null, parts)
+        private fun invite(uri: String?, parts: List<Part>): Pair<SipResponse, Dialog?> {
+            uris += uri
             invites += parts
             redirect?.let { selected ->
                 redirect = null
@@ -62,7 +69,7 @@ class AdhocMediaTest {
                 listOfNotNull(adhocGroup?.let { Part(McdataInfo.CONTENT_TYPE, McdataInfo(callingGroupId = it).encode().toByteArray()) })
             val (type, body) = Multipart.encode(bodies)
             return SipResponse(200, "OK", Headers().add("Content-Type", type), body) to
-                Dialog("c@x", "lt", "rt", NameAddr(alice), NameAddr("sip:mcdata@mcx.test"), "sip:mcdata@mcx.test", emptyList(), 1)
+                Dialog("c@x", "lt", "rt", NameAddr(alice), NameAddr("sip:mcdata@mcx.test"), identity, emptyList(), 1)
         }
         override suspend fun reinvite(dialog: Dialog, parts: List<Part>, headers: List<Pair<String, String>>) = SipResponse(200, "OK")
         override suspend fun bye(dialog: Dialog, headers: List<Pair<String, String>>) {}
@@ -123,6 +130,60 @@ class AdhocMediaTest {
         m.close(s)
         // Not implemented: ad hoc emergency or imminent peril.
         assertTrue(runCatching { m.openSession("adhoc=$bob", false, "emergency") }.exceptionOrNull() is SdsError)
+    }
+
+    /** §24.2.5.1.1 (D27): the INVITE of a rejoin goes to the session's identity and names its ad hoc group. */
+    @Test fun anAdhocSessionRejoined() = runBlocking {
+        val server = Server(adhocGroup = "sip:adhoc-7@mcx.test")
+        val m = media(server)
+        assertTrue(runCatching { m.rejoinAdhoc() }.exceptionOrNull() is SdsError)
+        val s = m.openSession("adhoc=$bob,$carol", group = false)
+        assertTrue(runCatching { m.rejoinAdhoc() }.exceptionOrNull() is SdsError) // still in it
+        m.close(s)
+        val again = m.rejoinAdhoc()
+        assertEquals(listOf(null, identity), server.uris.toList())
+        val parts = server.invites[1]
+        assertEquals("adhoc-group-sds-session", info(parts).requestType)
+        assertEquals("sip:adhoc-7@mcx.test", info(parts).requestUri)
+        assertNull(info(parts).adhocAlertGroup)
+        assertNull(list(parts))
+        assertEquals("sendrecv", sdp(parts).direction)
+        assertTrue(again.open && again.adhoc)
+        m.close(again)
+        // A session this user was invited to: its INVITE's Contact, its group.
+        val invited = Answer(incoming("sendrecv"))
+        m.handle(invited)
+        val c = m.communications.value.last()
+        m.close(c)
+        m.rejoinAdhoc()
+        assertEquals("sip:mcdata@10.0.0.1", server.uris.last())
+        assertEquals("sip:adhoc-9@mcx.test", info(server.invites.last()).requestUri)
+        m.close()
+        // §24.2.2.1.1 p1 applies.
+        server.supported = false
+        val before = server.invites.size
+        assertTrue(runCatching { m.rejoinAdhoc() }.exceptionOrNull() is SdsError)
+        assertEquals(before, server.invites.size)
+    }
+
+    /** §24.2.2.1.1 5)e)ii), 6)f)ii) (D29): a communication that follows an ad hoc group emergency alert. */
+    @Test fun aCommunicationOnAnAlertsGroup() = runBlocking {
+        val server = Server(adhocGroup = "sip:adhoc-a@mcx.test")
+        val m = media(server)
+        assertTrue(runCatching { m.openSession("adhoc=alert", group = false) }.exceptionOrNull() is SdsError)
+        assertTrue(runCatching { m.sendFile("adhoc=alert", group = false, name = "a", contents = ByteArray(4)) }.exceptionOrNull() is SdsError)
+        assertTrue(server.invites.isEmpty())
+        m.internals.sds.adhocAlertGroup = { "sip:adhoc-a@mcx.test" }
+        m.close(m.openSession("adhoc=alert", group = false))
+        m.sendStandalone("adhoc=alert=sip:adhoc-b@mcx.test", "hello", group = false)
+        m.sendFile("adhoc=alert", group = false, name = "a", contents = ByteArray(4))
+        assertEquals(listOf("sip:adhoc-a@mcx.test", "sip:adhoc-b@mcx.test", "sip:adhoc-a@mcx.test"), server.invites.map { info(it).requestUri })
+        assertEquals("adhoc-group-fd-session", info(server.invites[2]).requestType)
+        for (parts in server.invites) {
+            assertEquals(true, info(parts).adhocAlertGroup)
+            assertNull(info(parts).participantCriteria)
+            assertNull(list(parts))
+        }
     }
 
     @Test fun aliasTargetFollowsTheRedirect() = runBlocking {
