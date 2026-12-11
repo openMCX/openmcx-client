@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app
@@ -654,7 +654,7 @@ object Engine {
     }
 
     /**
-     * The MCVideo ID for a user picked on the Call tab by MCPTT ID: the lab and the OpenMCX
+     * The MCVideo ID for a user picked on the Call tab by MCPTT ID: the lab and the OpenMCS
      * provisioning name them alike (`sip:bob.mcptt@…`, `sip:bob.mcvideo@…`).
      */
     fun mcvideoId(target: String): String = when {

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Background work of the MC client: one job at a time on a worker thread, its result handed back to the client's run

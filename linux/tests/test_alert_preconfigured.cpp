@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the emergency alert on a group whose group document carries <preconfigured-group-use-only> "true"

@@ -1,11 +1,11 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCVideo transmission participant (TS 24.581 clauses 6.2.4 and 6.2.5) as the client runs it: the
 // 'Transmission participant state transition diagram for basic transmission control operation', the general and the
 // basic reception control machines, the timers T100 to T104 with the counters C100 to C104 (clauses 11.1.1, 11.2.1;
-// mcx::transmission::ParticipantTimers of openmcx-server src/media/transmission.cpp, driven by
+// mcx::transmission::ParticipantTimers of openmcs-server src/media/transmission.cpp, driven by
 // src/client/mcvideo/session.cpp), and the uniqueness of the SSRC the client allocates for its media plane control
 // channel (clauses 4.3.3.1, 14.2.7, 14.3.9). These are the internal ('unit-test') rows of the conformance suite's
 // docs/mcvideo/TRIAGE_24581.csv, plus TS 24.281 clause 22.2.2.1.1 p4 1) (re-triaged there under TS 24.581).

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData communications over the media plane, terminating MCData client side: incoming standalone SDS, SDS session

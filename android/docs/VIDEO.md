@@ -1,7 +1,7 @@
 # Video calls (MCVideo)
 
 Video calls between MC users, as MCVideo (TS 24.281) with the transmission control of TS 24.581, against the
-OpenMCX `mcvideo-server`: private calls (§10.2) and prearranged group calls (§9.2.1). Three kinds of call:
+OpenMCS `mcvideo-server`: private calls (§10.2) and prearranged group calls (§9.2.1). Three kinds of call:
 
 | Call | What happens | Voice |
 |---|---|---|
@@ -46,7 +46,7 @@ transmitting, the **Transmit** button (hold), **Flip** (back or front camera: at
 | Timers T100 to T104 and counters C100 to C104 (TS 24.581 §11.1.1, §11.2.1; `mcvideo.transmission_timers`, ms and counts, 1 s and 3 by default): T100 for the Transmission Request and the implicit request (§6.2.4.2.2 step 4: started without sending, its expiry sends it), T101 for the end request, T102 for the queue position, T103 for the Receive Media Request, T104 for the reception end; at the limit the timeout is reported and the state follows §6.2.4.4.4, §6.2.4.6.3, §6.2.4.9.8, §6.2.5.4.4, §6.2.5.6.3 | `TransmissionParticipant.kt`, `TransmissionTimers` |
 | Priorities (TS 24.581 §14.2.3, §14.2.6, §14.3.3, §14.4): `mc_priority` and `mc_reception_priority` offered from the MCVideo user profile's `<Priority>` (TS 24.484 §9.3.2.1 item 8 e) v), the profile read from the CMS once authorised) or `mcvideo.priority`; the negotiated maxima (the answer's value, at most the offer's; as answerer the offer's returned); the Transmission Priority and Reception Priority fields of the requests capped by them (§6.2.4.3.2 step 2a, §6.2.5.3.3 step 1a) | `TransmissionPriority`, `McvideoProfile.kt`, `McvideoService.startMedia` |
 | `mc_granted` (TS 24.581 §14.2.4, §14.5): offered only in the initial INVITE with this client's implicit request, behind `mcvideo.offer_granted` (default false); a grant in the 200 (OK) taken as the Transmission Granted (§12.1.2.2 NOTE 3), with the answer's `mc_audio_ssrc`/`mc_video_ssrc`; a later Transmission Granted is not a second grant. Private and group calls may ask to transmit with the setup (`implicit`) | `McvideoSdp.kt`, `TransmissionParticipant.grantedInAnswer` |
-| Ad hoc group calls (TS 24.281 §22): to listed users (resource-lists) or participant criteria, the service configuration's `<allow-adhoc-group-call-support>` checked; the server names the ad hoc group in its 2xx; emergency (`<adhoc-emergency-ind>`, §6.2.8.1.19) and imminent peril (§6.2.8.1.23) ad hoc calls; leaving keeps the session re-joinable, the re-join an INVITE to the session identity (§22.2.4.1.1, §22.2.5.1.1; group sessions too, §9.2.1.2.4.1); released for everyone with Reason "User requested release" (§22.2.3.1.1). With protected media the call is end-to-end protected (§22.2.2.1.1 step 10 d) iii) and 2xx step 3, §22.2.2.1.2 step 8): `<end-to-end-security>` "true", the media under the GMK of the preconfigured group the server names in `<preconfigured-group-id>` (`mcvideo.adhoc_security_groups` subscribed from the start; openmcx-server branch `adhoc-e2e`); transmission control under the CSK when floor control is protected (TS 33.180 §9.4.2) | `McvideoService.adhocCall`, `rejoin`, `hangup(releaseForAll)` |
+| Ad hoc group calls (TS 24.281 §22): to listed users (resource-lists) or participant criteria, the service configuration's `<allow-adhoc-group-call-support>` checked; the server names the ad hoc group in its 2xx; emergency (`<adhoc-emergency-ind>`, §6.2.8.1.19) and imminent peril (§6.2.8.1.23) ad hoc calls; leaving keeps the session re-joinable, the re-join an INVITE to the session identity (§22.2.4.1.1, §22.2.5.1.1; group sessions too, §9.2.1.2.4.1); released for everyone with Reason "User requested release" (§22.2.3.1.1). With protected media the call is end-to-end protected (§22.2.2.1.1 step 10 d) iii) and 2xx step 3, §22.2.2.1.2 step 8): `<end-to-end-security>` "true", the media under the GMK of the preconfigured group the server names in `<preconfigured-group-id>` (`mcvideo.adhoc_security_groups` subscribed from the start; openmcs-server branch `adhoc-e2e`); transmission control under the CSK when floor control is protected (TS 33.180 §9.4.2) | `McvideoService.adhocCall`, `rejoin`, `hangup(releaseForAll)` |
 | Priority extras: the emergency cancelled together with another user's alert (§6.2.8.1.14 step 3, `<originated-by>`); a group's imminent peril cancelled without a call (§9.2.5.2.1, MESSAGE, MVIG 3 then MVIG 1 or 2); the ad hoc group emergency alert's criteria modified (§12.1A.1.4) | `McvideoService.setPriority`, `cancelImminent`, `EmergencyAlerts.modifyAdhoc` |
 | Service settings and group dynamic data: the settings-only PUBLISH (§7.2.3, its own entity-tag, a 412 published anew); the group dynamic data subscription (§8.2.1.6: SUBSCRIBE Event presence with the simple-filter of §8.3.2.2, re-subscription, de-subscription, the pidf of §8.3.1.2 read) | `McvideoService.publishSettings`, `subscribeGdd`, `GroupDynamicData.kt` |
 | Affiliation (TS 24.281 §8.2.1.2 to §8.2.1.5), the MCVideo instance of `ServiceProcedures` (`McxClient.videoProcedures`): a negotiated-mode request received is answered 200 at once and shown to the user (the MCPTT dialog, "(MCVideo)" after the sender), accepted for all or some of its groups, each change applied as in §8.2.1.2; de-affiliation from one group and affiliation to one, the others kept (Expires 0 when none is left), confirmed by the next NOTIFY and kept across a new registration; another user's affiliation subscribed to, and changed for them in mandatory or negotiated mode | `client/ServiceProcedures.kt`, `McxClient.changeAffiliation` |
@@ -366,15 +366,15 @@ On the protected lab MCData was not authorised (403, warning 140, "XML content e
 the APK from before phase 7 as well. Both are server faults, found after phase 7 (CONFORMANCE.md, "Deviations and
 limits"): the MCPTT server let a new group call join the session it was still releasing, and the MCData server
 decrypted a new service authorisation under the CSK of the old binding, which an app restart (here the reinstall)
-leaves behind. Both are fixed on openmcx-server branch `android-server-faults`.
+leaves behind. Both are fixed on openmcs-server branch `android-server-faults`.
 
 ### Affiliation and the re-runs (after phase 7)
 
 Branch `android-p7b`, server image `openmcx-all:mcdpre-800c657`, three redroid 15 clients (no reference client; V2
 takes the redroid client-c as its third participant). V6 checks MCVideo affiliation: de-affiliation from the group and
 affiliation again, the PUBLISH of each, this user's own affiliation subscription, and the negotiated-mode MESSAGE with
-the MCVideo affiliation command (the OpenMCX servers of `mcdpre-800c657` did not relay it, so bob's acceptance per group
-was checked by `McvideoProceduresTest` only; on openmcx-server branch `android-server-faults`, with
+the MCVideo affiliation command (the OpenMCS servers of `mcdpre-800c657` did not relay it, so bob's acceptance per group
+was checked by `McvideoProceduresTest` only; on openmcs-server branch `android-server-faults`, with
 `--fixture-arg=--remote-affiliation`, it reaches bob, who accepts it for the group: TEST_REPORT.md, "Server fixes").
 
 | Lab | Scenarios | Result |
@@ -382,7 +382,7 @@ was checked by `McvideoProceduresTest` only; on openmcx-server branch `android-s
 | `p7b-x2`: `--mcvideo --priority --protected --xml-protection --integrity-protection --mcvideo-priority client-a=7:4 --mcvideo-priority client-b=5` | S1-S6, S16, V1-V6 | 134/136: everything but two S5 checks (MCPTT ad hoc floor control is not protected; see CONFORMANCE.md). MCData authorised, S6 15/15 |
 | `p7b-u1`: `--mcvideo --priority` | S1-S6, S16, V1-V4, V6 (V5 needs protection) | 135/135, S16 18/18 |
 
-The OpenMCX MCVideo server releases an ad hoc call for every participant when an authorised user's BYE carries the
+The OpenMCS MCVideo server releases an ad hoc call for every participant when an authorised user's BYE carries the
 Reason "User requested release" (TS 24.379 §6.3.3.2.4 3A)); a BYE without it leaves the call to the others (TS 24.281
 §6.3.8.1 item 3). Its ad hoc re-INVITE changes the participants only: an ad hoc call's emergency cannot be cancelled
 in the call there (it ends with the call). `tests/video.py` needs the phones' cameras and was not run on redroid.

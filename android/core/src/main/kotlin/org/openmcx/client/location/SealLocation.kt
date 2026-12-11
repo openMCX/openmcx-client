@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.location
@@ -12,13 +12,13 @@ import org.w3c.dom.Element
 /**
  * The location-info documents of the SEAL location management protocol over HTTP (TS 24.545 clause 7,
  * application/vnd.3gpp.seal-location-info+xml) that the location management client (SLM-C) exchanges with the location
- * management server (SLM-S). Ported from the OpenMCX server library (src/location/seal_location.cpp), which the Linux
+ * management server (SLM-S). Ported from the OpenMCS server library (src/location/seal_location.cpp), which the Linux
  * client uses.
  */
 object SealLocation {
     const val MIME = "application/vnd.3gpp.seal-location-info+xml"
     const val NS = "urn:3gpp:ns:sealLocationInfo:1.0"
-    /** The OpenMCX extension naming where the client reports (`<report-uri>`, `<history-uri>` in `<anyExt>`). */
+    /** The OpenMCS extension naming where the client reports (`<report-uri>`, `<history-uri>` in `<anyExt>`). */
     const val EXT_NS = "urn:openmcx:ns:sealLocation:1.0"
 
     /** TS 23.032 §6.1: a position as `<threebytes>` codes, and when it was taken (RFC 3339). */
@@ -63,7 +63,7 @@ object SealLocation {
 
     /**
      * TS 24.545 §6.2.2.3.1: the location reporting configuration a client receives (`<periodic-report>` of
-     * `<triggering-criteria>`, `<minimum-interval-length>`) and, in the OpenMCX `<anyExt>`, where it reports.
+     * `<triggering-criteria>`, `<minimum-interval-length>`) and, in the OpenMCS `<anyExt>`, where it reports.
      */
     fun parseConfiguration(text: String): Configuration {
         if (text.length > 256 * 1024) throw SealError("oversized body")

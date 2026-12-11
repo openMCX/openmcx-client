@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher's ad hoc group calls (TS 24.379 clause 17), on a running lab prepared with --private-call --adhoc

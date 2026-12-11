@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCData client as the passive MSRP endpoint (RFC 6135 section 4, RFC 4145 section 4), driven in-process
@@ -53,7 +53,7 @@ const std::string alice = "sip:alice.mcdata@mcx.test", bob = "sip:bob.mcdata@mcx
                   group = "sip:operations.mcdata@mcx.test";
 
 //------------------------------------------------------------------------------
-// A throwaway PKI (as openmcx-server tests/test_msrp.cpp): a CA and certificates with one DNS name.
+// A throwaway PKI (as openmcs-server tests/test_msrp.cpp): a CA and certificates with one DNS name.
 struct Pki {
   std::string dir;
   EVP_PKEY *ca_key = nullptr;

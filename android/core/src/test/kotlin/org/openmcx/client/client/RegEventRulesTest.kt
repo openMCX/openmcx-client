@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -85,7 +85,7 @@ class RegEventRulesTest {
 
     @Test
     fun aTerminatedContactOfAnEarlierRegistrationIsNotThisOne() {
-        // Seen on the OpenMCX SIP core: after "rejected" and a new registration (a new Call-ID, the same contact
+        // Seen on the OpenMCS SIP core: after "rejected" and a new registration (a new Call-ID, the same contact
         // address), the new subscription's first NOTIFY still names the old binding as terminated, rejected.
         val own = "alice@abc.invalid"
         val mine = "sip:alice@abc.invalid;transport=tls;ob"

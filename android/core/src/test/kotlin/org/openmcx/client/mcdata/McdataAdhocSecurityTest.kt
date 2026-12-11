@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -44,7 +44,7 @@ import kotlin.random.Random
 /**
  * End-to-end security of MCData ad hoc group communications (TS 24.282 §24.1, §24.2.2.1.1, §24.2.2.1.2, §24.2.7.2 and
  * §9.2.2.2.1 3A), TS 33.180 §8.4) and of one-to-one communications to a functional alias (§9.2.2.2.1 with the 300 of
- * §9.2.2.4.2 5)b)ii), §9.2.3.2.1 step 2), with two users keyed by the OpenMCX KMS (the keytool vectors).
+ * §9.2.2.4.2 5)b)ii), §9.2.3.2.1 step 2), with two users keyed by the OpenMCS KMS (the keytool vectors).
  */
 class McdataAdhocSecurityTest {
     private val security = "sip:adhoc-security@mcx.test"

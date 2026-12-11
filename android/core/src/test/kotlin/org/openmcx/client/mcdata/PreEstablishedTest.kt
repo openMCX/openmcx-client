@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The MCData pre-established session (TS 24.282 §18.3, §9.2.5; TS 24.582 §12) against a fake participating MCData
- * function that behaves as openmcx-server's src/mcdata/pre_established.cpp: it answers "passive" and keeps listening on
+ * function that behaves as openmcs-server's src/mcdata/pre_established.cpp: it answers "passive" and keeps listening on
  * the session's MSRP URI, the client connecting anew for each communication.
  */
 class PreEstablishedTest {
@@ -99,7 +99,7 @@ class PreEstablishedTest {
         var active = false
         /**
          * Active: the function connects when it handles the REFER, before its "establish-success" re-INVITE (as
-         * openmcx-server's pre_session_attach does), rather than after it.
+         * openmcs-server's pre_session_attach does), rather than after it.
          */
         var connectEarly = false
         /** Active, to an msrps session: the function connects as the TLS client of this context (RFC 4975 §14). */
@@ -279,7 +279,7 @@ class PreEstablishedTest {
         // RFC 4975 §14 with TS 24.582 §12.1, §6.1.1.2.1 2.b: this client asks for TLS: the session's offer is
         // TCP/TLS/MSRP, an msrps URI and the certificate's a=fingerprint, its listener a TLS server. The function answers
         // "active" and, for each communication, connects as the TLS client, here before its "establish-success"
-        // re-INVITE (openmcx-server pre_session_attach): the connection waits on the listener and is taken for the
+        // re-INVITE (openmcs-server pre_session_attach): the connection waits on the listener and is taken for the
         // communication; the communication's data go on it.
         val function = Function().apply { active = true; connectEarly = true; tls = org.openmcx.client.http.TestTls.context }
         val (sds, media) = services(function, org.openmcx.client.msrp.SocketMsrpAcceptor(org.openmcx.client.http.TestTls.context))
@@ -310,7 +310,7 @@ class PreEstablishedTest {
     @Test fun aCommunicationOfferedOverAnActiveSessionTakesTheFunctionsConnection() = runBlocking {
         // TS 24.282 §9.2.5.2.1.2 with TS 24.582 §12.1: the function, answered the session "active", offers bob's SDS
         // session by the re-INVITE "establish-request" with its own media "a=setup:active" (the session's SDP) and
-        // connects to the session's MSRP URI before it (openmcx-server media_deliver, pre_session_attach): this client
+        // connects to the session's MSRP URI before it (openmcs-server media_deliver, pre_session_attach): this client
         // answers "passive" and takes that connection.
         val function = Function().apply { active = true }
         val (_, media) = services(function)

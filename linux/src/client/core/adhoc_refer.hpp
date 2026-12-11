@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The SIP REFER requests of an MCPTT ad hoc group call over a pre-established session (MCPTT client side), kept apart

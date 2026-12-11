@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcvideo
@@ -99,7 +99,7 @@ data class McvideoProfile(
 
         /**
          * §9.3.2.1 item 11: each right is a boolean element of the <cp:ruleset> actions, directly or in their <anyExt>,
-         * granted when "true" (or "1"); the rights TS 24.484 has no element for are in the OpenMCX extension namespace.
+         * granted when "true" (or "1"); the rights TS 24.484 has no element for are in the OpenMCS extension namespace.
          */
         private fun rights(root: Element): Set<String> {
             val out = mutableSetOf<String>()

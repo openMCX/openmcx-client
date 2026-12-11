@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # The NAT router of an Android lab made with --nat-client (lab/androidlab.py): on the lab network and on the NAT

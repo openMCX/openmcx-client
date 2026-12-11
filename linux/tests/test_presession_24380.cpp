@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCPTT client's call setup control over a pre-established session (TS 24.380 clause 9.2.2) and of

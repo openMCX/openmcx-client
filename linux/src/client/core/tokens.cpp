@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // IdMS sign-in and token renewal of the identity management client: user authentication, refresh tokens and the
@@ -147,7 +147,7 @@ void Client::request_tokens(std::function<void(std::exception_ptr)> done) {
 //------------------------------------------------------------------------------
 // TS 24.482 clause 6.2.1: user authentication: check the identities the claims name (TS 33.180 table B.2.1.3-1)
 // against the configured MCPTT ID, and the MCData and MCVideo IDs where IdMS names them; the client ID and SIP URI
-// too where IdMS names them (the OpenMCX IdMS, an extension), then take the access token. A refresh may give no ID
+// too where IdMS names them (the OpenMCS IdMS, an extension), then take the access token. A refresh may give no ID
 // token (TS 33.180 table B.5.3-1): the identity stays the one checked at sign-in.
 void Client::take_tokens(const Json &tokens) {
   if (tokens.contains("claims")) {

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -14,7 +14,7 @@ import org.openmcx.client.mcvideo.McvideoInfo
  * End-to-end protected ad hoc group calls (TS 24.379 §17.1, §17.2.2.1.1 step 10 c) iii) and 2xx step 3, §17.2.2.1.2
  * step 7; TS 24.281 §22.2.2.1.1, §22.2.2.1.2 step 8; TS 33.180 §5.7, §7.3): the request, the keying by the
  * <preconfigured-group-id>, the senders and the GMK subscriptions; the elements in the mcptt-info and mcvideo-info
- * bodies as the OpenMCX server and the Linux client write them.
+ * bodies as the OpenMCS server and the Linux client write them.
  */
 class AdhocSecurityTest {
     private val security = "sip:adhoc-security@mcx.test"
@@ -50,7 +50,7 @@ class AdhocSecurityTest {
         assertTrue(request, "<anyExt><end-to-end-security>true</end-to-end-security></anyExt>" in request)
         assertEquals(true, McpttInfo.parse(request).endToEndSecurity)
         assertNull(McpttInfo.parse(McpttInfo(sessionType = "adhoc").encode()).endToEndSecurity)
-        // The OpenMCX server writes the anyURI as text (src/protocol/service_info.cpp).
+        // The OpenMCS server writes the anyURI as text (src/protocol/service_info.cpp).
         val answer = McpttInfo.parse("<?xml version=\"1.0\"?><mcpttinfo xmlns=\"urn:3gpp:ns:mcpttInfo:1.0\"><mcptt-Params>" +
             "<mcptt-calling-group-id type=\"Normal\"><mcpttURI>sip:adhoc-x@mcx.test</mcpttURI></mcptt-calling-group-id>" +
             "<anyExt><preconfigured-group-id>$security</preconfigured-group-id></anyExt></mcptt-Params></mcpttinfo>")

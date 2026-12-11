@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec
  * IMS AKA for SIP core access (TS 33.180 clause 6.2.1, TS 33.203, TS 24.229 clause 5.1.1.5): the HTTP Digest AKA
  * passwords and responses (RFC 3310, RFC 4169), the challenge's nonce, the security agreement (RFC 3329, TS 33.203
  * clause 7 and annex H) and the ESP keys (TS 33.203 annex I). The card runs AKA itself ([CardAka]); this code never
- * sees K or OPc. The Linux client's shared C++ core (src/security/ims_aka.cpp of openmcx-server) is the reference.
+ * sees K or OPc. The Linux client's shared C++ core (src/security/ims_aka.cpp of openmcs-server) is the reference.
  */
 enum class AkaAlgorithm(val wire: String) {
     AKAV1_MD5("AKAv1-MD5"),

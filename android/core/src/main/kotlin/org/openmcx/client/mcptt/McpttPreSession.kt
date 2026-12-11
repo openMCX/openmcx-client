@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -56,7 +56,7 @@ import java.net.InetSocketAddress
 //
 // ICE (TS 24.379 §4.9, §8.2.1 steps 1 and 9; RFC 8445), as the Linux client's pre_session_agent: this client is the
 // controlling agent (the offerer), its host candidates on the speech RTP, RTCP and floor sockets ([IceAgent], a port of
-// the OpenMCX agent the Linux client runs). The checks start on the first answer with ICE attributes (§6.1.4); the
+// the OpenMCS agent the Linux client runs). The checks start on the first answer with ICE attributes (§6.1.4); the
 // participating function's checks are answered from the start (early checks, §7.3); new credentials in the
 // participating function's offer or in an answer restart ICE (§9) with a new agent and new credentials of this client.
 // STUN on the session's sockets (RFC 7983) goes to the agent: the floor socket's through this class's reader, the

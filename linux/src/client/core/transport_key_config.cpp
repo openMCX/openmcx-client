@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The pre-provisioned TrK and InK of each MC service user from the local configuration (transport_key_config.hpp).

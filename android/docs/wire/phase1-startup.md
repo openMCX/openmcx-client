@@ -1,7 +1,7 @@
 # Wire contract, phase 1: power-on to "ready"
 
 What an on-network MCPTT and MCData client (3GPP Rel-19) sends and receives between power-on and "ready"
-against OpenMCX. "Ready" means registered, service-authorised for MCPTT and MCData, and affiliated to the
+against OpenMCS. "Ready" means registered, service-authorised for MCPTT and MCData, and affiliated to the
 provisioned groups, with the affiliation confirmed by a NOTIFY. The client is a native Android client.
 
 Sources:
@@ -9,10 +9,10 @@ Sources:
   TS 24.484 clauses are cited from the published specifications and not re-checked against a local copy; statements
   about them are marked *(verify)*.
 - Server code: the MCPTT server (`server.cpp`), the MCData server (`data_server.cpp`) and the Go common services
-  (IdMS, CMS and GMS) of openmcx-server. `src/` and `svc/` below name those directories. The file and line pointers
+  (IdMS, CMS and GMS) of openmcs-server. `src/` and `svc/` below name those directories. The file and line pointers
   were taken from an earlier layout of the server sources and may have moved; the behaviour described is what the
   servers did when the contract was written.
-- SIP core: the Kamailio configuration of openmcx-server (`docker/kamailio.cfg`, cited below as `fx-kam`), which
+- SIP core: the Kamailio configuration of openmcs-server (`docker/kamailio.cfg`, cited below as `fx-kam`), which
   reaches RFC 5626 clients over their registered flow. Kamailio registrar and auth defaults were checked in the
   Kamailio 6.1.4 source.
 - The HTTP examples in §1–§2 are real output. They were produced by running the IdMS, CMS and GMS handlers
@@ -37,11 +37,11 @@ Lab values (fixture `a1`, user alice). The same pattern applies to bob, client-c
 | GMS XCAP root | `https://http-proxy:8443/gms/xcap-root` |
 | SIP outbound proxy | `sip-core:5061`, TLS (TCP 5060 in `--debug-sip` labs) |
 | Groups (user profile) | `sip:operations@mcx.test` |
-| TLS material | `ca.crt` (RSA CA "OpenMCx local lab CA"), `client-a.crt`/`.key` (RSA, PKCS#8 PEM, CN/SAN `client-a`); **30-day validity** |
+| TLS material | `ca.crt` (RSA CA "OpenMCS local lab CA"), `client-a.crt`/`.key` (RSA, PKCS#8 PEM, CN/SAN `client-a`); **30-day validity** |
 
 ---
 
-## 0. Start-up order (what OpenMCX actually requires)
+## 0. Start-up order (what OpenMCS actually requires)
 
 ```
  1  TLS (mutual) to sip-core:5061; REGISTER -> 401 -> REGISTER+Authorization -> 200
@@ -69,7 +69,7 @@ Hard ordering constraints enforced by the servers:
   **403** (`src/server.cpp:1153-1167`, `:4190-4195`).
 - **Step 10's 200 must arrive before step 11 is sent.** The MCPTT server refuses an affiliation PUBLISH with 403
   unless an unexpired presence subscription exists (`src/server.cpp:3797-3800`). The spec only recommends this order
-  (TS 24.379 §9.2.1.1); OpenMCX makes it mandatory.
+  (TS 24.379 §9.2.1.1); OpenMCS makes it mandatory.
 - Step 12 must precede 13 and 14. Otherwise the MCData server answers 404 with warning 141, or 403
   (`src/data_server.cpp:3990-4013`).
 - MCPTT and MCData are independent after step 8 and may run in parallel. Steps 6 and 7 are needed only for the
@@ -112,14 +112,14 @@ There is no `refresh_token` grant, no `userinfo_endpoint` and no `end_session_en
 With `Accept: text/html` (sent by `IdmsClient.loginDirect`) the answer is the HTML page with the user
 authentication form (TS 37.579-1 table 5.3.2.3.2-5: inputs `user` and `password`, POST to `/userauth?request_id=…`);
 `loginDirect` fills and posts it as the Linux client does, with the cookies the page set. Without it the answer is
-JSON, used only as the fallback for the IdMS of OpenMCX 1.0.0:
+JSON, used only as the fallback for the IdMS of OpenMCS 1.0.0:
 ```
 HTTP 200  Content-Type: application/json
 {"request_id":"9Zkb5IwWC-adZAKuEFn0gGIrjzlFHvCo1rKoLHQFQ04"}
 ```
 Errors: 400 `{"error":"invalid_request"}`; 429 `temporarily_unavailable`. The `request_id` is valid for 5 min.
 
-### 1.3 Fallback login (OpenMCX 1.0.0 IdMS only): `POST /login` (`svc/idms.go:85-125`)
+### 1.3 Fallback login (OpenMCS 1.0.0 IdMS only): `POST /login` (`svc/idms.go:85-125`)
 ```
 POST /login HTTP/1.1
 Host: idms:8443
@@ -413,7 +413,7 @@ Contact: <sip:alice@3fk2x9.invalid;transport=tls;ob>;expires=3600;+sip.instance=
 ```
 Contact feature tags:
 
-| Tag | Required by | Checked by OpenMCX? |
+| Tag | Required by | Checked by OpenMCS? |
 |---|---|---|
 | `+g.3gpp.mcptt` | TS 24.379 §7.2.1 item 1 | no |
 | `+g.3gpp.icsi-ref` containing `urn:urn-7:3gpp-service.ims.icsi.mcptt` | TS 24.379 §7.2.1 item 2 | no |
@@ -459,7 +459,7 @@ These come from the SIP core configuration, `fx-kam:121,126,171-172,195,231-235`
 
 ## 4. Service authorisation (PUBLISH `poc-settings`)
 
-OpenMCX uses only the PUBLISH method (TS 24.379 §7.2.2 and TS 24.282 §7.2.2). The access token travels in the
+OpenMCS uses only the PUBLISH method (TS 24.379 §7.2.2 and TS 24.282 §7.2.2). The access token travels in the
 PUBLISH body; there is no third-party REGISTER.
 
 ### 4.1 Common headers (TS 24.379 §7.2.1A, TS 24.282 §7.2.1A)
@@ -797,7 +797,7 @@ XML (`src/protocol.cpp:50-62,80-109`, `src/mcdata.cpp:29-68`):
 | MIME | `application/simple-filter+xml` | SUBSCRIBE filter (spec; ignored by the servers) |
 | MIME | `multipart/mixed` | multi-part bodies |
 | MIME | `application/mikey` | CSK upload (protected only; not phase 1) |
-| MIME | `application/xcap-el+xml` | CMS profile response (OpenMCX) |
+| MIME | `application/xcap-el+xml` | CMS profile response (OpenMCS) |
 | MIME | `application/vnd.oma.poc.groups+xml` | GMS group document |
 | MIME | `application/vnd.3gpp.GMOP+xml` | GMS POST get-excluding-memberlist |
 | MIME | `application/x-www-form-urlencoded`, `application/json` | IdMS |
@@ -830,7 +830,7 @@ XML (`src/protocol.cpp:50-62,80-109`, `src/mcdata.cpp:29-68`):
 
 | # | Issue | Impact on the Android client |
 |---|---|---|
-| 1 | `/authorize` answers `Accept: text/html` with the user authentication form; the JSON `{request_id}` and `POST /login` remain only for the OpenMCX 1.0.0 IdMS. | The lab login (`loginDirect`) fills the form as the Linux client does and falls back to `POST /login`. The redirect URI is fixed to `http://127.0.0.1:8900/callback`, so never follow it. |
+| 1 | `/authorize` answers `Accept: text/html` with the user authentication form; the JSON `{request_id}` and `POST /login` remain only for the OpenMCS 1.0.0 IdMS. | The lab login (`loginDirect`) fills the form as the Linux client does and falls back to `POST /login`. The redirect URI is fixed to `http://127.0.0.1:8900/callback`, so never follow it. |
 | 2 | No refresh token; TTL 3600 s | Re-login every hour with stored credentials, then re-authorise both services. If this is missed, the servers de-authorise silently. |
 | 3 | The MC client ID is provisioned and bound in the token | Use `client_id` from provisioning or the token for `+sip.instance`, the tuple id, `<…-client-id>` and the `<entity id>`. A different value gives 403. |
 | 4 | Mutual TLS is required at the SIP core | The Keystore must hold the client certificate and key (RSA, PKCS#8). Lab certificates last 30 days. |

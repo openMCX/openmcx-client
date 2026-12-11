@@ -1,6 +1,6 @@
 # mcx-agent: MCData, voice and video for AI agents
 
-`mcx-agent` lets an AI agent (or a script) take part in an OpenMCX MC system as an MC user:
+`mcx-agent` lets an AI agent (or a script) take part in an OpenMCS MC system as an MC user:
 
 - **MCData**: one-to-one short data (SDS) and files, for a chat agent;
 - **voice (MCPTT)**: the talk bursts it hears in private and group calls, and speech it says in them, for a voice
@@ -12,7 +12,7 @@ It runs the Linux client `mcx-client` as its engine, like the [dispatcher](../di
 tools to agents and shells: an **MCP server** (over HTTP, or stdio) and a **CLI**; video pictures go to an HTTP
 endpoint beside MCP. The agent itself (speech to text, a model, text to speech, the camera) is yours: mcx-agent is the
 plumbing. Group SDS is outside its reach. **[API.md](API.md)** is the contract an agent builds on (version 1.2.0):
-the transports, the tools, their results and error codes. **[Agent Tutorial 2](https://github.com/openMCX/openmcx-server/blob/main/tutorials/agents/02-first-agent/README.md)** builds an MCData agent on
+the transports, the tools, their results and error codes. **[Agent Tutorial 2](https://github.com/openMCS/openmcs-server/blob/main/tutorials/agents/02-first-agent/README.md)** builds an MCData agent on
 it step by step.
 
 ```
@@ -213,7 +213,7 @@ one bot per service, each a complete agent:
 
 | Bot | Service | What it does | Transports |
 |---|---|---|---|
-| [`chat-bot.py`](examples/chat-bot.py) | MCData | Marks each message read and answers `time`, `ping` and `help` in the sender's conversation ([Agent Tutorial 2](https://github.com/openMCX/openmcx-server/blob/main/tutorials/agents/02-first-agent/README.md) builds it step by step) | MCP over HTTP |
+| [`chat-bot.py`](examples/chat-bot.py) | MCData | Marks each message read and answers `time`, `ping` and `help` in the sender's conversation ([Agent Tutorial 2](https://github.com/openMCS/openmcs-server/blob/main/tutorials/agents/02-first-agent/README.md) builds it step by step) | MCP over HTTP |
 | [`voice-bot.py`](examples/voice-bot.py) | MCPTT | Plays each talk burst back after a tone, in private calls to it and its groups' calls | CLI, MCP on stdio (`--mcp`), MCP over HTTP (`--mcp-url`, `--token-file`) |
 | [`video-bot.py`](examples/video-bot.py) | MCVideo | Shows a test card (or any ffmpeg input, `--source`) in every video call it is in | MCP over HTTP, and `POST /video` |
 
@@ -226,13 +226,13 @@ docker exec -d mcx-agent python3 /usr/local/share/mcx-agent/examples/voice-bot.p
 
 ## Tests
 
-The lab scenario `mcdata_agent_scenario` in openmcx-server runs the agent against the real servers, with the echo
+The lab scenario `mcdata_agent_scenario` in openmcs-server runs the agent against the real servers, with the echo
 bot in another client's container over MCP on HTTP (lab `mcdata-agent`, the openmcx-agent image as the client
 image):
 
 ```bash
 docker build -t openmcx-agent:<tag> --build-arg CLIENT_IMAGE=openmcx-client:<tag> agent
-cd ../openmcx-server && tools/regress.py --images <tag> --client-image openmcx-agent:<tag> --select =mcdata-agent
+cd ../openmcs-server && tools/regress.py --images <tag> --client-image openmcx-agent:<tag> --select =mcdata-agent
 ```
 
 The lab scenario `voice_video_agent_scenario` (lab `voice-video-agent`) runs a voice and video agent the same way,
@@ -240,7 +240,7 @@ with the voice bot and the camera agent in another client's container: private a
 to the bot and hear its answers, and private and group MCVideo calls of users who decode the agent's pictures:
 
 ```bash
-cd ../openmcx-server && tools/regress.py --images <tag> --client-image openmcx-agent:<tag> --select =voice-video-agent
+cd ../openmcs-server && tools/regress.py --images <tag> --client-image openmcx-agent:<tag> --select =voice-video-agent
 ```
 
 `go test` checks the tools against the committed contract (`service/testdata/tools_snapshot.json`; after a

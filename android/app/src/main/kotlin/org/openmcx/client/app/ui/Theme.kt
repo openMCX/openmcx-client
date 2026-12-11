@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.ui
@@ -25,7 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * The OpenMCX look. The brand (the logo's orange, warm ivory and ink) frames the screens; the floor and priority
+ * The OpenMCS look. The brand (the logo's orange, warm ivory and ink) frames the screens; the floor and priority
  * colours are kept apart from it and mean the same on every phone and in both themes. Each has a fill (white text
  * on it, except peril) and an `On...` text colour for use on the screen background.
  */

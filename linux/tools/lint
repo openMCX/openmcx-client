@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-# Check the code against the OpenMCX coding style (docs/CODING_STYLE.md) in the openmcx-lint
-# image: clang-tidy (C++, configured against the sibling openmcx-server checkout whose libraries the
+# Check the code against the OpenMCS coding style (docs/CODING_STYLE.md) in the openmcx-lint
+# image: clang-tidy (C++, configured against the sibling openmcs-server checkout whose libraries the
 # client links), ruff and tools/check-names.py (Python). Prints the findings and a count per check.
 #   tools/lint [--strict] [cpp|py] [--server PATH]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-strict=0; only=all; server=../../openmcx-server
+strict=0; only=all; server=../../openmcs-server
 while [ $# -gt 0 ]; do
   case "$1" in
     --strict) strict=1 ;;

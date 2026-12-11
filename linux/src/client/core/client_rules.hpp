@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Small rules of the MC client without client state, kept apart from the Client class so that
@@ -110,7 +110,7 @@ constexpr std::int64_t token_renewal_delay_s(std::int64_t left, std::int64_t lea
 //------------------------------------------------------------------------------
 // TS 33.180 clause 9.2.1.4 and annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: how long before its
 // Expiry time a CSK the server has not renewed is replaced by the client (csk_renewal_margin_s, at most a quarter of
-// the key period; OpenMCX's choice, no specification gives a value): shorter than the server's lead
+// the key period; OpenMCS's choice, no specification gives a value): shorter than the server's lead
 // (security.csk_renewal_lead_s, at most half the key period), so that the server's key download comes first. And how
 // long the client waits before it tries again when the new CSK could not be made (the KMS unreachable, for example).
 inline constexpr std::int64_t csk_renewal_margin_s = 30;
@@ -121,7 +121,7 @@ inline constexpr std::int64_t csk_renewal_retry_s = 30;
 // replaces is never used to send again, but still opens what is received: until the server answers (until_unix 0),
 // and when it answers 200 (OK) for csk_replaced_grace_s more, as what the server protected under it before it held
 // the new CSK can arrive after that answer, on the media plane (MSRP) for example, which is not ordered with the SIP
-// response. OpenMCX's choice: no specification gives a grace period (TS 33.180 clause 9.2.1.4 says to discard the
+// response. OpenMCS's choice: no specification gives a grace period (TS 33.180 clause 9.2.1.4 says to discard the
 // previous CSKs, of a key download).
 inline constexpr std::int64_t csk_replaced_grace_s = 30;
 constexpr bool replaced_csk_accepted(std::int64_t until_unix, std::int64_t now_unix) {
@@ -178,7 +178,7 @@ inline std::string percent_decode(std::string_view text) {
 }
 
 //------------------------------------------------------------------------------
-// The text of a control command with the "escaped" option (OpenMCX, not 3GPP): a command is one line, so a line break
+// The text of a control command with the "escaped" option (OpenMCS, not 3GPP): a command is one line, so a line break
 // travels as "\n" and a backslash as "\\"; "\t" is a tab, and any other backslash is kept as it is.
 inline std::string control_unescape(std::string_view text) {
   std::string out;
@@ -466,7 +466,7 @@ struct RtpReceiveWindow {
 };
 
 //------------------------------------------------------------------------------
-// Loss concealment of received speech (OpenMCX, media.reorder_ms; RFC 3550 section 6.4.1 counts a packet lost by the
+// Loss concealment of received speech (OpenMCS, media.reorder_ms; RFC 3550 section 6.4.1 counts a packet lost by the
 // gap in the sequence numbers): how many 20 ms frames were lost between the last packet decoded of an SSRC and the
 // next one, to be replaced by silence so that the speech keeps its timing. Nothing when the packets follow each
 // other, when the gap is longer than [limit] frames, or when the RTP timestamps (RFC 3550 section 5.1: the sampling

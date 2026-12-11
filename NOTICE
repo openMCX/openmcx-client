@@ -1,5 +1,5 @@
-OpenMCX clients: the Linux client (linux/), the dispatcher (dispatcher/) and the Android app (android/)
-Copyright (C) 2026 the OpenMCX authors
+OpenMCS clients: the Linux client (linux/), the dispatcher (dispatcher/) and the Android app (android/)
+Copyright (C) 2026 the OpenMCS authors
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General
 Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
@@ -8,21 +8,21 @@ later version. See LICENSE.
 Contact: contact@openmcx.com
 
 The source code of each published version, and of the APK and images built from it, is at
-https://github.com/openMCX/openmcx-client.
+https://github.com/openMCS/openmcs-client.
 
 Third-party software
 --------------------
-Linux client (linux/), built with the openmcx-server sources and their libraries (see openmcx-server NOTICE):
+Linux client (linux/), built with the openmcs-server sources and their libraries (see openmcs-server NOTICE):
 
   reSIProcate 1.14.0       Vovida Software License 1.0 (BSD-style)   https://github.com/resiprocate/resiprocate
-                           from OpenMCX's fork https://github.com/openMCX/resiprocate (tag openmcx-1.14.0-1, with
-                           OpenMCX's patch); its bundled resolver (rutil/dns/ares) is under the MIT-style c-ares
+                           from OpenMCS's fork https://github.com/openMCS/resiprocate (tag openmcx-1.14.0-1, with
+                           OpenMCS's patch); its bundled resolver (rutil/dns/ares) is under the MIT-style c-ares
                            licence. Licence text in images as resiprocate-LICENSE.md
   hostap MILENAGE (hostap_2_11 src/crypto/milenage.c, the IMS AKA ISIM)
                            BSD-3-Clause             https://w1.fi/hostap/
                            Copyright (c) 2006-2007 Jouni Malinen; licence text in images as hostap-README
   libsrtp 2.8.1            BSD-3-Clause             https://github.com/cisco/libsrtp
-                           with OpenMCX's patch in openmcx-server dependencies/libsrtp (the first SRTCP index is zero)
+                           with OpenMCS's patch in openmcs-server dependencies/libsrtp (the first SRTCP index is zero)
   OpenH264                 BSD-2-Clause             https://github.com/cisco/openh264
   opencore-amr, vo-amrwbenc  Apache-2.0             https://sourceforge.net/projects/opencore-amr/
   nlohmann/json, libxml2   MIT                      https://github.com/nlohmann/json, https://gitlab.gnome.org/GNOME/libxml2

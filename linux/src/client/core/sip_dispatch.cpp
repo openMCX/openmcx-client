@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Incoming SIP requests: refuse XML that failed protection checks, take CSK key downloads, open MCData signalling
@@ -23,7 +23,7 @@ namespace mcx {
 // ... and use the new CSK for uplink signaling") and the answer is 200 (OK) (TS 33.180 clause 5.8.2 step 2). The
 // CSK replaced is never used to send again, but still opens received XML while it may be used (annex E.6.10), until
 // the next service authorisation answer or key download (csk_replaced_): the server's requests protected under it
-// before it held the new CSK can arrive after the key download, as when its renewal crosses this client's own (OpenMCX
+// before it held the new CSK can arrive after the key download, as when its renewal crosses this client's own (OpenMCS
 // choice, the clauses give no grace period).
 // Spec defect (reported): step 1 e) says to decrypt "using the participating MCPTT function's (KMS provisioned) UID
 // key"; the key is encrypted to the MC user (TS 33.180 clause 5.8.1), so this client's own key is used. Not done: the

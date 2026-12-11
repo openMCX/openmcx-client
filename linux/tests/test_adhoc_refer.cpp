@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of src/client/core/adhoc_refer.hpp: the SIP REFER requests of an MCPTT ad hoc group call over a

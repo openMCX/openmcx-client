@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The client's floor control SRTCP under the shared core (openmcx-server include/mcx/protected_call.hpp), as the
+// The client's floor control SRTCP under the shared core (openmcs-server include/mcx/protected_call.hpp), as the
 // client uses it:
 // - a CSK key download during a call (TS 33.180 clause 5.8, src/client/core/sip_dispatch.cpp): the call's streams
 //   (client_rules::call_floor_ssrcs) continue their SRTCP index under the new CSK, in both directions, and are
@@ -11,7 +11,7 @@
 // - the server's SSRC for this client's floor control messages (check_remote, mcvideo_media; TS 24.380 clause
 //   4.3.3.1): refused when it is this client's own or one used under the CSK for another stream (RFC 7714 section
 //   8.4, RFC 3711 section 9.1), kept for the call going on, accepted when unused.
-// Skipped (exit 77) without OpenMCX's libsrtp patch (openmcx-server dependencies/libsrtp): the indices checked start
+// Skipped (exit 77) without OpenMCS's libsrtp patch (openmcs-server dependencies/libsrtp): the indices checked start
 // at 0.
 //
 // Specifications: TS 33.180 V19.4.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19); RFC 3711, RFC 7714.
@@ -122,7 +122,7 @@ void test_server_ssrc() {
 
 int main() {
 #ifndef SRTP_OPENMCX_SRTCP_INDEX_ZERO
-  std::puts("skipped: libsrtp without OpenMCX's patch (openmcx-server dependencies/libsrtp)");
+  std::puts("skipped: libsrtp without OpenMCS's patch (openmcs-server dependencies/libsrtp)");
   return 77;
 #else
   try {

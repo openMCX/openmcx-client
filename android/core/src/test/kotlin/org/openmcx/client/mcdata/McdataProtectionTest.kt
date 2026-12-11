@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -31,7 +31,7 @@ import kotlin.random.Random
 
 /**
  * MCData payload protection (TS 24.282 clause 6.6.3, TS 33.180 clauses 8.3 to 8.5) between two clients keyed by the
- * OpenMCX KMS (the keytool vectors): one-to-one SDS under a PCK whose I_MESSAGE travels with the first message, group
+ * OpenMCS KMS (the keytool vectors): one-to-one SDS under a PCK whose I_MESSAGE travels with the first message, group
  * SDS under the GMK, files as a series of Protected Payload messages, and payload authentication (ECCSI).
  */
 class McdataProtectionTest {

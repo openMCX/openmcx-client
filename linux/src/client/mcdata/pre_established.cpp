@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCData client's pre-established session (TS 24.282 clause 18.3): establishment by an INVITE to the

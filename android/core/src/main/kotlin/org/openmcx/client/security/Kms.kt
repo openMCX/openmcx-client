@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -220,7 +220,7 @@ object KmsDocuments {
         if (keys.periodNumber != kms.periodNumber(nowNtp)) throw KeyError("identity key period mismatch")
         // TS 33.180 annex F.2.1.1 does not say which UID form enters ECCSI and SAKKE (spec defect, reported, see
         // UidForm): with detection the 32 octets first (the ETSI test suite's reading, as the Linux client), then the
-        // base64 text (OpenMCX's form). The RFC 6507 5.1.2 and RFC 6508 6.1.2 checks are made in either case; a key set
+        // base64 text (OpenMCS's form). The RFC 6507 5.1.2 and RFC 6508 6.1.2 checks are made in either case; a key set
         // valid in neither form is refused.
         fun valid(id: ByteArray) = Eccsi(kms.kpak).validate(id, keys.ssk, keys.pvt) && Sakke(kms.z).validate(id, keys.rsk)
         if (detectUidForm && valid(Mikey.uidDigest(user, kms, nowNtp)))

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.sip
@@ -146,7 +146,7 @@ class DigestRegistrationTest {
         assertEquals(403, response.status)
     }
 
-    /** A registrar that offers no qop (OpenMCX 1.0.0: MD5 without qop) gives no response digest to compare. */
+    /** A registrar that offers no qop (OpenMCS 1.0.0: MD5 without qop) gives no response digest to compare. */
     @Test fun aChallengeWithoutQopIsAnsweredAsBefore() {
         val (registrar, response) = register(listOf("Digest realm=\"mcx.test\", nonce=\"old-nonce\", algorithm=MD5")) { request -> reply(request, 200, "OK") }
         assertEquals(200, response.status)

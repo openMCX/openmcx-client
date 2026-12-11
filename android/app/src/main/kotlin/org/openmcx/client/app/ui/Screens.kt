@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.ui
@@ -345,7 +345,7 @@ private fun StatusBar(state: UiState, openSettings: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Logo()
-            Text(state.user.ifEmpty { "OpenMCX" }, color = Mcx.Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+            Text(state.user.ifEmpty { "OpenMCS" }, color = Mcx.Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
             // Settings, left of the login status.
             IconButton(onClick = openSettings, modifier = Modifier.size(36.dp).testTag(Tags.SETTINGS).semantics { contentDescription = "Settings" }) {
                 GearIcon(Mcx.Ink, 22.dp)
@@ -477,8 +477,8 @@ private fun SettingsScreen(state: UiState, actions: UiActions, close: () -> Unit
             Section("Location")
             Text(state.locationSharing ?: "Your location is not being reported: no MC service has asked for it.",
                 style = MaterialTheme.typography.bodySmall, color = Mcx.Muted)
-            Section("About OpenMCX")
-            Text("The OpenMCX project is the first open-source implementation of 3GPP Release ${org.openmcx.client.RELEASE} Mission Critical Services.")
+            Section("About OpenMCS")
+            Text("The OpenMCS project is the first open-source implementation of 3GPP Release ${org.openmcx.client.RELEASE} Mission Critical Services.")
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
             TextButton(onClick = { runCatching { uri.openUri("https://openmcx.com") } }, contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.testTag(Tags.ABOUT_LINK)) { Text("Visit openmcx.com for more information") }

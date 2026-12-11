@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The gate of required XML protection (src/client/core/xml_gate.hpp): a message falls under it by the requirement

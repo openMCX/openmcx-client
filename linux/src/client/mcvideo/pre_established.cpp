@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCVideo client's pre-established session and the calls over it (decision D3 of the TS 24.281 step 6): the

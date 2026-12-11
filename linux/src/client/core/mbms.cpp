@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The client's MBMS usage procedures for MCPTT (TS 24.379 clause 14.3) and MCVideo (TS 24.281 clause 16.2): the

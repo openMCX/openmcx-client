@@ -1,10 +1,10 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Agents next to an MC system: mcx-agent (the plumbing, with mcx-client as its engine) and three third-party agents,
 # each in a container of its own that reaches it over MCP on HTTP: the chat bot (MCData), the voice bot (MCPTT) and
-# the video bot (MCVideo). With the profile "ui", also the OpenMCX client page (the dispatcher service at /client/)
+# the video bot (MCVideo). With the profile "ui", also the OpenMCS client page (the dispatcher service at /client/)
 # as a user who chats, talks and watches.
 # See README.md in this directory.
 #
@@ -31,7 +31,7 @@ services:
     networks: [mc, agents]
     restart: unless-stopped
 
-  # The third-party agents: nothing of OpenMCX inside, only the MCP endpoint and the token, and the agents network
+  # The third-party agents: nothing of OpenMCS inside, only the MCP endpoint and the token, and the agents network
   # only: no route to the MC system. All three share the agent's MC identity, each on its own service.
   chat-bot:                                    # MCData: answers time, ping and help
     image: python:3.12-alpine

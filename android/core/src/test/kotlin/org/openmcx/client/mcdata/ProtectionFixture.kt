@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -20,7 +20,7 @@ import org.openmcx.client.security.WireProfile
 import java.util.Base64
 import kotlin.random.Random
 
-/** Two users keyed by the OpenMCX KMS (the keytool vectors), with real MIKEY-SAKKE, for tests of protected communications. */
+/** Two users keyed by the OpenMCS KMS (the keytool vectors), with real MIKEY-SAKKE, for tests of protected communications. */
 internal class ProtectionFixture(private val adhocGroups: List<String> = emptyList()) {
     private val v = Json.parseToJsonElement(javaClass.getResource("/keytool-vectors.json")!!.readText()).jsonObject
     private fun s(k: String) = v[k]!!.jsonPrimitive.content

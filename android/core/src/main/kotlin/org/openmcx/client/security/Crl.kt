@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -29,7 +29,7 @@ import org.openmcx.client.http.Endpoints
  *
  * Every certificate of a verified chain that names http distribution points is checked against the CRL of its issuer
  * from the first of them that gives one; a certificate that names none is not checked (the C++ programs do the same,
- * mcx/crl.hpp in openmcx-server). The limits are OpenMCX's choices, as in the C++ programs: a fetch is given 5 s, a
+ * mcx/crl.hpp in openmcs-server). The limits are OpenMCS's choices, as in the C++ programs: a fetch is given 5 s, a
  * CRL at most 1 MiB, the cache 32 distribution points (least recently used evicted); a CRL is used until its
  * nextUpdate but fetched again after an hour, and a failed refetch keeps the cached CRL while it is valid; after a
  * failed fetch the distribution point is not asked again for 30 s.

@@ -1,12 +1,12 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.ice
 
 // The ICE attributes of the SDP of an MCPTT pre-established session (RFC 8839, TS 24.379 §8.2.1 step 9): the
 // credentials at session level, the "a=candidate" lines of the speech ("audio": RTP and RTCP) and media plane control
-// ("application") sections, "a=ice-lite" and "a=ice-options". As the OpenMCX server's src/protocol/ice_sdp.cpp: one
+// ("application") sections, "a=ice-lite" and "a=ice-options". As the OpenMCS server's src/protocol/ice_sdp.cpp: one
 // set of credentials for the whole SDP.
 //
 // Specifications: RFC 8839, RFC 8445, TS 24.379 V19.7.0 (Rel-19).

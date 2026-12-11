@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Scenarios S80 onwards: the MCData procedures of parity phase 4b (IP connectivity, enhanced status, the message
@@ -18,7 +18,7 @@ from androidlab import meta
 A, B, C = "client-a", "client-b", "client-c"
 MCDATA = {A: "sip:alice.mcdata@mcx.test", B: "sip:bob.mcdata@mcx.test", C: "sip:client-c.mcdata@mcx.test"}
 GROUP = "sip:operations@mcx.test"
-# The fixture's IP connectivity addresses (openmcx-server tools/provision.py, mcdata.ipconn.address).
+# The fixture's IP connectivity addresses (openmcs-server tools/provision.py, mcdata.ipconn.address).
 IPCONN = {A: "10.77.0.1", B: "10.77.0.2", C: "10.77.0.3"}
 
 
@@ -220,7 +220,7 @@ def s84_adhoc_and_alias_media(lab) -> None:
     m = inbox(lab, C, text)
     lab.check("the alias in an ad hoc list reaches client-c, told the alias called", m["called_alias"] == PATROL and m["plane"] == "media", got=m)
     # TS 24.282 §9.2.3.4.4 step 6a1: the server redirects a one-to-one media-plane SDS to an alias with 300, naming
-    # the user who activated it; alice's app invites client-c, the alias called (fixed on openmcx-server branch
+    # the user who activated it; alice's app invites client-c, the alias called (fixed on openmcs-server branch
     # android-server-faults: it was refused 403 warning 229, the alias taken for a user).
     text = f"one-to-one to the alias {stamp} " + "z" * 1100
     r = lab.cmd(A, "sds-media", f"fa={PATROL}", text, ok=False, timeout=60)
@@ -229,7 +229,7 @@ def s84_adhoc_and_alias_media(lab) -> None:
               one["state"] == "delivered" and one.get("peer") == MCDATA[C] and one.get("called_alias") == PATROL,
               reply=r, communication={k: one.get(k) for k in ("state", "status", "warning", "peer", "called_alias")})
     m = inbox(lab, C, text)
-    # After the 300 the server passes alice's <called-functional-alias-URI> on in client-c's INVITE (openmcx-server
+    # After the 300 the server passes alice's <called-functional-alias-URI> on in client-c's INVITE (openmcs-server
     # branch android-server-faults).
     lab.check("client-c receives it over the media plane, from alice, told the alias called",
               m["plane"] == "media" and m["sender"] == MCDATA[A] and m.get("called_alias") == PATROL,
@@ -307,7 +307,7 @@ def s100_adhoc_over_session(lab) -> None:
 def s101_adhoc_rejoin(lab) -> None:
     """TS 24.282 clauses 24.2.4 and 24.2.5: alice leaves her ad hoc group SDS session and rejoins it, on demand (an
     INVITE to the MCData session identity, clause 24.2.5.1.1), then within her pre-established session (a REFER to it,
-    clause 24.2.5.2.1). The OpenMCX server takes a rejoin as a communication anew on the same ad hoc group."""
+    clause 24.2.5.2.1). The OpenMCS server takes a rejoin as a communication anew on the same ad hoc group."""
     stamp = time.strftime("%H%M%S")
     for pre in (False, True):
         how = "within the pre-established session" if pre else "on demand"

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -169,7 +169,7 @@ data class McpttInfo(
 
         /**
          * TS 24.379 annex F.1.2: the private call service elements of <anyExt> after <request-type>, in schema order
-         * (as the OpenMCX servers write them), with those of the remote change of a selected group (§10.1.4);
+         * (as the OpenMCS servers write them), with those of the remote change of a selected group (§10.1.4);
          * <forwarding-sequence-number> is [forwardingSequenceNumber].
          */
         val SERVICE_ELEMENTS = listOf("response-type", "urgency-ind", "time-of-request", "selected-group-change-outcome",

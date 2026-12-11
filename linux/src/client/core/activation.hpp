@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCX, not 3GPP):
+// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCS, not 3GPP):
 // the declarations of activation.cpp.
 //
 // Specifications: TS 24.482 V19.1.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19).

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo service settings and affiliation: the poc-settings of this client (TS 24.281 clauses 7.2.2 6) and 7.2.3 4))

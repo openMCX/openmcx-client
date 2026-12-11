@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // A GMK re-key in the middle of a protected group call, as the client meets it (TS 33.180 clause 5.7.2: the GMS

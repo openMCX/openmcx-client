@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -1561,7 +1561,7 @@ class PrivateServicesTest {
 
     /**
      * §11.1.8.2.3 3) d): the re-INVITE to the target already in a call answered without <replaces-header-value> (here
-     * the OpenMCX server's 488, which answers in-call re-INVITEs itself): the failure is indicated and the rest skipped;
+     * the OpenMCS server's 488, which answers in-call re-INVITEs itself): the failure is indicated and the rest skipped;
      * the call put on hold in 1) is resumed, and the announced transfer in progress before stays as it was.
      */
     @Test

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCPTT client's pre-established session: establishment (TS 24.379 clause 8.2.1), modification by the user

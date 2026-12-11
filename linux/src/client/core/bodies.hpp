@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The XML MIME bodies the Linux client builds itself rather than through the shared protocol library (openmcx-server
+// The XML MIME bodies the Linux client builds itself rather than through the shared protocol library (openmcs-server
 // include/mcx/protocol.hpp), and the XML protection it applies, kept apart from the Client class so that
 // tests/test_xml_schemas.cpp can validate them against their schemas (TS 24.379 annex F and the IETF schemas it builds
 // on): the affiliation command (affiliation_command_xml, TS 24.379 annex F.4), the simple-filter restricting presence

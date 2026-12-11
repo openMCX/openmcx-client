@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The client's subscription to its own registration state, the reg event package (RFC 3680, RFC 6665; TS 24.229

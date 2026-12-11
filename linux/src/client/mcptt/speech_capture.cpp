@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// Received talk bursts for an agent (OpenMCX, not 3GPP; media.speech_dir, off unless configured): the speech of each
+// Received talk bursts for an agent (OpenMCS, not 3GPP; media.speech_dir, off unless configured): the speech of each
 // talk burst received in an MCPTT call (TS 24.380 clause 6.2.4.3.4) is kept, decoded to 16 kHz 16-bit mono PCM, and
 // written as one WAV file once the burst ends, with a speech_received event that names the file and the talker. A
 // burst ends when the floor passes to another user or goes idle (the received SSRC changes or is cleared, also by

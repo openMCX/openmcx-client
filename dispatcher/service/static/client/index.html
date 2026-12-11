@@ -1,17 +1,17 @@
 <!doctype html>
-<!-- OpenMCX Licence Information : AGPL-3.0-or-later -->
+<!-- OpenMCS Licence Information : AGPL-3.0-or-later -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenMCX Client</title>
+  <title>OpenMCS Client</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="client.css">
 </head>
 <body>
 <header class="strip">
   <div class="logo" aria-hidden="true"><span>open</span><b>MCX</b></div>
-  <div id="user">OpenMCX</div>
+  <div id="user">OpenMCS</div>
   <button id="open-settings" class="icon-button" aria-label="Settings" hidden>
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
       <circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/>
@@ -28,7 +28,7 @@
 <section id="signin" class="gate" hidden>
   <div class="card">
     <h2>Sign in</h2>
-    <p class="hint">Sign in to the MC system with your OpenMCX account.</p>
+    <p class="hint">Sign in to the MC system with your OpenMCS account.</p>
     <p id="signin-reason" class="error"></p>
     <p id="signin-error" class="error" role="alert"></p>
     <form id="idms-login" method="get" action="/api/login/browser" hidden>
@@ -247,8 +247,8 @@
       <div class="section">Session</div>
       <div class="row"><div class="grow hint">Sign out of the MC system on this computer.</div><button id="signout" class="btn stop">Sign out</button></div>
     </div>
-    <div class="section">About OpenMCX</div>
-    <p class="hint">The OpenMCX project implements 3GPP Release 19 Mission Critical Services. This page runs the Linux client
+    <div class="section">About OpenMCS</div>
+    <p class="hint">The OpenMCS project implements 3GPP Release 19 Mission Critical Services. This page runs the Linux client
       <code>mcx-client</code> as its engine.</p>
   </div>
 </section>

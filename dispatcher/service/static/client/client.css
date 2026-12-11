@@ -1,8 +1,8 @@
 /*
- * OpenMCX Licence Information : AGPL-3.0-or-later
+ * OpenMCS Licence Information : AGPL-3.0-or-later
  */
 
-/* The OpenMCX client in the browser, drawn as the Android app (android/app/.../ui/Theme.kt): the brand (the logo's
+/* The OpenMCS client in the browser, drawn as the Android app (android/app/.../ui/Theme.kt): the brand (the logo's
  * orange, warm ivory and ink) frames the screens; the floor and priority colours mean the same in both themes. */
 :root {
   color-scheme: light;

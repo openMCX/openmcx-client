@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcvideo
@@ -69,7 +69,7 @@ data class ConferenceInfo(val group: String, val version: Long, val full: Boolea
             val users = root.child("users")?.children("user").orEmpty().map { user ->
                 val status = user.child("endpoint")?.child("status")?.text() ?: user.child("status")?.text() ?: "connected"
                 val removed = user.getAttribute("state") == "deleted"
-                // The OpenMCX servers put <functional-alias> in the <endpoint> (TS 24.379 §10.1.3.6.1 "child element of
+                // The OpenMCS servers put <functional-alias> in the <endpoint> (TS 24.379 §10.1.3.6.1 "child element of
                 // endpoint element"); one in the <user> is read too. Any namespace prefix: the local name is the key.
                 val alias = (user.child("endpoint")?.let { aliasOf(it) } ?: aliasOf(user))?.takeIf { it.isNotEmpty() }
                 ConferenceUser(user.getAttribute("entity"), if (removed) "disconnected" else status, removed, alias)

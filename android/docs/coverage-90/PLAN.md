@@ -1,6 +1,6 @@
 # Plan: the coverage-90 Linux client changes in the Android client
 
-Branch `conformance-90-android` in openmcx-client and openmcx-server, both from the merged local main (client f6324d6,
+Branch `conformance-90-android` in openmcs-client and openmcs-server, both from the merged local main (client f6324d6,
 server 1f85ae6). Source: client commits 3ae6824, 58ef180, c175bd3, fcb6aba, and the libmcx parts of server commits
 96a4c96, 028010e, a834e73, 7b294d1. Baseline: 757 core unit tests, all passing.
 

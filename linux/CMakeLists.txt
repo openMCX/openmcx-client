@@ -5,12 +5,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # The client links the protocol libraries of the server repository (mcx_sip,
-# mcx_core, mcx_keying), built here from an openmcx-server checkout (the sibling repository by default).
-set(OPENMCX_SERVER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../openmcx-server" CACHE PATH "openmcx-server checkout")
+# mcx_core, mcx_keying), built here from an openmcs-server checkout (the sibling repository by default).
+set(OPENMCX_SERVER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../openmcs-server" CACHE PATH "openmcs-server checkout")
 if(NOT EXISTS "${OPENMCX_SERVER_DIR}/src/sip/sip_engine.cpp")
-    message(FATAL_ERROR "No openmcx-server checkout at ${OPENMCX_SERVER_DIR}; pass -DOPENMCX_SERVER_DIR=<path>")
+    message(FATAL_ERROR "No openmcs-server checkout at ${OPENMCX_SERVER_DIR}; pass -DOPENMCX_SERVER_DIR=<path>")
 endif()
-set(BUILD_TESTING OFF CACHE BOOL "Build the openmcx-server unit tests" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "Build the openmcs-server unit tests" FORCE)
 add_subdirectory("${OPENMCX_SERVER_DIR}" openmcx-server EXCLUDE_FROM_ALL)
 
 # The MC client: one program for all three services (a UE runs MCPTT, MCVideo and MCData), one class declared in
@@ -84,7 +84,7 @@ target_compile_options(mcx-client PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(mcx-client PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
 target_link_libraries(mcx-client PRIVATE mcx_sip)
 
-# Unit tests of the client's stateless rules (src/client/core/client_rules.hpp); the lab scenarios of openmcx-server cover
+# Unit tests of the client's stateless rules (src/client/core/client_rules.hpp); the lab scenarios of openmcs-server cover
 # the client's behaviour.
 enable_testing()
 add_executable(test_client_rules tests/test_client_rules.cpp)
@@ -100,7 +100,7 @@ target_compile_options(test_handoff PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_handoff PRIVATE Threads::Threads)
 add_test(NAME handoff COMMAND test_handoff)
 
-# The client's floor control SRTCP under openmcx-server's ProtectedCall: re-key in a call, the server's SSRC.
+# The client's floor control SRTCP under openmcs-server's ProtectedCall: re-key in a call, the server's SSRC.
 add_executable(test_floor_ssrc tests/test_floor_ssrc.cpp)
 target_include_directories(test_floor_ssrc PRIVATE src/client/core)
 target_compile_options(test_floor_ssrc PRIVATE -Wall -Wextra -Wpedantic)
@@ -109,7 +109,7 @@ add_test(NAME floor_ssrc COMMAND test_floor_ssrc)
 set_tests_properties(floor_ssrc PROPERTIES SKIP_RETURN_CODE 77)
 
 # Group media SRTP across a GMK re-key in a call (TS 33.180 clauses 5.7.1 and 7.4.2): received packets opened under
-# the GMK their MKI names, under openmcx-server's ProtectedCall.
+# the GMK their MKI names, under openmcs-server's ProtectedCall.
 add_executable(test_group_rekey tests/test_group_rekey.cpp)
 target_compile_options(test_group_rekey PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_group_rekey PRIVATE mcx_core)
@@ -154,7 +154,7 @@ add_test(NAME internal_states COMMAND test_internal_states)
 
 # Unit tests that drive the Client itself (its TS 24.379 states, stored data and timers; docs/STEP4_UNIT_TESTS.md):
 # the client's own sources, compiled unchanged into a library, linked with the recording SIP engine stand-in of
-# tests/fake_sip_engine.cpp in place of openmcx-server's SipEngine (and with the parts of mcx_sip the client uses
+# tests/fake_sip_engine.cpp in place of openmcs-server's SipEngine (and with the parts of mcx_sip the client uses
 # that are not the engine).
 get_target_property(MCX_CLIENT_SOURCES mcx-client SOURCES)
 list(REMOVE_ITEM MCX_CLIENT_SOURCES src/client/core/main.cpp)
@@ -240,7 +240,7 @@ target_link_libraries(test_mcdata_states PRIVATE mcx_client_under_test mcx_sip_w
     mcx_client_under_test Threads::Threads)
 add_test(NAME mcdata_states COMMAND test_mcdata_states)
 # TS 24.581 clause 9: the MCVideo transmission control messages the client sends, encoded octet by octet, the ones it
-# receives decoded field by field, and the receiver rules of clause 9.1.4 (the codec of openmcx-server
+# receives decoded field by field, and the receiver rules of clause 9.1.4 (the codec of openmcs-server
 # src/media/transmission.cpp).
 add_executable(test_mcvideo_tc_codec tests/test_mcvideo_tc_codec.cpp)
 target_compile_options(test_mcvideo_tc_codec PRIVATE -Wall -Wextra -Wpedantic)
@@ -249,7 +249,7 @@ add_test(NAME mcvideo_tc_codec COMMAND test_mcvideo_tc_codec)
 # TS 24.282 clause 15: the MCData signalling and payload messages the client sends, encoded octet by octet against the
 # tables of clause 15.1 and the IE codings of clause 15.2, the ones it receives decoded field by field, and the receiver
 # rules (unknown IEs skipped, TS 24.379 annex I.2.2.7 and I.2.2.8; reserved values, clause 15.2.1; the codec of
-# openmcx-server src/protocol/mcdata.cpp).
+# openmcs-server src/protocol/mcdata.cpp).
 add_executable(test_mcdata_codec tests/test_mcdata_codec.cpp)
 target_include_directories(test_mcdata_codec PRIVATE src/client/core)
 target_compile_options(test_mcdata_codec PRIVATE -Wall -Wextra -Wpedantic)

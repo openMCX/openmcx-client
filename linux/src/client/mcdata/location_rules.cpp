@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData location rules: location based functional alias status change (TS 24.282 clause 22.2.1.4) and rules based

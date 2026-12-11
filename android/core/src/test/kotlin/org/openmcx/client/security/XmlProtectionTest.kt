@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -261,7 +261,7 @@ class XmlProtectionTest {
         assertThrows(KeyError::class.java) {
             XmlProtection.verify(signatureDocument(signedInfoOf(c14n10, "", reference), c14n10).replaceFirst(c14n10, "http://example.org/c14n"), bodies, key)
         }
-        // OpenMCX signs with Exclusive XML Canonicalization 1.0 without comments.
+        // OpenMCS signs with Exclusive XML Canonicalization 1.0 without comments.
         val own = XmlProtection.sign(bodies, key, signedDoc)
         assertTrue(own.contains("<ds:CanonicalizationMethod Algorithm=\"$exclusive\"/>"))
         XmlProtection.verify(own, bodies, key)

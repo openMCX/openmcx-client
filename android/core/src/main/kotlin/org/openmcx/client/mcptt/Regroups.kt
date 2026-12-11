@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -39,7 +39,7 @@ data class Regroup(val action: String, val uri: String, val preconfigured: Strin
         }
     }
 
-    /** A temporary group formed by the GMS (TS 24.481 §6.3.14), which the OpenMCX servers notify as its own preconfigured group. */
+    /** A temporary group formed by the GMS (TS 24.481 §6.3.14), which the OpenMCS servers notify as its own preconfigured group. */
     val temporary: Boolean get() = preconfigured == uri
 
     /** Annex F.7.2, the elements in schema order; a removal may leave out the preconfigured group (§16.2.1.2 step 9). */
@@ -94,7 +94,7 @@ data class Regroup(val action: String, val uri: String, val preconfigured: Strin
 /**
  * TS 24.481 §6.3.14.2 with §7.3.4.3: the GMOP group regroup creation request of a temporary group: its group document
  * (`application/vnd.3gpp.GMOP+xml`) lists the constituent groups in <on-network-temporary>; [chat] a chat temporary
- * group, in the OpenMCX configuration extension (the GMS's type of the group, as the Linux client sends it).
+ * group, in the OpenMCS configuration extension (the GMS's type of the group, as the Linux client sends it).
  */
 object TemporaryGroups {
     const val GMOP_TYPE = "application/vnd.3gpp.GMOP+xml"
@@ -142,7 +142,7 @@ data class RegroupsState(
  *  - the notices of the server (§16.2.1.3, §16.2.1.4, §16.3.1.3): the regroup is stored or forgotten; the user is
  *    considered affiliated with it (§16.2.2.4 step 3 h)) and calls it at once with its preconfigured group's
  *    configuration (§16.1);
- *  - the formation and tear down of a temporary group by the GMS, which the OpenMCX servers then notify as a regroup.
+ *  - the formation and tear down of a temporary group by the GMS, which the OpenMCS servers then notify as a regroup.
  */
 class Regroups(private val client: McxClient) {
     private val config = client.config.mcptt!!

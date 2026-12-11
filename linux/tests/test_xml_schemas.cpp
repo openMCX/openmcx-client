@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Every XML MIME body the Linux MCPTT and MCVideo client builds, validated against its XML schema: TS 24.379 annex F (F.1
@@ -20,7 +20,7 @@
 // processContents="lax"> wildcard lets in (the <anyExt> of annex F) is validated whenever its namespace is known;
 // schemaLocation URLs map to the vendored files and nothing is fetched.
 //
-// Each body is built as the client builds it (the protocol library functions of openmcx-server the client calls and
+// Each body is built as the client builds it (the protocol library functions of openmcs-server the client calls and
 // src/client/core/bodies.hpp, with the values of the client procedure named), validated in clear and, for the bodies
 // the client encrypts (TS 24.379 clause 4.8), encrypted under a CSK with the client's own profile (TS 33.180 clause
 // 9.3.4); the signed body (TS 24.379 clause 6.6.3) of the bodies is validated as well. Only the errors the core itself

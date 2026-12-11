@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.documents
@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DocumentsTest {
-    /** A TS 24.484 user profile as the OpenMCX CMS serves it (Go's encoding/xml namespace style). */
+    /** A TS 24.484 user profile as the OpenMCS CMS serves it (Go's encoding/xml namespace style). */
     private val profile = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
         "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"sip:alice.mcptt@mcx.test\" user-profile-index=\"1\">" +
         "<Status>true</Status><ProfileName>mcptt-user-profile-1.xml</ProfileName>" +

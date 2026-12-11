@@ -7,7 +7,7 @@ The template for running agents on `mcx-agent`: copy this directory, replace the
 MC system ◀────────────▶ mcx-agent ◀── MCP over HTTP, bearer token ──┬─▶ chat-bot  (MCData)
     ▲                    (mcx-client inside)                         ├─▶ voice-bot (MCPTT)
     │                                                                └─▶ video-bot (MCVideo)
-    └──── client (profile "ui"): the OpenMCX client page, a user who chats, talks and watches
+    └──── client (profile "ui"): the OpenMCS client page, a user who chats, talks and watches
 ```
 
 | Service | Image | What it is |
@@ -18,13 +18,13 @@ MC system ◀────────────▶ mcx-agent ◀── MCP ove
 | `video-bot` | `python:3.12-alpine` | [`../video-bot.py`](../video-bot.py): shows a test card in each MCVideo call it is in, as a drone or a robot would show its camera |
 | `client` (profile `ui`) | `openmcx-dispatcher` | The [client page](../../../dispatcher/README.md#the-client-page-client) at `http://127.0.0.1:8080/client/`, with the agent first in its chat |
 
-The bots have nothing of OpenMCX inside and no route to the MC system: they reach only `mcx-agent`, over MCP on HTTP
+The bots have nothing of OpenMCS inside and no route to the MC system: they reach only `mcx-agent`, over MCP on HTTP
 (the voice and video bots with [`../mcxagent.py`](../mcxagent.py), mounted beside them). The agent makes no calls:
 users call it, and it joins its groups' calls.
 
 ## Set up
 
-1. **Images**, from the root of openmcx-client (with openmcx-server beside it):
+1. **Images**, from the root of openmcs-client (with openmcs-server beside it):
 
    ```bash
    linux/tools/build-image -t openmcx-client:0.1

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Group management client (TS 24.481 clauses 6.3.2 to 6.3.15) and configuration management client

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Private call services of the MCPTT client: call-back, remotely initiated private and group calls, private call
@@ -709,7 +709,7 @@ void Client::private_service_command(const std::string &cmd) {
     else {
       // TS 24.379 clause 11.1.5.2.1 a) iii): <time-of-request> in the form of clause F.1.3 19) f) i),
       // "YYYY-MM-DDThh:mm:ss", which has no time zone designator. The time is UTC; F.1.3 does not say which time
-      // scale the form uses (openmcx-server docs/3GPP_CORRECTION_CANDIDATES.md P34).
+      // scale the form uses (openmcs-server docs/3GPP_CORRECTION_CANDIDATES.md P34).
       auto time_of_request = utc_timestamp();
       if (time_of_request.ends_with('Z')) time_of_request.pop_back();
       info.service = {{"request-type", "private-call-call-back-request"},

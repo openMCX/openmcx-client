@@ -5,7 +5,7 @@ The faults come from the real-server run `mcptt-real-fixcli-20261201` (suite wor
 fix-cb39eb5) and from the suite's bench note on P.4.10 after P.4.8 (suite commit 8a448d5). The fixes follow TS 24.379
 V19.7.0.
 
-Tests: ctest in openmcx-dev:0.5 against openmcx-server main 5f50cfa, 12 of 12 pass. Negative control: with the two source
+Tests: ctest in openmcx-dev:0.5 against openmcs-server main 5f50cfa, 12 of 12 pass. Negative control: with the two source
 files of cb39eb5 and the new tests, private_states fails (4 new checks) and emergency_states aborts (the old client
 read `adhoc-alert cancel <user>` as an origination with the criteria "cancel <user>"); group_states passes, as
 expected for fault 1.
@@ -85,7 +85,7 @@ own cancellation.
 - Authorisation: 12.1A.1.2 first paragraph and 6.2.8.1.19 apply to any cancellation; unauthorised, 1) the user is
   told (the command fails) and 2) nothing is sent. The client did not check it before, also not for the user's own
   alert (12.1A.1.2 NOTE 2 covers a user allowed to raise but not to clear an alert). On the lab, client-a is the only
-  user with the ad hoc alert rights, and it has both (openmcx-server tools/prepare-prearranged-test.py), so the own
+  user with the ad hoc alert rights, and it has both (openmcs-server tools/prepare-prearranged-test.py), so the own
   cancellations of the suite are unaffected.
 - AH-MEA: step 4) f) sets "AH-MEA 4" unconditionally, step 7) only "if the generated SIP MESSAGE request does not
   contain an <originated-by> element"; the receipt and 4xx rules of the clause likewise apply only without
@@ -95,7 +95,7 @@ own cancellation.
   `<originated-by>` the user, authorised by `<allow-cancel-emergency-alert>` through require_priority_right), checked by
   emergency_states test_emergency_alert_cancellation. Both forms now behave alike (authorisation before sending,
   `<originated-by>` the originator, the group named or derived).
-- Server: openmcx-server `src/server/adhoc.cpp` (McServer ad hoc alert cancel, around line 801) answers 404 when the
+- Server: openmcs-server `src/server/adhoc.cpp` (McServer ad hoc alert cancel, around line 801) answers 404 when the
   sender is not the alert's initiator and ignores `<originated-by>`; 12.1A.3.2 4) b) has the controlling function clear
   the alert of "the MCPTT user identified by the <originated-by> element" (after the authorisation of 6.3.3.1.13.9).
   Until the server is changed, a real-server run of this request gets 404. Not changed here (a server fault).

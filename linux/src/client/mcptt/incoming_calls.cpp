@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Incoming SIP requests in the clear: notifications, messages, INFO and the terminating group, private, first-to-answer,

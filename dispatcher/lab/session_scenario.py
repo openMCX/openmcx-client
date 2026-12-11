@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher's SDS sessions (TS 24.282 clause 9.2.4) and enhanced status (TS 24.282 clause 14.2), on a running lab

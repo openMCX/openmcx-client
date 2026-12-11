@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.ice
@@ -9,8 +9,8 @@ import java.security.SecureRandom
 // ICE for the MCPTT pre-established session (TS 24.379 §4.9, §8.2.1 steps 1 and 9; RFC 8445): a full agent with host
 // candidates on the session's own UDP sockets (speech RTP and RTCP, the media plane control port), one check list per
 // media section with the same credentials, the connectivity checks of RFC 8445 §7 over STUN ([Stun]) and regular
-// nomination (§8.1.1, the only one RFC 8445 keeps), driven from the caller's poll loop. A port of the OpenMCX agent
-// (openmcx-server src/media/ice.cpp) that the Linux client's pre-established session runs, with its values: Ta 20 ms;
+// nomination (§8.1.1, the only one RFC 8445 keeps), driven from the caller's poll loop. A port of the OpenMCS agent
+// (openmcs-server src/media/ice.cpp) that the Linux client's pre-established session runs, with its values: Ta 20 ms;
 // a check retransmitted after 100 ms, doubling, seven transmissions and a last wait of 1.6 s; keep-alives (Binding
 // indications, §11) every 15 s; the controlling agent nominates once no higher-priority pair is left to check, or 1 s
 // after every component has a valid pair; a controlled agent whose peer never nominates completes on its best valid

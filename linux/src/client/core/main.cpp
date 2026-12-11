@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// mcx-client: the process entry point of the OpenMCX MC client (MCX Admin activation, the authorization request of a
+// mcx-client: the process entry point of the OpenMCS MC client (MCX Admin activation, the authorization request of a
 // browser sign-in, control commands, run).
 //
 // Specifications: none cited (the procedures are in the Client member files).

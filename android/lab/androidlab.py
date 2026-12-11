@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-"""Create and run an Android test lab: the OpenMCX servers of an openmcx-server checkout with
+"""Create and run an Android test lab: the OpenMCS servers of an openmcs-server checkout with
 redroid containers as the MC UEs, each running the Android client.
 
     lab/androidlab.py create --name a1 [--debug-sip]
@@ -22,7 +22,7 @@ redroid containers as the MC UEs, each running the Android client.
     lab/androidlab.py down a1               # the containers and lab/run/a1 (--keep keeps the directory)
     lab/androidlab.py create --name n1 --pre-established --nat-client client-a   # client-a behind a NAT router (nat_client)
 
-The server side comes from OpenMCX's own fixture generator (tools/prepare-prearranged-test.py),
+The server side comes from OpenMCS's own fixture generator (tools/prepare-prearranged-test.py),
 unchanged: its SIP core reaches these clients, which have no listener, over the connections
 they registered on (RFC 5626 flows; docs/SIP_CORE_FLOW_REUSE.md). Each client is a redroid container on the lab network, under the reference
 client's hostname, so the provisioned TLS certificates still match. It is driven over adb
@@ -207,7 +207,7 @@ HOME_POSITIONS = {role: (48.0, 2.0 + 0.01 * i) for i, role in enumerate(("client
 
 def location_rules(site: dict, generated: Path) -> None:
     """The location rules of TS 24.379 9A.2.1.4, 9.2.1.7.2 and 9.2.1.7.3 (TS 24.282 22.2.1.4 and 8.2.6.2), in the site
-    form of openmcx-server (services/internal/common: functional_alias_location.go, affiliation_rules.go), as the
+    form of openmcs-server (services/internal/common: functional_alias_location.go, affiliation_rules.go), as the
     conformance suite provisions them for TS 37.579-2 5.9 to 5.11:
     - incident-commander (client-a, MCPTT and MCData) activated on entering RULES_ALIAS_AREA, deactivated on leaving it,
       the manual deactivation locked meanwhile;
@@ -234,7 +234,7 @@ def location_rules(site: dict, generated: Path) -> None:
 
 
 def private_services(site: dict, generated: Path) -> None:
-    """The fixture's private call service rights (openmcx-server tools/prepare-prearranged-test.py --private-call
+    """The fixture's private call service rights (openmcs-server tools/prepare-prearranged-test.py --private-call
     --private-services) for a lab of three Android clients, where client-c is a call target of its own:
       client-a  requests call-backs (and cancels them), remotely initiated private and group calls and transfers,
                 forwards by hand, listens remotely and locally (ambient listening, TS 24.379 §11.1.6), may also call
@@ -563,21 +563,21 @@ def create(args) -> None:
         sys.exit("--kms-via-proxy needs --transport-keys and --http-proxy-mode forward")
     if args.reference_client:
         if not args.client_image:
-            sys.exit("--reference-client needs --client-image (the mcx-client image, built with openmcx-client/linux/tools/build-image)")
+            sys.exit("--reference-client needs --client-image (the mcx-client image, built with openmcs-client/linux/tools/build-image)")
         if set(args.reference_client) & set(phones):
             sys.exit("a reference client cannot also be a phone")
     if args.client_image:
         command += ["--client-image", args.client_image]
     if args.keycloak:
-        # Keycloak as the lab's IdMS (openmcx-server tools/prepare-prearranged-test.py --keycloak): an IdMS of another
+        # Keycloak as the lab's IdMS (openmcs-server tools/prepare-prearranged-test.py --keycloak): an IdMS of another
         # vendor, whose own login page the phones' browser opens.
         if not phones or not args.phones_only or args.admin:
             sys.exit("--keycloak needs --phones-only phones (their users sign in on Keycloak's page) and no --admin")
         command += ["--keycloak", args.keycloak]
     if args.admin:
-        # MCX Admin manages the accounts (openmcx-server tools/prepare-prearranged-test.py --admin); phones activate from its codes.
+        # MCX Admin manages the accounts (openmcs-server tools/prepare-prearranged-test.py --admin); phones activate from its codes.
         if not args.admin_image:
-            sys.exit("--admin needs --admin-image (built from the openmcx-admin repository)")
+            sys.exit("--admin needs --admin-image (built from the openmcs-admin repository)")
         command += ["--admin", "--admin-image", args.admin_image]
     # Further options of the fixture generator, as given (e.g. --private-services for a conformance lab whose peers need
     # the private call service rights); recorded in lab.json.
@@ -631,7 +631,7 @@ def create(args) -> None:
             if user.get("mcdata_id") == linux_id and isinstance(user.get("mcdata"), dict):
                 user["mcdata"].update(transmit_data=True, adhoc=True, adhoc_participation=True)
     if args.mcdata_lab_hooks:
-        # The MCData server's lab-only reactions (openmcx-server src/mcdata/lab_hooks.hpp; mcdata.lab_hooks): off unless a
+        # The MCData server's lab-only reactions (openmcs-server src/mcdata/lab_hooks.hpp; mcdata.lab_hooks): off unless a
         # scenario commands one ("lab <verb>" on its control FIFO, Scenarios.mcdata_lab), e.g. msrp-active (S68).
         server_file = generated / "mcdata-server.json"
         server = json.loads(server_file.read_text())
@@ -1026,7 +1026,7 @@ def qr(name: str, role: str, port: int, apply: bool, timeout: float) -> None:
     work.mkdir(exist_ok=True)
     cert, key = work / "server.crt", work / "server.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=openMCX profile",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=openMCS profile",
                     "-addext", f"subjectAltName=IP:{hostip}"], check=True, capture_output=True)
     der = subprocess.run(["openssl", "x509", "-in", str(cert), "-outform", "DER"], check=True, capture_output=True).stdout
     pin = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
@@ -1187,7 +1187,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     c = sub.add_parser("create")
-    c.add_argument("--openmcx", default=str(ROOT.parents[1] / "openmcx-server"), help="the openmcx-server checkout (default: ../openmcx-server)")
+    c.add_argument("--openmcx", default=str(ROOT.parents[1] / "openmcs-server"), help="the openmcs-server checkout (default: ../openmcs-server)")
     c.add_argument("--name", default="a1")
     c.add_argument("--debug-sip", action="store_true", help="clear SIP over TCP for capture-based checks")
     c.add_argument("--documents-on-notify", action="store_true",
@@ -1196,7 +1196,7 @@ def main() -> None:
                    help="forward: the clients name each server by its URI and send their HTTP requests (but the "
                    "IdMS's and the KMS's) through the home HTTP proxy (TS 24.482 annex A.2.1.2)")
     c.add_argument("--server-image", default="openmcx-all:0.1",
-                   help="the openMCX application image of the lab, with every program (openmcx-server tools/build-images, docs/BUILD.md)")
+                   help="the openMCS application image of the lab, with every program (openmcs-server tools/build-images, docs/BUILD.md)")
     c.add_argument("--redroid", default=REDROID)
     c.add_argument("--phone", metavar="ROLE", help="a real phone takes this client's role (client-a, client-b or client-c)")
     c.add_argument("--phone-ip", help="the phone's address on the LAN")
@@ -1269,9 +1269,9 @@ def main() -> None:
     c.add_argument("--credentials-port", type=int, default=8447, help="host port published for the Credential Service (--admin)")
     c.add_argument("--reference-client", action="append", choices=["client-c", "client-d"],
                    help="keep this client of the fixture: the C++ mcx-client, as a further party beside the phones")
-    c.add_argument("--client-image", help="the mcx-client image for --reference-client (linux/tools/build-image of openmcx-client, flag --server)")
+    c.add_argument("--client-image", help="the mcx-client image for --reference-client (linux/tools/build-image of openmcs-client, flag --server)")
     c.add_argument("--fixture-arg", action="append", metavar="ARG",
-                   help="a further option for openmcx-server tools/prepare-prearranged-test.py, as given (repeat; "
+                   help="a further option for openmcs-server tools/prepare-prearranged-test.py, as given (repeat; "
                         "write --fixture-arg=--private-services)")
     c.add_argument("--fd-availability-seconds", type=int, default=900, help="how long an uploaded file stays available")
     c.add_argument("--file-transfer-timeout-ms", type=int, default=900_000, help="the deadline of one file upload or download")

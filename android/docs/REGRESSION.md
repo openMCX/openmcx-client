@@ -21,7 +21,7 @@ tools/regress.py --server-image openmcx-all:<tag> --peer-image openmcx-client:<t
   and a unit); `--all` every unit; `--scenarios S2,V1` narrows the selected units to those scenarios (S1 stays first).
 - **Images:** `--server-image` (required), `--sip-image` (default `openmcx-kamailio:6.1.4-14`, written into each lab's
   compose file), `--peer-image` (the Linux `mcx-client` image, client-d of the units tagged `peer`), `--server-tree`
-  (the openmcx-server checkout whose fixture generator makes the labs, default `/home/ab/openmcx/openmcx-server`).
+  (the openmcs-server checkout whose fixture generator makes the labs, default `/home/ab/openmcx/openmcx-server`).
 - **APK:** built from this tree with `tools/gradle-docker.sh :app:assembleDebug` unless `--apk` names one (passed to
   `androidlab.py` as `MCX_ANDROID_APK`). The summary records its sha256, the tree's commit and whether it was dirty.
 - **Labs:** named `rg<stamp>-<unit>` (re-runs `-r`), so a run touches only its own. `--jobs` labs at once (default 1);
@@ -38,5 +38,5 @@ tools/regress.py --server-image openmcx-all:<tag> --peer-image openmcx-client:<t
 
 The server's `tools/regress.py --android CLIENT_TREE` runs this after its own labs, with its image and SIP core.
 
-Host prerequisites as for any lab ([README](../README.md#run-against-the-openmcx-servers)): `binder_linux`,
+Host prerequisites as for any lab ([README](../README.md#run-against-the-openmcs-servers)): `binder_linux`,
 `sch_netem` and the `mcx-nettools:1` image (unit `network`).

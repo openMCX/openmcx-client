@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Attachments in Messages between two phones: MCData file distribution over HTTP.
@@ -190,7 +190,7 @@ class Attachments(Lab):
         fixtures = self.out / "fixtures"
         fixtures.mkdir(exist_ok=True)
         image, document, video = fixtures / "gradient.png", fixtures / "report.pdf", fixtures / "clip.mp4"
-        png(image); pdf(document, f"openMCX attachment test {time.strftime('%Y-%m-%d %H:%M')}")
+        png(image); pdf(document, f"openMCS attachment test {time.strftime('%Y-%m-%d %H:%M')}")
         if not video.exists():
             mp4(video)
 

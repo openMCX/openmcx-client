@@ -1,11 +1,11 @@
 # Phase 2 wire contract: MCPTT calls (on-network, on-demand)
 
 The native Android client implements this contract for private, prearranged group and ad hoc group calls against the
-OpenMCX MCPTT server. It is derived from the specifications and checked against the server source and lab captures.
+OpenMCS MCPTT server. It is derived from the specifications and checked against the server source and lab captures.
 
 **Sources.** ETSI TS 124 379 V19.7.0 (3GPP TS 24.379 Rel-19), cited as "24.379 §x". TS 24.380 clauses are not checked against a local copy.
 Its clause numbers below come from knowledge of Rel-19 and are marked *(24.380, unverified)*. The byte layouts were
-confirmed against `src/floor.cpp` and the capture. Server pointers are `src/<file>:<line>` of openmcx-server, from an earlier layout of the
+confirmed against `src/floor.cpp` and the capture. Server pointers are `src/<file>:<line>` of openmcs-server, from an earlier layout of the
 sources (they may have moved). The examples come from a lab capture of clear SIP over TCP (`create --debug-sip`).
 The default lab fixture uses TLS on 5061. The bodies and headers below are the
 same over either transport.
@@ -644,7 +644,7 @@ States: `Start-stop`, `U: has no permission`, `U: pending Request`, `U: has perm
 | any | BYE or call release | Stop RTP and floor; go to Start-stop |
 
 **Timers and counters.** TS 24.380 Annex F lets them be provisioned through the TS 24.483 MCPTT configuration. Use the
-following values, which are what the OpenMCX participant model uses (`include/mcx/floor.hpp:125-133`) and what fits the
+following values, which are what the OpenMCS participant model uses (`include/mcx/floor.hpp:125-133`) and what fits the
 server's 1 s retransmission cadence:
 
 | Timer | Value |
@@ -702,7 +702,7 @@ before the server marks the leg active, the server drops it and T101 resends it.
 ## 7. Keeping a call up: session timers and server call timers
 
 **SIP session timer** (RFC 4028; the lab configures the server's `sip.session_expires` as 90, its default is 1800,
-with Min-SE 90, openmcx-server `src/sip/dialogs.cpp`):
+with Min-SE 90, openmcs-server `src/sip/dialogs.cpp`):
 
 | Leg | Negotiated | Client obligation |
 |---|---|---|

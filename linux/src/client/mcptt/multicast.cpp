@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT media over an MBMS subchannel (TS 24.380 clause 10.3): a Map Group To Bearer message received over the
@@ -340,11 +340,11 @@ void Client::conceal_lost_speech(std::span<const std::uint8_t> packet, const std
 }
 
 //------------------------------------------------------------------------------
-// RFC 6263 (OpenMCX, media.nat_keepalive_s; off unless configured): a client behind a NAT sends, while it is in a
+// RFC 6263 (OpenMCS, media.nat_keepalive_s; off unless configured): a client behind a NAT sends, while it is in a
 // call and not over a pre-established session, an RTCP receiver report without report blocks on the floor control
 // channel (section 4.3; SRTCP under the floor key when floor control is protected, TS 33.180 clause 9.4.2) and,
 // while it does not send speech, an RTP packet with a payload type the session did not negotiate on the speech port
-// (section 4.6). They open and keep the NAT's bindings, and a server that latches (RFC 4961; openmcx-server
+// (section 4.6). They open and keep the NAT's bindings, and a server that latches (RFC 4961; openmcs-server
 // media.latching) learns from them where to send. Twice a second for the first three seconds of a call (the server
 // takes them only once the call is established on its side), then every media.nat_keepalive_s seconds.
 void Client::nat_keepalive_tick(std::uint64_t now) {

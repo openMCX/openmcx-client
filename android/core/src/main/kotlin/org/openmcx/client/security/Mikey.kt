@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -22,7 +22,7 @@ private fun check(ok: Boolean, what: String) { if (!ok) throw KeyError(what) }
  * The form of the UID that enters ECCSI (RFC 6507 "ID") and SAKKE (RFC 6508 "a"/"b"). TS 33.180 annex F.2.1.1 says
  * "The full 256-bit output shall be used as the identifier within MIKEY-SAKKE (referred to as 'ID' in IETF RFC 6507 [9]
  * and 'a' or 'b' within IETF RFC 6508 [10]. The resulting UID shall be base64 encoded." without saying which of the two
- * enters them (spec defect, reported; Known limitations "MIKEY-SAKKE UID form"). TEXT, the base64 text, is OpenMCX's
+ * enters them (spec defect, reported; Known limitations "MIKEY-SAKKE UID form"). TEXT, the base64 text, is OpenMCS's
  * form; RAW, the 32 octets, is the reading of the ETSI test suite for TS 37.579, used only under a KMS whose keys are
  * for it (found at key provisioning, as the Linux client does).
  */
@@ -67,7 +67,7 @@ data class WireProfile(val messageType: Int, val algorithm: Int, val keyParamete
                         */
                        val algorithm256: Int? = null)
 
-/** MIKEY-SAKKE (RFC 6509) I_MESSAGEs as TS 33.180 Annex E profiles them, byte for byte as OpenMCX writes them. */
+/** MIKEY-SAKKE (RFC 6509) I_MESSAGEs as TS 33.180 Annex E profiles them, byte for byte as OpenMCS writes them. */
 object Mikey {
     const val NTP_EPOCH = 2208988800L
 

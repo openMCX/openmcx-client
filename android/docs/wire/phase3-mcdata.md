@@ -1,12 +1,12 @@
 # Phase 3 wire contract: MCData short data service over SIP MESSAGE
 
 Scope: on-network standalone SDS over the signalling control plane (one-to-one and
-prearranged group) with disposition notifications, as the OpenMCX MCData server
+prearranged group) with disposition notifications, as the OpenMCS MCData server
 accepts it. This document does not cover the media plane (MSRP), SDS sessions, FD,
 ad hoc groups, emergency alerts or payload protection.
 
 Baseline: TS 24.282 **V19.7.0** (ETSI TS 124 282), TS 23.282 V19.10.0 (§7.4.2.1,
-§7.4.2.2), MONP coding rules of TS 24.379 Annex I. Server references (openmcx-server, from an earlier layout of the sources) are
+§7.4.2.2), MONP coding rules of TS 24.379 Annex I. Server references (openmcs-server, from an earlier layout of the sources) are
 `src/data_server.cpp` (**DS**), `src/mcdata.cpp` (**MC**),
 `include/mcx/mcdata.hpp` (**MH**), `src/protocol.cpp` (**PR**) and the lab
 Kamailio config `lab/run/a1/fixture/generated/kamailio.cfg` (**KC**).
@@ -395,7 +395,7 @@ member must be affiliated (`198`).
 | Response | Meaning | Client action |
 |---|---|---|
 | `202 Accepted`, no body | Accepted and relayed (DS:1026; §9.2.2.4.2 steps 7-8). The recipients' own 200s end at the server | Mark the message "sent". Delivery is known only from notifications |
-| `2xx` with mcdata-info `<used-priority>` | Spec allows it (§9.2.2.2.1 "Upon receiving a SIP 2xx"). OpenMCX sends it only for ad hoc groups | Parse if present |
+| `2xx` with mcdata-info `<used-priority>` | Spec allows it (§9.2.2.2.1 "Upon receiving a SIP 2xx"). OpenMCS sends it only for ad hoc groups | Parse if present |
 | `300 Multiple Choices` + mcdata-info `<mcdata-request-uri>` | Functional alias target only | Out of scope |
 | `4xx` with `Warning: 399 mcdata "NNN text"` | Rejection | Show the code (table below) |
 | `400` without Warning | Malformed XML or TLV, reserved value, unknown IE, protected message (DS:4015-4018) | Bug in the encoder |

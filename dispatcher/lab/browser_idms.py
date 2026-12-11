@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Browser check of the sign-in on IdMS's own page (prepare.py --browser-login), in Chromium,
@@ -30,7 +30,7 @@ issuer = account["oauth"]["issuer"]
 # The client's account: its username and password are IdMS's, in the lab's site description.
 user = next(u for u in json.loads((lab / "generated" / "site.json").read_text())["users"]
             if u["mcptt_id"] == account["mcptt"]["user_id"])
-# The submit button of OpenMCX's IdMS page, or of Keycloak's (#kc-login).
+# The submit button of OpenMCS's IdMS page, or of Keycloak's (#kc-login).
 SUBMIT = "#kc-login, button[type=submit]"
 results = []
 
@@ -68,7 +68,7 @@ with sync_playwright() as p:
     page.fill("input[name=username]", user["username"])
     page.fill("input[name=password]", "not-the-password")
     page.click(SUBMIT)
-    # OpenMCX's IdMS sends the browser back refused (RFC 6749 4.1.2.1); Keycloak keeps it on its page, which says so.
+    # OpenMCS's IdMS sends the browser back refused (RFC 6749 4.1.2.1); Keycloak keeps it on its page, which says so.
     page.wait_for_load_state()
     if page.url.startswith(issuer):
         refused = page.locator("input[name=password]").is_visible() and not page.url.startswith(url)

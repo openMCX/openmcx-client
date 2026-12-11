@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.documents
@@ -20,7 +20,7 @@ class DocumentError(message: String) : Exception(message)
 
 /**
  * The MCPTT user profile document of TS 24.484 V19.4.0 clause 8.3 (namespace of 8.3.2.4), as the
- * OpenMCX CMS serves it. What the schema cannot express (client ID, …) is in the CMS's extension
+ * OpenMCS CMS serves it. What the schema cannot express (client ID, …) is in the CMS's extension
  * namespace ([EXTENSION_NS]), which 8.3.2.1 item 12 permits.
  */
 data class UserProfile(
@@ -63,7 +63,7 @@ data class UserProfile(
     val imminentGroupEntry: ProfileEntry? = null,
     val emergencyPrivateEntry: ProfileEntry? = null,
     /**
-     * The MCPTT rights alone: the elements of the MCPTT user profile namespace (and the OpenMCX extension), without the
+     * The MCPTT rights alone: the elements of the MCPTT user profile namespace (and the OpenMCS extension), without the
      * MCData user profile's elements of the same name (TS 24.282 <allow-emergency-group-call>, <allow-imminent-peril-call>,
      * <allow-cancel-imminent-peril>, …) that a profile carrying both services also has. Null: [actions].
      */
@@ -150,7 +150,7 @@ data class ProfileEntry(val entryInfo: String, val uris: List<String> = emptyLis
 
 /**
  * A group document (TS 24.481 §7.2), the parts this client uses. Phase 2: [type] "chat" for a chat group
- * (<on-network-invite-members> "false", §7.2.4.2, or the OpenMCX configuration extension's type, which also has
+ * (<on-network-invite-members> "false", §7.2.4.2, or the OpenMCS configuration extension's type, which also has
  * "group-broadcast" and "user-broadcast"), else "prearranged"; [preconfiguredUseOnly]; the members' <user-priority>
  * (§7.2.2); [temporaryConstituents] of a temporary group's <on-network-temporary> and the temporary groups
  * [regroupedInto] of a constituent's <on-network-regrouped> (§7.2.4.2, §6.3.14).

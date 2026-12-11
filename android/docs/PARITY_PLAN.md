@@ -5,7 +5,7 @@ Android: `main` at the same commit; its own state is in [CONFORMANCE.md](CONFORM
 The two share no code, so each item is written again in Kotlin from the clause, with the Linux client as the reference
 behaviour and its server lab scenario as the cross-check.
 
-"At par" means the same procedures against the OpenMCX servers. The operator surface stays Android's: the screen, PTT
+"At par" means the same procedures against the OpenMCS servers. The operator surface stays Android's: the screen, PTT
 keys and notifications, and a `DebugControl` command for every procedure so the labs can drive it as they drive
 `mcx-client --command`.
 
@@ -40,7 +40,7 @@ describes the state on 2026-11-26.
 
 All phases are merged on `android-final` (from `android-parity` with `android-p4b`). The full regression on redroid
 passed every scenario but S15 (phone mode, not run) and the server faults below; see TEST_REPORT.md, "Final
-regression". Those faults are fixed on openmcx-server branch `android-server-faults` (not yet on the server's main),
+regression". Those faults are fixed on openmcs-server branch `android-server-faults` (not yet on the server's main),
 and branch `android-srvfix` updates the client and the scenarios to expect the fixed behaviour (TEST_REPORT.md, "Server
 fixes"). The full regression on the completed server fixes (`openmcx-all:srvfix-d-bb306f0`, SIP core
 `openmcx-kamailio:6.1.4-14`) passed every check but the regroup lab's known S1/S18 lab choice (TEST_REPORT.md, "Final
@@ -74,12 +74,12 @@ Also open outside the phases: P-Access-Network-Info (planned), MCData data strea
 per-alias user status subscription.
 
 Server faults found on the Android labs in `mcdpre-800c657` (CONFORMANCE.md "Deviations and limits", TEST_REPORT.md),
-all **fixed on openmcx-server branch `android-server-faults`**, not yet on the server's main:
+all **fixed on openmcs-server branch `android-server-faults`**, not yet on the server's main:
 - MCData on a protected lab after an app restart: every request refused 403 warning 140 (fixed: the new service
   authorisation is opened with the CSK it uploads).
 - MCPTT ad hoc calls on a protected lab: the server kept ad hoc floor control in the clear (fixed: S5 passes there).
   The MCVideo server now protects ad hoc transmission control the same way; the client does too (V2 on a protected lab).
-- Protected ad hoc calls (MCPTT and MCVideo, branch `android-adhoc-e2e` with openmcx-server `adhoc-e2e`): the client
+- Protected ad hoc calls (MCPTT and MCVideo, branch `android-adhoc-e2e` with openmcs-server `adhoc-e2e`): the client
   requests end-to-end security and keys the media with the GMK of the preconfigured group the server names in
   `<preconfigured-group-id>` (TS 24.379 §17.2.2.1.1, §17.2.2.1.2; TS 24.281 §22.2.2.1.1, §22.2.2.1.2), as the Linux
   client; the server accepted no protected ad hoc offer before (488).

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData payload, signalling and XML protection, MCData client side: PCK, GMK and CSK protected payloads, payload

@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The OpenMCX MC client (mcx-client): an MCPTT client (TS 24.379) with its floor participant
+// The OpenMCS MC client (mcx-client): an MCPTT client (TS 24.379) with its floor participant
 // (TS 24.380), and as configured an MCData client (TS 24.282, TS 24.582) and an MCVideo client
 // (TS 24.281, TS 24.581), their key management and protection (TS 33.180), location reporting
 // (TS 24.379 clause 13.3, TS 24.545), group and configuration management (TS 24.481, TS 24.484).
@@ -69,7 +69,7 @@ namespace mcx {
 inline volatile std::sig_atomic_t stopping = 0;
 
 //------------------------------------------------------------------------------
-// The SIGINT and SIGTERM handler (OpenMCX process control, not 3GPP): ends the run loop.
+// The SIGINT and SIGTERM handler (OpenMCS process control, not 3GPP): ends the run loop.
 inline void stop_signal(int /*signal_number*/) { stopping = 1; }
 
 //------------------------------------------------------------------------------

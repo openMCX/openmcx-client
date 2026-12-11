@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo functional alias to group binding (TS 24.281 clause 20.4) and the user's own selection of a group; the remote

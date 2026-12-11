@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher's regroups (TS 24.379 clause 16) and temporary groups (TS 24.481 clause 6.3.14), on a running lab

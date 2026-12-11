@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -13,7 +13,7 @@ import org.openmcx.client.media.RtcpAppError
 // use', 'U: Pre-established session in use').
 //
 // The field IDs and values are those of TS 24.380 tables 8.3.3.1-2, 8.3.3.3, 8.3.3.6, 8.3.3.8 and 8.3.3.11, as the
-// OpenMCX server codes them (include/mcx/pre_established.hpp).
+// OpenMCS server codes them (include/mcx/pre_established.hpp).
 //
 // Specifications: TS 24.380 V19.2.0 (Rel-19), RFC 3550.
 

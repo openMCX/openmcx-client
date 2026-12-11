@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """A small client of mcx-agent for the examples: tool calls over MCP on HTTP (an agent in another container), MCP on

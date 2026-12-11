@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.ice
@@ -11,7 +11,7 @@ import javax.crypto.spec.SecretKeySpec
 
 // The STUN messages of ICE connectivity checks (RFC 8489, which obsoletes RFC 5389, with the ICE attributes of RFC 8445
 // §16.1): Binding requests, success and error responses and indications; short-term credentials (MESSAGE-INTEGRITY,
-// HMAC-SHA1 keyed with the ICE password, RFC 8445 §7.2.2) and FINGERPRINT. As the OpenMCX server's src/media/stun.cpp,
+// HMAC-SHA1 keyed with the ICE password, RFC 8445 §7.2.2) and FINGERPRINT. As the OpenMCS server's src/media/stun.cpp,
 // which the Linux client's ICE agent uses. The decoder also reads an IPv6 XOR-MAPPED-ADDRESS and NONCE and REALM (the
 // RFC 5769 vectors), and [Stun.longTermKey] gives the key of long-term credentials (RFC 8489 §9.2.2, MD5); ICE uses
 // neither. MESSAGE-INTEGRITY-SHA256 (RFC 8489 §14.6) is not written: RFC 8445 §7.2.2 keeps MESSAGE-INTEGRITY for checks.

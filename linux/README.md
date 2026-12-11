@@ -7,12 +7,12 @@
       |_|
 ```
 
-# The OpenMCX Linux client
+# The OpenMCS Linux client
 
-`mcx-client`, the headless on-network MC service client of the project **OpenMCX**, for the
-[OpenMCX servers](https://github.com/openMCX/openmcx-server): **MCPTT** (mission-critical push to talk), **MCData**
+`mcx-client`, the headless on-network MC service client of the project **OpenMCS**, for the
+[OpenMCS servers](https://github.com/openMCS/openmcs-server): **MCPTT** (mission-critical push to talk), **MCData**
 (mission-critical data) and **MCVideo** (mission-critical video) in one MC system. It is a headless MC UE that runs in
-a container, driven by commands; the OpenMCX lab scenarios use it for every feature the servers support. It is
+a container, driven by commands; the OpenMCS lab scenarios use it for every feature the servers support. It is
 written from the 3GPP Release 19 specifications and is not an interoperability-certified implementation: see what it
 supports, and what not, in the [feature list](docs/FEATURES.md).
 
@@ -125,8 +125,8 @@ section 18.1.1). TCP stays the default; SIP outbound
 ### Debug log
 
 Off by default. `"log_level": "debug"` in the client's configuration, or the environment variable `MCX_LOG=debug`,
-writes a line on stderr per SIP message sent and received, starting with the date, time and `OpenMCX DEBUG [client]`
-(`SIP <-` or `SIP ->`, method or status, From, To, Call-ID, CSeq, peer; never the body). The JSON events on stdout are unchanged. See the server's [using the lab](https://github.com/openMCX/openmcx-server/blob/main/docs/USAGE.md#7-troubleshooting-logs-and-readable-sip),
+writes a line on stderr per SIP message sent and received, starting with the date, time and `OpenMCS DEBUG [client]`
+(`SIP <-` or `SIP ->`, method or status, From, To, Call-ID, CSeq, peer; never the body). The JSON events on stdout are unchanged. See the server's [using the lab](https://github.com/openMCS/openmcs-server/blob/main/docs/USAGE.md#7-troubleshooting-logs-and-readable-sip),
 which also describes the SIP core's TLS key file, a separate switch.
 
 ## Layout
@@ -140,28 +140,28 @@ which also describes the SIP core's TLS key file, a separate switch.
 
 ## Build and test
 
-Check out openmcx-server beside the openmcx-client repository (`../../openmcx-server` from this directory), then
+Check out openmcs-server beside the openmcs-client repository (`../../openmcs-server` from this directory), then
 build the image:
 
 ```bash
 tools/build-image -t openmcx-client:0.1                    # --server <path> if it is elsewhere
 ```
 
-The image is based on `openmcx-dev:0.6` from openmcx-server (`tools/mcx build`) and holds `/usr/local/bin/mcx-client`
+The image is based on `openmcx-dev:0.6` from openmcs-server (`tools/mcx build`) and holds `/usr/local/bin/mcx-client`
 and the lab health check. It builds against the server repository's protocol libraries (`mcx_sip`, `mcx_core`,
-`mcx_keying` and `include/mcx`), so build it from the same openmcx-server commit as the server image under test. The
+`mcx_keying` and `include/mcx`), so build it from the same openmcs-server commit as the server image under test. The
 build runs the binary test. A local build and the unit tests inside the dev image, from this directory (the mount holds both repositories):
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/../..:/work" -w /work/openmcx-client/linux openmcx-dev:0.6 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/../..:/work" -w /work/openmcs-client/linux openmcx-dev:0.6 \
   bash -lc 'cmake -S . -B build && cmake --build build -j4 && (cd build && ctest) && tests/test_binary.py build/mcx-client'
 ```
 
 The behavioural
-tests are openmcx-server's lab scenarios, which run this client in every lab:
+tests are openmcs-server's lab scenarios, which run this client in every lab:
 
 ```bash
-cd ../../openmcx-server
+cd ../../openmcs-server
 tools/regress.py --image openmcx:<tag> --client-image openmcx-client:<tag> --all --jobs 4
 ```
 

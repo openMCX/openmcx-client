@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # mcx-agent: the MCX client engine (the openmcx-client image built from ../linux with tools/build-image) plus the
@@ -17,6 +17,6 @@ COPY --from=build /install/mcx-agent /usr/local/bin/mcx-agent
 COPY examples/ /usr/local/share/mcx-agent/examples/
 LABEL org.opencontainers.image.title="openmcx-agent" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
-      org.opencontainers.image.source="https://github.com/openMCX/openmcx-client"
+      org.opencontainers.image.source="https://github.com/openMCS/openmcs-client"
 ENTRYPOINT ["mcx-agent"]
 CMD ["daemon", "--config", "/etc/mcx-agent/agent.json"]

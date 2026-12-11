@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.ui
@@ -557,7 +557,7 @@ class ScreensTest {
         compose.onNodeWithText("sip:alice.mcdata@mcx.test").assertExists()
         compose.onNodeWithTag(Tags.IMPORT).performClick()
         compose.onNodeWithTag(Tags.SCAN_QR).performClick()
-        compose.onNodeWithText("The OpenMCX project is the first open-source implementation of 3GPP Release 19 Mission Critical Services.").assertExists()
+        compose.onNodeWithText("The OpenMCS project is the first open-source implementation of 3GPP Release 19 Mission Critical Services.").assertExists()
         compose.onNodeWithTag(Tags.ABOUT_LINK).assertExists()
         compose.onNodeWithTag(Tags.SETTINGS_BACK).performClick()
         compose.onNodeWithText("Private calls").assertExists()

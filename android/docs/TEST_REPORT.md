@@ -10,13 +10,13 @@ regression runner `tools/regress.py` ([REGRESSION.md](REGRESSION.md)) runs the l
 | JVM unit tests (`tools/gradle-docker.sh :core:test`) | Docker, JDK 17 | 175 passed, 0 failed (re-run on import into this repository; 56 at the time of the original report) |
 | Instrumented tests (`tools/instrumented-test.sh`) | AVD: Android 16 (API 36), google_apis, x86_64 | 11 passed (codec 2, UI 6, telecom 2, browser login 1) |
 | Instrumented tests, without telecom and browser login | redroid 15 | 8 passed. Redroid's Telecom has no telephony service, so its self-managed calls stall at random |
-| Lab scenarios S1-S11 (`tests/scenarios.py a1`) | Three redroid 15 clients on the OpenMCX lab, TLS | 144 of 144 checks passed, repeatedly, against several server builds |
+| Lab scenarios S1-S11 (`tests/scenarios.py a1`) | Three redroid 15 clients on the OpenMCS lab, TLS | 144 of 144 checks passed, repeatedly, against several server builds |
 | JVM unit tests, phase 7 (MCVideo) | Docker, JDK 17 | 424 passed, 0 failed (2026-11-25, branch `android-p7`) |
 | MCVideo signalling scenarios V1-V5 (`tests/scenarios.py LAB V1 V2 V3 V4 V5`), phase 7 | Two redroid 15 clients and the Linux reference client, server `openmcx-all:mcdpre-800c657`; protected lab with XML confidentiality and integrity | 35 of 35, with S2, S3, S12 and S16 in the same run (79 of 79). See [VIDEO.md](VIDEO.md#signalling-on-redroid-phase-7) |
 | JVM unit tests, after phase 7 (MCVideo affiliation) | Docker, JDK 17 | 454 passed, 0 failed (2026-11-25, branch `android-p7b`; `McvideoProceduresTest` new) |
 | Scenarios S1-S6, S16, V1-V6, after phase 7 | Three redroid 15 clients, server `openmcx-all:mcdpre-800c657`; a protected lab (XML confidentiality and integrity) and an unprotected one, both `--mcvideo --priority` | Protected 134 of 136 (two S5 floor checks: MCPTT ad hoc floor control is not protected); unprotected 135 of 135. See [VIDEO.md](VIDEO.md#affiliation-and-the-re-runs-after-phase-7) |
 | JVM unit tests, coverage-90 | Docker, JDK 17 | 919 passed, 0 failed (2026-12-08, branch `conformance-90-android`) |
-| Lab regression, coverage-90 (`tools/regress.py --all --jobs 1`) | redroid 15, server `openmcx-all:cov90-merge-d24151c`, APK e3e1642 | 143 of 146 scenario runs passed, S30 on its rerun (1914 of 1916 checks in all); S101 and S102 failed on two server faults. With them fixed (openmcx-server 4e2ef30) the `pre-established` unit passes, 17 of 17 |
+| Lab regression, coverage-90 (`tools/regress.py --all --jobs 1`) | redroid 15, server `openmcx-all:cov90-merge-d24151c`, APK e3e1642 | 143 of 146 scenario runs passed, S30 on its rerun (1914 of 1916 checks in all); S101 and S102 failed on two server faults. With them fixed (openmcs-server 4e2ef30) the `pre-established` unit passes, 17 of 17 |
 
 In S9, 91-97% of the payloads arrived at each listener, all unchanged, with 52-57 reordered. In S10 the access time was
 4-10 ms and mouth-to-ear 47-72 ms. Some S10 mouth-to-ear samples are large negative numbers: a listener reported no
@@ -27,7 +27,7 @@ client's reporting or in the check, not a server fault.
 from before phase 7 too. Cause, from the MCPTT server's events: alice's emergency call ends with her BYE; the server
 BYEs bob and client-c but keeps the session until both answer; alice's imminent peril INVITE, 40 ms later, arrives
 before client-c's answer and is a "call_joined" of that session, which ends with client-c's answer, so the server
-BYEs alice and bob is never invited. A server fault, fixed on openmcx-server branch `android-server-faults` (a new
+BYEs alice and bob is never invited. A server fault, fixed on openmcs-server branch `android-server-faults` (a new
 session; see "Server fixes" below). S16 waited for every member of the group to be out of the call before the next
 one; it now re-calls the group as soon as alice is out, and checks the new session and that alice gets no BYE.
 
@@ -102,7 +102,7 @@ on the lab network (no NAT).
 
 ## Real phones (2026-10-03)
 
-Two phones on one Wi-Fi network with the host, against the `openmcx-server` images: a Xiaomi 2109119DI (Android 13)
+Two phones on one Wi-Fi network with the host, against the `openmcs-server` images: a Xiaomi 2109119DI (Android 13)
 as alice and a moto g67 (Android 16) as bob, redroid 15 as client-c (`androidlab.py create --phone-device
 client-a:SERIAL:IP --phone-device client-b:SERIAL:IP`, without `--phones-only` so that client-c joins).
 
@@ -112,7 +112,7 @@ client-a:SERIAL:IP --phone-device client-b:SERIAL:IP`, without `--phones-only` s
 | S1, S4, S8, S11 after the test fixes | S8 and S11 pass in full; S4 lost bursts of 5-10 frames at bob, not repeated on the re-run (35 of 35 for S2, S4, S11) |
 | MCX Admin lab: activation from MCX Admin codes, private, group and SDS | 16 of 16 |
 | MCX Admin lab: MCVideo calls both ways | 13 of 13, every picture received identical to the one sent |
-| Tutorial 1 (`openmcx-server` `tutorial/01-mcx-over-wlan-android`): users from the console's `phone-user` template, activation, private, group, SDS, video | 28 of 28 |
+| Tutorial 1 (`openmcs-server` `tutorial/01-mcx-over-wlan-android`): users from the console's `phone-user` template, activation, private, group, SDS, video | 28 of 28 |
 
 Fixed in the tests for phones:
 
@@ -157,7 +157,7 @@ Not checked: Android 12L (API 32), which has no redroid image. The redroid 11 im
 ## Parity phases 0 and 1 (2026-11-25)
 
 [PARITY_PLAN.md](PARITY_PLAN.md) phases 0 and 1 (branch `android-p01`). The lab: `lab/androidlab.py create --name p01-a
---server-image openmcx-all:mcdpre-800c657 --monitor-group` (the server images of `openmcx-server` main bc650a2), three
+--server-image openmcx-all:mcdpre-800c657 --monitor-group` (the server images of `openmcs-server` main bc650a2), three
 redroid 15 clients (`redroid/redroid:15.0.0_64only-latest`), TLS.
 
 | Suite | Result |
@@ -170,13 +170,13 @@ redroid 15 clients (`redroid/redroid:15.0.0_64only-latest`), TLS.
 
 | # | Scenario | Checks | Result |
 |---|---|---|---|
-| S20 | Implicit floor request (TS 24.380 §14.2.5, §6.2.4.2.2) | 19 | The INVITE's offer has `mc_implicit_request` (and `mc_granted` only next to it, when asked, §14.2.4); the server accepts the request and grants the floor by Floor Granted, once; alice's burst reaches bob and client-c unchanged but for at most its first half second, which goes out while their legs are still being set up. An explicit call's offer has neither parameter. The OpenMCX controlling function does not use `mc_granted` (§14.3.4), so the grant in the 200 (OK) is covered by `FloorParticipantTest` only |
+| S20 | Implicit floor request (TS 24.380 §14.2.5, §6.2.4.2.2) | 19 | The INVITE's offer has `mc_implicit_request` (and `mc_granted` only next to it, when asked, §14.2.4); the server accepts the request and grants the floor by Floor Granted, once; alice's burst reaches bob and client-c unchanged but for at most its first half second, which goes out while their legs are still being set up. An explicit call's offer has neither parameter. The OpenMCS controlling function does not use `mc_granted` (§14.3.4), so the grant in the 200 (OK) is covered by `FloorParticipantTest` only |
 | S21 | Service settings (TS 24.379 §7.2.3, §7.2.4) | 13 | The settings subscription is accepted and its NOTIFY names alice's client and answer mode; `answer-mode manual` sends the settings-only PUBLISH (no access token, the client ID, SIP-If-Match) and the subscription notifies the change; a private call then rings and is declined; fetch, re-subscribe and de-subscribe answered 200; bob's settings removal (Expires 0) logs him off MCPTT, and log-off and log-on bring him back |
 | S22 | Monitored group (TS 24.379 §9.2.1.2) | 15 | alice and bob monitor `sip:monitor@mcx.test` and are affiliated to both groups; bob's call on it reaches alice, not client-c, with the speech unchanged; `monitor none` leaves it, `operations` stays |
 | S23 | Affiliation of other users (§9.2.1.2 to §9.2.1.4) | 13 | The subscription to bob's affiliation is refused by the server with 403 (§9.2.2.2.4: no user is authorised for another's); alice's own is accepted and notified; a mandatory-mode de-affiliation of her client (Expires 0, no PIDF) and affiliation (the targeted client, no status, a p-id) are applied by the server; the negotiated-mode MESSAGE with the affiliation command gets a final answer, and the server does not relay it to bob |
 | S24 | Group dynamic data (§9.2.1.6) | 7 | The subscription with the per-group filter is accepted; the NOTIFY lists alice and bob as affiliated members, and a call on the group is notified as ongoing; re-subscribe, de-subscribe and a fetch with an item filter answered 200 |
 
-Not exercised in the lab, unit tests only: a received negotiated-mode request (§9.2.1.5; the OpenMCX servers do not
+Not exercised in the lab, unit tests only: a received negotiated-mode request (§9.2.1.5; the OpenMCS servers do not
 pass the MESSAGE on), the grant in the 200 (OK), the Retry-After of a 500 or 503 to the service authorisation (the lab
 server does not refuse it), Answer-Mode with parameters (the server sends a plain `Auto`), the Floor Indicator's call
 type and bit F, the Location field of the Floor Request, `<forwarding-sequence-number>` and the SDP version of a
@@ -247,7 +247,7 @@ regroups and temporary groups. Three labs, each three redroid 15 clients (`redro
 | S30 | Regroup (§16.2.1.1-§16.2.1.4, §10.1.1.2.1.1 step 14 d)) | 24 | bob is refused (160); alice's regroup of north and south is created and all three are told, with both groups; a call on north is refused (148); alice's call on the regroup names north in `<associated-group-id>` and reaches bob and client-c; speech both ways; the removal is told to all and north carries a call again |
 | S31 | Temporary group (TS 24.481 §6.3.14.2, §6.3.15.2) | 17 | bob is refused (403); alice's temporary group of north and south is formed (200), the three are told; its document lists both constituents; a call on it reaches bob and client-c with the speech unchanged; the tear down (200) is told to all |
 
-Not exercised in the lab, unit tests only: a received BYE with "not selected for call" (the OpenMCX server sends it only
+Not exercised in the lab, unit tests only: a received BYE with "not selected for call" (the OpenMCS server sends it only
 when two answers cross), a protected first-to-answer call, the Floor Release's G-bit after a dual-floor revoke, the
 floor priority from the group document or the user profile (the lab's comes from the provisioning), and
 `<preconfigured-group-use-only>` refused locally (the regroup lab's preconfigured group is never called directly).
@@ -280,7 +280,7 @@ server image `openmcx-all:mcdpre-800c657`, three redroid 15 clients and the Linu
 | S66 | Communication release (§13.2.4 to §13.2.6) | 8 | Bob's intent to release reaches alice with his reason, and alice's remaining data (0) reaches bob. Alice's extension request goes to bob, who grants it. Client-c's release is refused 403. Bob's release ends every leg |
 | S67 | The Linux reference client as a recipient | 3 | client-d receives alice's media-plane group SDS, her group session message and a group file whose hash checks |
 
-Server gaps found (openmcx-server, not changed here; all three fixed on branch `android-server-faults`, see "Server fixes"):
+Server gaps found (openmcs-server, not changed here; all three fixed on branch `android-server-faults`, see "Server fixes"):
 - **Notifications of a standalone SDS sent over the media plane.** The server refuses them with 403 warning 216
   ("unable to correlate"). It records the relayed message only on the signalling plane (`dispatched_`, `sds.cpp`), so
   TS 24.282 §12.2.3 step 5 finds nothing. Notifications sent inside an SDS session are relayed (S62).
@@ -317,7 +317,7 @@ never-registered "offline" is forwarded to bob at once.
 | S38 | Manual forwarding (§11.1.9.2.1) | 9 | bob forwards alice's ringing call to client-c (manual-input) and declines it with 480 and warning 175; alice's app calls client-c with `<call-forwarding-ind>`, sequence number 1 and Priv-Answer-Mode Manual; speech; bob gets the success |
 | S39 | Forwarding by the server (§6.3.2.5, §11.1.1.3.2) | 9 | alice's call to client-c is not answered in 4 s and ends with 480 and warning 175, and her app calls bob; her call to the unregistered "offline" is forwarded at once (Priv-Answer-Mode Auto, sequence number 1) |
 
-Found in the lab, and allowed for in the scenarios then: the OpenMCX server passes neither `<call-transfer-ind>` nor
+Found in the lab, and allowed for in the scenarios then: the OpenMCS server passes neither `<call-transfer-ind>` nor
 `<call-forwarding-ind>` on to the target, and gives the invitee of a forwarded call Answer-Mode Auto although the caller
 asked for Manual (so the forwarded call may connect at once). Fixed on server branch `android-server-faults`; S37-S39
 now check both at the target and that it rings ("Server fixes"). Not exercised in the lab: the announced transfer
@@ -400,7 +400,7 @@ Faults found and fixed here:
 - **491 on the cancel of an emergency over the MCPTT session**: the server's priority re-INVITE of TS 24.379
   §6.3.2.1.8.5 crossed the client's. `setPriority` now sends it again after 2.1 to 4 s (RFC 3261 §14.1).
 
-Server notes (openmcx-server `mcdpre-800c657`, not changed): the MCData participating function listens for the session
+Server notes (openmcs-server `mcdpre-800c657`, not changed): the MCData participating function listens for the session
 and the client connects for each communication, which suits an outbound-only phone; no change is needed. The MCPTT
 function runs ICE as the controlled agent and records it as failed for a phone that answers no STUN, then uses the SDP
 addresses, so calls work; with NAT (a real phone) they would need the phone's address from latching, as on demand.
@@ -408,7 +408,7 @@ addresses, so calls work; with NAT (a real phone) they would need the phone's ad
 ## Final regression (2026-11-26)
 
 Branch `android-final`: `android-parity` (phases 0-7 but 4b) with `android-p4b` merged. Server image
-`openmcx-all:mcdpre-800c657` (fixture from the `openmcx-server` checkout at bc650a2), three redroid 15 clients
+`openmcx-all:mcdpre-800c657` (fixture from the `openmcs-server` checkout at bc650a2), three redroid 15 clients
 (`redroid/redroid:15.0.0_64only-latest`) per lab, TLS, the Linux reference client `openmcx-client:mcdemerg-ce06d65`
 as client-d on `fin-pm`. Each lab was created with `--server-image openmcx-all:mcdpre-800c657` and its own host ports
 in 21000-21999 (`--sip-port`, `--idms-port`, `--proxy-port`, `--kms-port`, `--admin-port`, `--credentials-port`), at
@@ -462,7 +462,7 @@ Fixed in this run:
 
 ## Server fixes (2026-11-26)
 
-The server faults found on the Android labs (CONFORMANCE.md, "Deviations and limits") are fixed on openmcx-server
+The server faults found on the Android labs (CONFORMANCE.md, "Deviations and limits") are fixed on openmcs-server
 branch `android-server-faults` (not yet on the server's main): srvfix-a (MCData, a3db6b4), srvfix-b (MCPTT, be65d35),
 srvfix-c (affiliation and the SIP core's reg event, c29be0a with `openmcx-kamailio:6.1.4-13`), merged at 0c5e503.
 Branch `android-srvfix` (from `android-parity` 6a29006) updates the client and the scenarios to expect the fixed
@@ -526,7 +526,7 @@ Then open (server), both fixed since on `android-server-faults` at 02f11ee ("Fin
 
 ## Final regression on the server fixes (2026-11-26)
 
-Branch `android-srvfix` against the completed server fixes: openmcx-server branch `android-server-faults` at bb306f0
+Branch `android-srvfix` against the completed server fixes: openmcs-server branch `android-server-faults` at bb306f0
 (not yet on the server's main), image `openmcx-all:srvfix-d-bb306f0`, SIP core `openmcx-kamailio:6.1.4-14` (Kamailio
 patch 0010), fixture from that checkout. Each lab was created with `lab/androidlab.py create --openmcx <srvfix
 checkout> --server-image openmcx-all:srvfix-d-bb306f0` and its own host ports in 22000-22089, three redroid 15 clients
@@ -590,7 +590,7 @@ No server fault found in this run.
 
 ## Protected ad hoc calls (2026-11-26)
 
-Branch `android-adhoc-e2e` against openmcx-server branch `adhoc-e2e` (6c4ddd3, 7ef0488): end-to-end protected MCPTT and
+Branch `android-adhoc-e2e` against openmcs-server branch `adhoc-e2e` (6c4ddd3, 7ef0488): end-to-end protected MCPTT and
 MCVideo ad hoc group calls (TS 24.379 §17.2.2.1.1, §17.2.2.1.2, §17.4.2.2 step 11; TS 24.281 §22.2.2.1.1, §22.2.2.1.2,
 §22.4.2.2; TS 33.180 §5.7, §7.3). Image `openmcx-all:adhoc-e2e-6c4ddd3` (`openmcx-all:srvfix-d-bb306f0` with the
 MCPTT and MCVideo servers of 6c4ddd3), fixture from that checkout: on a protected lab it adds the preconfigured group
@@ -705,7 +705,7 @@ Not client faults (the evidence is in the run directories):
   `send_message kind=emergency_alert_area` is not mapped on the real-server SS. The client raises the alert on the
   notice by itself (S14, S44 above: the alert with no user request).
 - **P.5.1 (suite):** the driver's `adhoc_alert` sets no position before the alert (its group alert does), and the
-  criterion `organization=mcx.test` is not one the OpenMCX servers take (`affiliated:<group>` or `member:<group>`;
+  criterion `organization=mcx.test` is not one the OpenMCS servers take (`affiliated:<group>` or `member:<group>`;
   403 warning 187). With both changed, P.5.1 Pass.
 - **Pre-established sessions left at the server (server or suite):** 6.1.1.5, 6.1.2.14 and 6.2.18 pre-establish a
   session and do not release it; the next test's `switch_on` force-stops the app, and the MCPTT server keeps the old
@@ -724,7 +724,7 @@ extended). App unit tests 15 passed, `:app:assembleDebug` built, `tests/test_and
 | `q1loc` | `--location --functional-alias --location-rules --priority --mcvideo --mcvideo-priority client-a=7:4 --mcvideo-priority client-b=5` | S1, V1-V4, V6, S13, S14, S17, S40-S45 | 132 of 132 (S17 now checks alice's group call INVITE presents her alias) |
 | `q1ps` | `--private-services --priority` | S1, S32-S39 | 98 of 98 (S33 now expects bob's local-init call hidden) |
 
-Server image `openmcx-all:adhoc-e2e-6c4ddd3` for the labs, fixture from openmcx-server main.
+Server image `openmcx-all:adhoc-e2e-6c4ddd3` for the labs, fixture from openmcs-server main.
 
 Suite (Android DUT, `--ss openmcx`, lab `drv-q1` from `tools/android-lab-up.py`, image
 `openmcx-all:answer-mode-e7a4a79` for the final runs, results in the suite worktree):
@@ -1006,7 +1006,7 @@ New lab scenarios, in the `private-services` unit, now made with `--pre-establis
 
 | Scenario | What | Checks |
 |---|---|---|
-| S90 | Announced transfer to a user already in a call (§11.1.8.2.3 3)) | alice announces bob's transfer to client-c (client-c's 200 (OK) names its dialog, passed on to alice), then re-INVITEs bob's call with `<transfer-announced-ind>`: the OpenMCX server refuses it 488 (it answers in-call re-INVITEs itself), 3) d) applies; alice completes the first transfer, bob's INVITE has Replaces and takes her call's place at client-c |
+| S90 | Announced transfer to a user already in a call (§11.1.8.2.3 3)) | alice announces bob's transfer to client-c (client-c's 200 (OK) names its dialog, passed on to alice), then re-INVITEs bob's call with `<transfer-announced-ind>`: the OpenMCS server refuses it 488 (it answers in-call re-INVITEs itself), 3) d) applies; alice completes the first transfer, bob's INVITE has Replaces and takes her call's place at client-c |
 | S91 | Announced transfer over pre-established sessions | 1) alice's held call over her session (hold re-INVITE in the session's dialog, REFER "BYE" after the success, session kept); 2) bob, the transferred user, over his session; 3) client-c, the target, over its session (Connect: no dialog named, 2) d)) |
 
 | Lab (`tools/regress.py`, server `openmcx-all` from server main d0c7cf3) | Scenarios | Result |
@@ -1056,7 +1056,7 @@ service's failure no longer stops the others).
 
 ## Announced transfer completed against the server (branch `test/b4-transfer`, 2026-12-07)
 
-The OpenMCX server (`test/b4-transfer`) now passes the §11.1.8.2.3 3) re-INVITE on to the target and its
+The OpenMCS server (`test/b4-transfer`) now passes the §11.1.8.2.3 3) re-INVITE on to the target and its
 `<replaces-header-value>` back, names a target's pre-established session for a call offered to it by Connect, answers
 the REFER of an announcing call over the requester's own session once the target has answered (with the value), and
 takes a Replaces naming a target's session. S90 and S91 now expect the full announced transfer; no app code changed.

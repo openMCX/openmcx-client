@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MC client: construction, start-up (profiles, group document, keys, SIP registration), the run loop, the
@@ -992,7 +992,7 @@ void Client::provision_identity_keys() {
 }
 
 //------------------------------------------------------------------------------
-// openmcx-server prototype/resiprocate/PLAN.md phase 4: the sockets whose packets end the run loop's SIP wait: floor
+// openmcs-server prototype/resiprocate/PLAN.md phase 4: the sockets whose packets end the run loop's SIP wait: floor
 // control and audio, the live audio input, the MCVideo call, the multicast, MBMS and MCVideo multicast sockets, the
 // pre-established session's RTCP and the IP connectivity tunnel.
 std::vector<int> Client::wake_sockets() const {
