@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.alert
@@ -133,7 +133,7 @@ class AlertCenter(
     }
 
     companion object {
-        /** A person's name from their MC IDs, which the OpenMCX provisioning gives a per-service suffix. */
+        /** A person's name from their MC IDs, which the OpenMCS provisioning gives a per-service suffix. */
         fun person(id: String) = id.removePrefix("sip:").substringBefore('@')
             .removeSuffix(".mcptt").removeSuffix(".mcdata").removeSuffix(".mcvideo")
 

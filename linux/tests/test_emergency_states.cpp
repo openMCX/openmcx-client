@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCPTT client's emergency and imminent peril group states and its emergency alert states (TS 24.379

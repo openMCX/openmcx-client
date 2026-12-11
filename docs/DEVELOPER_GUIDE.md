@@ -1,12 +1,12 @@
-# The OpenMCX clients: developer guide
+# The OpenMCS clients: developer guide
 
-This guide is for a developer joining the OpenMCX clients. It explains how the three clients in this repository are
+This guide is for a developer joining the OpenMCS clients. It explains how the three clients in this repository are
 built, how a request flows through the Linux client, which 3GPP state machines the code implements and where, and how
 to add or fix a procedure. It describes the code as it is; what each client supports is listed in the
 [Linux client feature list](../linux/docs/FEATURES.md), the [dispatcher README](../dispatcher/README.md) and the
 [Android README](../android/README.md).
 
-Specification versions are those of the single source of truth, openMCX/ssot-specs (branch `v19`), which the source
+Specification versions are those of the single source of truth, openMCS/ssot-specs (branch `v19`), which the source
 file headers cite: TS 24.379 V19.7.0, TS 24.380 V19.2.0, TS 24.282
 V19.7.0, TS 24.582 V19.0.0, TS 24.281 V19.6.0, TS 24.581 V19.2.0, TS 26.281 V19.0.0, TS 33.180 V19.4.0, TS 24.481
 V19.3.0, TS 24.482 V19.1.0, TS 24.484 V19.6.0, TS 24.545 V19.4.0 and TS 23.379 V19.11.0, all Release 19.
@@ -29,7 +29,7 @@ V19.3.0, TS 24.482 V19.1.0, TS 24.484 V19.6.0, TS 24.545 V19.4.0 and TS 23.379 V
 
 | Client | Directory | Language | What it is |
 |---|---|---|---|
-| `mcx-client` | [`linux/`](../linux) | C++20 | A headless on-network MC UE in a container, driven by commands; the client of the openmcx-server lab scenarios |
+| `mcx-client` | [`linux/`](../linux) | C++20 | A headless on-network MC UE in a container, driven by commands; the client of the openmcs-server lab scenarios |
 | Dispatcher | [`dispatcher/`](../dispatcher) | Go, JavaScript | A position in the browser: a Go web service that runs `mcx-client` as its engine |
 | Android app | [`android/`](../android) | Kotlin | A native Android MC UE with its own protocol engine |
 
@@ -41,9 +41,9 @@ and migration are not implemented in any of them.
 - **The dispatcher reuses the Linux client.** Its image is built `FROM` the `openmcx-client` image and runs
   `/usr/local/bin/mcx-client` as a child process ([`dispatcher/Dockerfile`](../dispatcher/Dockerfile)). The Go service
   holds no protocol code; it sends engine commands and reads the engine's status file (section 5).
-- **The Linux client shares protocol libraries with the servers.** `mcx-client` is built against an openmcx-server
-  checkout ([github.com/openMCX/openmcx-server](https://github.com/openMCX/openmcx-server)), found through the CMake
-  cache variable `OPENMCX_SERVER_DIR` (default `../../openmcx-server` from `linux/`). [`linux/CMakeLists.txt`](../linux/CMakeLists.txt)
+- **The Linux client shares protocol libraries with the servers.** `mcx-client` is built against an openmcs-server
+  checkout ([github.com/openMCS/openmcs-server](https://github.com/openMCS/openmcs-server)), found through the CMake
+  cache variable `OPENMCX_SERVER_DIR` (default `../../openmcs-server` from `linux/`). [`linux/CMakeLists.txt`](../linux/CMakeLists.txt)
   adds that checkout as a subdirectory and links its `mcx_sip` library, which brings `mcx_core` and `mcx_keying`.
   From the server repository the client takes:
   - the SIP engine (`SipEngine`, built on reSIProcate) with registration, PUBLISH, SUBSCRIBE, INVITE sessions and the body
@@ -55,7 +55,7 @@ and migration are not implemented in any of them.
   - the process runtime: configuration loading (`load_config`), the control FIFO (`Control`), the status file
     (`write_status`), the JSON event log (`event`) and the command-line parser (`arguments`).
 
-  Build the client from the same openmcx-server commit as the server image under test.
+  Build the client from the same openmcs-server commit as the server image under test.
   [`linux/tools/build-image`](../linux/tools/build-image) copies the server's `CMakeLists.txt`, `include/`, `src/` and
   `tools/healthcheck.py` into a staging directory beside the client sources, because the Docker build takes a single
   context.
@@ -124,7 +124,7 @@ server's PSI.
 | `core/commands.cpp` | The command interface: `Client::command`, `Client::run_command` and the MCPTT commands |
 | `core/sip_dispatch.cpp` | `Client::incoming`: protection checks of every incoming SIP request, then `incoming_clear` |
 | `core/tokens.cpp` | IdMS sign-in (`login`, `obtain_tokens`), refresh tokens, token renewal and re-authorisation |
-| `core/activation.cpp`, `activation.hpp` | MCX Admin activation from a one-time URL (OpenMCX provisioning, not 3GPP) |
+| `core/activation.cpp`, `activation.hpp` | MCX Admin activation from a one-time URL (OpenMCS provisioning, not 3GPP) |
 | `core/xml_protection.cpp` | MCPTT and MCVideo XML confidentiality and integrity protection under the CSK |
 | `core/protected_call.cpp` | PCK offer and acceptance, the GMK subscription (`subscribe_keys`), protected floor transmission |
 | `core/group_management.cpp` | Group management client (TS 24.481) and configuration management client (TS 24.484) |
@@ -581,7 +581,7 @@ To add a transition:
    `mcdata_priority_response` does.
 4. If a new machine is added, add its `int` member in `client.hpp` beside its service's state, a `*_name` function and
    a status key, and reset it where the call or session ends (`clear_call_state` for MCPTT calls).
-5. Add or extend a lab scenario in openmcx-server that drives the procedure and checks the status key and the wire
+5. Add or extend a lab scenario in openmcs-server that drives the procedure and checks the status key and the wire
    messages (section 7).
 
 ### 3.4 The same states in the dispatcher and the Android app
@@ -760,7 +760,7 @@ that `app` implements, so its unit tests run on the JVM (`tools/gradle-docker.sh
 
 | Aspect | Android (`android/core`) | Linux (`linux/`) |
 |---|---|---|
-| SIP | Own stack (`sip/`), one outbound TLS flow with `+sip.instance` and `reg-id`, CRLF keepalives; the phone never listens | reSIProcate-based `SipEngine` from openmcx-server; a listening Contact, or RFC 5626 with `sip.outbound` |
+| SIP | Own stack (`sip/`), one outbound TLS flow with `+sip.instance` and `reg-id`, CRLF keepalives; the phone never listens | reSIProcate-based `SipEngine` from openmcs-server; a listening Contact, or RFC 5626 with `sip.outbound` |
 | Concurrency | Kotlin coroutines, `StateFlow` state | One run loop |
 | Floor | `FloorParticipant`, no queueing | `FloorParticipantTimers` with queueing |
 | Speech | Platform AMR-WB (`MediaCodec`), `AudioRecord`/`AudioTrack` | AMR-WB libraries in the image, WAV files or live PCM |
@@ -803,20 +803,20 @@ failure up to the last.
 | `linux/tests/test_client_rules.cpp` | The stateless rules in `client_rules.hpp`: disposition notifiers, Warning codes, refresh token refusal, percent-decoding, profile groups, floor message names | `build/test_client_rules` (CTest `client_rules`) |
 | `linux/tests/test_binary.py` | The executable exists and refuses to start without `--config` | In the image build, against the built binary |
 | `dispatcher/service/*_test.go` | API command mapping and position handling against a fake engine | `go test` in the dispatcher image build |
-| `dispatcher/lab/` | Dispatcher scenarios (DSP-…, DM-…) and browser checks | Against a lab from openmcx-server ([dispatcher README](../dispatcher/README.md#lab-test)) |
+| `dispatcher/lab/` | Dispatcher scenarios (DSP-…, DM-…) and browser checks | Against a lab from openmcs-server ([dispatcher README](../dispatcher/README.md#lab-test)) |
 | `android/core/src/test`, `android/tests/` | Android unit tests and phone scenarios | See the [Android README](../android/README.md#build) |
 
 A local build and the unit tests in the dev image are shown in the [Linux client README](../linux/README.md#build-and-test).
 
-### 7.2 Behaviour: the openmcx-server labs
+### 7.2 Behaviour: the openmcs-server labs
 
 The behaviour of `mcx-client` is tested by the lab scenarios of
-[openmcx-server](https://github.com/openMCX/openmcx-server): its regression tool starts the servers and several
+[openmcs-server](https://github.com/openMCS/openmcs-server): its regression tool starts the servers and several
 `openmcx-client` containers per lab (`--client-image`), sends commands with `mcx-client --command`, and checks the
-clients' status files and, in many scenarios, the captured SIP and media traffic. The openmcx-server tutorials use the same images. A change in
+clients' status files and, in many scenarios, the captured SIP and media traffic. The openmcs-server tutorials use the same images. A change in
 the client is therefore tested by:
 
-1. building the client image from the openmcx-server commit under test;
+1. building the client image from the openmcs-server commit under test;
 2. running the scenarios that cover the procedure, and adding one when the procedure is new: commands to drive it,
    status keys and wire messages to check it, including the negative case;
 3. running the full regression before the change goes to `main`.
@@ -826,21 +826,21 @@ the client is therefore tested by:
 ### 8.1 Build
 
 Docker is the only build requirement; nothing is installed on the host. The client image builds against
-openmcx-server checked out beside this repository (`../openmcx-server`; `--server <path>` if it is elsewhere).
+openmcs-server checked out beside this repository (`../openmcs-server`; `--server <path>` if it is elsewhere).
 
 ```bash
-linux/tools/build-image -t openmcx-client:<tag> [--server <openmcx-server checkout>]
+linux/tools/build-image -t openmcx-client:<tag> [--server <openmcs-server checkout>]
 docker build -t openmcx-dispatcher:<tag> --build-arg CLIENT_IMAGE=openmcx-client:<tag> dispatcher
 android/tools/gradle-docker.sh :app:assembleDebug
 ```
 
-The client image builds in `openmcx-dev:0.6` (from openmcx-server), runs `test_binary.py`, and ships a stripped binary
+The client image builds in `openmcx-dev:0.6` (from openmcs-server), runs `test_binary.py`, and ships a stripped binary
 on Ubuntu 24.04 with the run-time libraries (libsrtp2, opencore-amrwb, vo-amrwbenc, OpenH264, libcurl, libxml2) and
 the lab health check ([Dockerfile](../linux/docker/Dockerfile)).
 
 ### 8.2 Coding style
 
-The repository follows the OpenMCX coding style of openmcx-server (`docs/CODING_STYLE.md` there), with the same
+The repository follows the OpenMCS coding style of openmcs-server (`docs/CODING_STYLE.md` there), with the same
 `.clang-format`, `.clang-tidy` and `ruff.toml` ([linux/docs/CODING_STYLE.md](../linux/docs/CODING_STYLE.md)).
 `linux/tools/format [--check]` and `linux/tools/lint [--strict] [cpp|py]` run in the `openmcx-lint:0.1` image;
 `tools/check-names.py` reports single-letter Python names.
@@ -856,8 +856,8 @@ What the code shows in practice:
   cited where a function implements some of them (`TS 24.379 clause 11.1.1.2.1.1 step 11`).
 - **Lower-case** `clause`, `table`, `annex`, `section`; the spec's own names for messages, fields, states and timers
   (`Floor Request`, 'U: has permission', `T101`).
-- **Not 3GPP**: functions that implement no procedure start with `// Helper:`; OpenMCX-specific behaviour says so
-  (`OpenMCX, not 3GPP` in the comment, as in `core/activation.cpp`); test aids are marked "Test aid".
+- **Not 3GPP**: functions that implement no procedure start with `// Helper:`; OpenMCS-specific behaviour says so
+  (`OpenMCS, not 3GPP` in the comment, as in `core/activation.cpp`); test aids are marked "Test aid".
 - **Deviations** are marked `// Deviation from TS … clause …: … because …` (see `mcdata/message_store.cpp`), gaps
   `// Not implemented: TS … clause …`.
 
@@ -865,8 +865,8 @@ What the code shows in practice:
 
 The clients follow the Release 19 text. When the code and the specification disagree, the code is fixed; where the
 code must differ, the deviation is marked as above. Errors found in the specification text itself are listed with
-proposed corrections in openmcx-server's
-[3GPP correction candidates](https://github.com/openMCX/openmcx-server/blob/main/docs/3GPP_CORRECTION_CANDIDATES.pdf);
+proposed corrections in openmcs-server's
+[3GPP correction candidates](https://github.com/openMCS/openmcs-server/blob/main/docs/3GPP_CORRECTION_CANDIDATES.pdf);
 where the text is ambiguous the clients follow the same reading as the server.
 
 Checklist for adding or fixing a procedure in the Linux client:
@@ -891,7 +891,7 @@ when it helps:
 linux: MCVideo transmission end on-network with Transmission end request (TS 24.581 6.2.4.5.3)
 linux: functional alias status subscription and outcome by NOTIFY (TS 24.379 9A.2.1)
 Android APK: rebuild with the TS 26.179 AMR-WB offer and mode-set handling
-README: links to openmcx-server's tutorials/ (the folder was renamed)
+README: links to openmcs-server's tutorials/ (the folder was renamed)
 ```
 
 Prefixes in use: `linux:`, `Android:`, `Android APK:`, `Dispatcher page:`, `Clients:` (several clients), `README:`,
@@ -916,7 +916,7 @@ Prefixes in use: `linux:`, `Android:`, `Android APK:`, `Dispatcher page:`, `Clie
 | KMS | Key management server (TS 33.180) |
 | MC, MCX | Mission critical; MCX is MCPTT, MCData and MCVideo together |
 | MCData, MCPTT, MCVideo | Mission critical data, push to talk, video |
-| MCX Admin | OpenMCX's provisioning tool, which activates clients from a link or QR code (not 3GPP) |
+| MCX Admin | OpenMCS's provisioning tool, which activates clients from a link or QR code (not 3GPP) |
 | MDEA, MDEG, MDEGC, MDIG, MDIGC, MDEPC | MCData emergency and imminent peril state machines (TS 24.282 annex G.4) |
 | MEPC, MEPP, MPEA | MCPTT emergency private call, emergency private priority and private emergency alert state machines (TS 24.379 annexes G.11, G.10, G.12) |
 | MIKEY-SAKKE | Key transport by I_MESSAGE, used for CSK upload and PCK distribution |

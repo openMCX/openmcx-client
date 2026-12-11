@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCVideo client's stored data, caches, timers and key handling that no capture shows (the internal

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo media over an MBMS subchannel (TS 24.581 clause 10.3): a Map Group To Bearer message ("MCV3") received over

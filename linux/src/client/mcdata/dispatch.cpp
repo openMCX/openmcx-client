@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData client: incoming SIP MESSAGE requests (SDS, notifications, FD, emergency and in-progress state

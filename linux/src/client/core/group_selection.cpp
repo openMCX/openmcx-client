@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The remote change of a user's selected group, one implementation for MCPTT (TS 24.379 clause 10.1.4.2) and MCVideo

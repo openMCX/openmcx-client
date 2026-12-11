@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Outgoing private calls (with or without floor control, emergency, to a functional alias), first-to-answer calls
@@ -273,7 +273,7 @@ void Client::private_call_answered(const std::string &target, const SipResponse 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 11.1.8.2.3 steps 2 b) to 2 d): the 2xx to the call announcing a transfer, or over the
 // pre-established session the 2xx to its REFER, which the participating function holds until the target's answer and
-// gives its MCPTT-Info (openmcx-server docs/LIMITATIONS.md): the target's dialog (<replaces-header-value>) for the
+// gives its MCPTT-Info (openmcs-server docs/LIMITATIONS.md): the target's dialog (<replaces-header-value>) for the
 // transferred user's call. A 2xx without one leaves a value an earlier 2xx of the same call gave.
 void Client::announced_target_answered(const std::string &target, const SipResponse &response) {
   if (!held_ || target != announced_target_) return;

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Ad hoc group calls: call setup, participant modification and the ad hoc group emergency alert (MCPTT client side).

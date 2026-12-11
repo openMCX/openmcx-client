@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The MCData signalling and payload messages of TS 24.282 clause 15 as the client codes them (openmcx-server
+// The MCData signalling and payload messages of TS 24.282 clause 15 as the client codes them (openmcs-server
 // src/protocol/mcdata.cpp, used by src/client/mcdata/service.cpp, media.cpp, alert.cpp, file_distribution.cpp,
 // release.cpp and dispatch.cpp):
 // - every message the client sends (SDS SIGNALLING PAYLOAD, DATA PAYLOAD, SDS NOTIFICATION, FD SIGNALLING PAYLOAD,

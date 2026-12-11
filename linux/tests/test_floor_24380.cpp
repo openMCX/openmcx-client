@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCPTT client's floor participant (TS 24.380 clause 6.2.4, 'Floor participant state transition
@@ -11,7 +11,7 @@
 // commands, and the call's SIP to Client::incoming, the recorded response handlers and Client::call_state.
 //
 // How the client keeps the participant (read from the client only to know where to look): Client::floor_timers_ (the
-// libmcx FloorParticipantTimers of openmcx-server include/mcx/floor.hpp): its state(), the T100/T101 (and T104)
+// libmcx FloorParticipantTimers of openmcs-server include/mcx/floor.hpp): its state(), the T100/T101 (and T104)
 // retransmissions and their counters' expiry seen through tick(), T103 (End of RTP media) through
 // remote_media_active(); 'Start-stop' is the call's absence: no call media (Client::remote_), a fresh instance (no
 // state but the initial one, no timer). The Audio SSRC of the granted party is Client::receive_ssrc_ (and the talkers

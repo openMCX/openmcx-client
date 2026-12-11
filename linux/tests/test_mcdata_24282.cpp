@@ -1,11 +1,11 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of the MCData client (TS 24.282) behaviour that a capture alone does not pin down, driven in-process
 // (tests/client_harness.hpp). First: the KMS Redirect Response to the INVITE of a one-to-one MCData communication over
 // the media plane (TS 24.282 clauses 9.2.4.2.4 3), 9.2.3.2.4 3)d) with TS 33.180 clause 5.2.8.2.5). The engine ends
-// the dialog of a failed INVITE before the response reaches its handler (RFC 3261 13.2.2.3; openmcx-server
+// the dialog of a failed INVITE before the response reaches its handler (RFC 3261 13.2.2.3; openmcs-server
 // SipEngine: terminate(), then dispatch_response()), so the handler must not depend on what the dialog's end clears.
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), IETF RFC 3261.
@@ -592,7 +592,7 @@ void test_pck_forget(KmsStandIn &kms) {
 
 //------------------------------------------------------------------------------
 // TS 24.582 clauses 6.1.1.2.1 and 7.1.2.1 with RFC 4975 section 5.1, on the MSRP endpoint the client sends its SDS and
-// files with (openmcx-server src/media/msrp.cpp), against a raw MSRP peer that answers each chunk itself:
+// files with (openmcs-server src/media/msrp.cpp), against a raw MSRP peer that answers each chunk itself:
 //   - p4 1.-2. ("shall send further MSRP SEND requests as necessary; shall wait for a 200 (OK) response to each MSRP
 //     SEND request sent"): the next chunk only after the 200 to the one before;
 //   - p5 1. (7.1.2.1 p4 1.): a non-200 response: the further chunks are not sent, the message reported refused;
@@ -697,7 +697,7 @@ void test_msrp_chunk_wait(KmsStandIn &) {
 
 //------------------------------------------------------------------------------
 // TS 24.582 clauses 6.1.1.2.1 p1 4., p2 and 7.1.2.1 p1 4., p2 (TS 37.579-1 table 5.3C.2.3-1 steps 7-8), on the MSRP
-// endpoint the client sends its SDS and files with (openmcx-server src/media/msrp.cpp), against a raw MSRP peer: the
+// endpoint the client sends its SDS and files with (openmcs-server src/media/msrp.cpp), against a raw MSRP peer: the
 // active endpoint's empty binding SEND asks for its response (no "Failure-Report: no", RFC 4975 section 7.1.1), and
 // the SDS or file is sent "on receiving MSRP 200 (OK) response to the first MSRP SEND request", not before.
 void test_msrp_bind_wait(KmsStandIn &) {

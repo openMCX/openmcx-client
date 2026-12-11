@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher monitoring several groups (TS 24.379 clause 9.2.1.2: affiliated to groups besides the selected one),

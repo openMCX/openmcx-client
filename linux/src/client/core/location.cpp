@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Location procedures of the MCPTT and MCData clients (TS 24.379 clauses 12.1.1.4, 12.1.1.6, 13.3;

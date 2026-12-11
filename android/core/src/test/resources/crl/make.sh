@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Makes the test-only CA, certificates and CRLs of CrlTest (TS 33.310 clauses 6.1a, 6.1.3a and 6.3.1), valid for 100
@@ -12,10 +12,10 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ca="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign,cRLSign"
-openssl req -x509 $ca -subj '/O=OpenMCX test/CN=CRL test CA' -keyout "$work/ca.key" -out ca.crt
-openssl req -x509 $ca -subj '/O=OpenMCX test/CN=CRL test CA' -keyout "$work/other.key" -out other-ca.crt
+openssl req -x509 $ca -subj '/O=OpenMCS test/CN=CRL test CA' -keyout "$work/ca.key" -out ca.crt
+openssl req -x509 $ca -subj '/O=OpenMCS test/CN=CRL test CA' -keyout "$work/other.key" -out other-ca.crt
 for name in leaf leaf-nodp; do
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/O=OpenMCX test/CN=crl.test" \
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/O=OpenMCS test/CN=crl.test" \
     -keyout "$work/$name.key" -out "$work/$name.csr"
   printf '%s\n' 'subjectAltName=DNS:crl.test' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' \
     > "$work/$name.ext"

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.location
@@ -12,7 +12,7 @@ import org.junit.Test
 
 /**
  * The location rules (TS 24.379 §9A.2.1.4, §9.2.1.7.2, §9.2.1.7.3, §9.2.1.2; TS 24.282 §22.2.1.4, §8.2.6.2, §8.2.2,
- * §22.2.1.2), with the profile and group documents of the OpenMCX server library's tests (tests/test_protocol.cpp).
+ * §22.2.1.2), with the profile and group documents of the OpenMCS server library's tests (tests/test_protocol.cpp).
  */
 class LocationRulesTest {
     private fun corner(lat: Double, lon: Double, p: String = "") =

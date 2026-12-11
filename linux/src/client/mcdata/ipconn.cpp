@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData IP connectivity, MCData client side: session control and the GRE-in-UDP tunnel (member functions of Client).

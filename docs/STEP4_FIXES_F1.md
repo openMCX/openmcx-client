@@ -35,7 +35,7 @@ location-info 1236). Without the location it stays under 4096, which is why the 
 works (P.12.13).
 
 Both calls build the list in `Client::pre_session_refer_call` with the protocol library's `refer_resource_list_part`
-(openmcx-server `src/protocol/refer.cpp`). That function applies `conference_uri()` (`src/protocol/xml_support.cpp`,
+(openmcs-server `src/protocol/refer.cpp`). That function applies `conference_uri()` (`src/protocol/xml_support.cpp`,
 at most 4096 characters, "invalid conference URI") to the whole entry URI, so the client refused before sending.
 RFC 3261, RFC 4826 and RFC 5366 set no such bound, and the spec requires these bodies in the URI.
 
@@ -44,4 +44,4 @@ only the entry's target. So the client now builds the same resource list itself 
 `mcptt/pre_established.cpp`): the entry URI still comes from `refer_entry_uri` (target checked), the list is capped at
 64 entries and at the 64 KiB protocol body bound, and there is no 4096 cap on the URI. This is a unit-test result only:
 no lab run was made. The library's writer (`refer_resource_list_of`) still has the cap for its other callers (the ad
-hoc REFERs of `core/adhoc_refer.hpp`). Raising it there would be a change to openmcx-server.
+hoc REFERs of `core/adhoc_refer.hpp`). Raising it there would be a change to openmcs-server.

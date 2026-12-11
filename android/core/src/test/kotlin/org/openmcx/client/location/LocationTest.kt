@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.location
@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 
-/** Ported from the OpenMCX server's tests/test_location.cpp: the same known answers and the same trigger scenario. */
+/** Ported from the OpenMCS server's tests/test_location.cpp: the same known answers and the same trigger scenario. */
 class LocationTest {
     private fun near(a: Double, b: Double, tolerance: Double) = abs(a - b) <= tolerance
     private fun square(lat: Double, lon: Double, half: Double) = Area(polygon = listOf(Point.at(lat - half, lon - half),

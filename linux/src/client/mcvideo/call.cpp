@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo calls: priority conditions, emergency alerts, incoming MESSAGEs, private calls and calls to the server

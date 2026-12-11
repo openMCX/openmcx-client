@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.sip
@@ -58,7 +58,7 @@ data class DigestCredentials(val header: String, val rspauth: String? = null, va
      * TS 33.203 clause N.2.1.1 (SM12): "the UE shall calculate the expected response from the HN ... To authenticate
      * the HN, the UE shall compare its expected response to the response provided by the HN." True when
      * [authenticationInfo] (the Authentication-Info of the 2xx) carries that response with this request's cnonce and
-     * nonce count; also when the credentials were made without qop (a registrar that offers none, as OpenMCX 1.0.0,
+     * nonce count; also when the credentials were made without qop (a registrar that offers none, as OpenMCS 1.0.0,
      * gives nothing to compare).
      */
     fun networkAuthenticated(authenticationInfo: String?): Boolean {

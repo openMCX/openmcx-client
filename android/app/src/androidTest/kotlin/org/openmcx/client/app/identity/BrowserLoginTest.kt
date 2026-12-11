@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.identity
@@ -32,7 +32,7 @@ import kotlin.concurrent.thread
  * The interactive login on a real device: the authorization request opens in a Custom Tab
  * (the system browser), the IdMS redirects the browser to the app's loopback redirect URI
  * (RFC 8252 §7.3), and the app exchanges the code. The IdMS here is a minimal one in the test
- * process, standing in for an IdMS with a login page (the OpenMCX lab IdMS has none). Its
+ * process, standing in for an IdMS with a login page (the OpenMCS lab IdMS has none). Its
  * authorization endpoint answers as for a user who has already signed in.
  *
  * The app's own requests (discovery, token, JWKS) go over TLS (TS 33.180 §6.1.1), to the test certificate of

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The MCData pre-established session (TS 24.282 §18.3, §9.2.5; TS 24.582 §12) against a fake participating MCData
- * function that behaves as openmcx-server's src/mcdata/pre_established.cpp: it answers "passive" and keeps listening on
+ * function that behaves as openmcs-server's src/mcdata/pre_established.cpp: it answers "passive" and keeps listening on
  * the session's MSRP URI, the client connecting anew for each communication.
  */
 class PreEstablishedTest {

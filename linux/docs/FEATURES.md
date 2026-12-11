@@ -1,7 +1,7 @@
-# The OpenMCX Linux client features
+# The OpenMCS Linux client features
 
 What the Linux client `mcx-client` supports, and how it is verified. It is an on-network MC service client for the
-[OpenMCX servers](https://github.com/openMCX/openmcx-server), written from the 3GPP Release 19 specifications: a
+[OpenMCS servers](https://github.com/openMCS/openmcs-server), written from the 3GPP Release 19 specifications: a
 headless MC UE in a container, driven by commands. This page is a map, not a conformance claim: see
 [what it does not do](#what-is-not-supported).
 
@@ -10,7 +10,7 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
 | **Form** | Container image `openmcx-client`, one MC UE per container |
 | **Driven by** | Commands (`mcx-client --command ...`) and a status file |
 | **Services** | MCPTT, MCData, MCVideo, in one MC system |
-| **Verified by** | The lab scenarios of openmcx-server, which run this client in every lab |
+| **Verified by** | The lab scenarios of openmcs-server, which run this client in every lab |
 
 ## Common
 
@@ -28,7 +28,7 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   offered. The 2xx to a REGISTER answered with qop "auth" has to carry the home network's response digest
   (Authentication-Info, clauses N.2.1.1 and N.2.2.2): without a valid one the registration fails ("SIP registration:
   403", the engine's "Network authentication failed") and is not refreshed. A registrar that offers no qop (an
-  OpenMCX 1.0.0 SIP core) is accepted as before. The client's TLS certificate is sent only where the SIP core asks
+  OpenMCS 1.0.0 SIP core) is accepted as before. The client's TLS certificate is sent only where the SIP core asks
   for it (the default; not with the site's `"client_certificates": "none"`, annex O.2.1).
 - **Certificate revocation** (TS 33.310 clauses 6.1a, 6.3.1, 7.1 and 7.6, TS 33.180 clause 6.1.1; `mcx/crl.hpp` of
   the server repository): the HTTPS servers' and the SIP core's certificates that name a CRL distribution point are
@@ -48,7 +48,7 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
 - **Behind a NAT** (RFC 6263 sections 4.3 and 4.6; off unless `media.nat_keepalive_s` is set): in an MCPTT call the
   client sends keepalives on its floor control and speech ports (an RTCP receiver report without report blocks,
   under the floor key when floor control is protected; an RTP header with a payload type the session does not use),
-  from which a server that latches (openmcx-server `media.latching`, RFC 4961) learns its address.
+  from which a server that latches (openmcs-server `media.latching`, RFC 4961) learns its address.
   `media.server_source` `port` accepts the server's packets from a rewritten address.
 - **Location** (TS 24.379 clause 13, TS 24.282 clause 17, TS 24.281 clause 18): configurations, triggers, reports and
   requests, for each service.
@@ -58,10 +58,10 @@ headless MC UE in a container, driven by commands. This page is a map, not a con
   calls kept re-keyed), and a CSK the server has not renewed 30 s before its Expiry time is replaced by a renewed
   service authorisation (integrity protection only, where TS 24.379 clause 7.3.7 lets the server send no key download;
   always for MCData, whose server sends none). The MCData CSK replaced still opens what is received, within its Expiry
-  time, until the server answers and for 30 s after its 200 (OK) (OpenMCX's choice; no specification gives a grace
+  time, until the server answers and for 30 s after its 200 (OK) (OpenMCS's choice; no specification gives a grace
   period).
 
-Everything the OpenMCX servers offer, as their [feature list](https://github.com/openMCX/openmcx-server/blob/main/docs/FEATURES.md)
+Everything the OpenMCS servers offer, as their [feature list](https://github.com/openMCS/openmcs-server/blob/main/docs/FEATURES.md)
 has it: the lab scenarios run each server feature through this client.
 
 ### MCPTT (TS 24.379, TS 24.380)
@@ -155,7 +155,7 @@ has it: the lab scenarios run each server feature through this client.
   naming each trigger met (clause 6.2.2.2.2), answers to the server's on-demand requests (clause 6.2.3.1), the
   cancellation of the triggers (clause 6.2.5.1), requests for another user's location (clause 6.2.4.1, `seal request
   <MCPTT ID>`) and history reports (clause 6.2.20.2). The server's requests arrive as the answers of a long poll at
-  the request URI of the configuration (an OpenMCX extension; the client has no HTTP listener). Not followed: the
+  the request URI of the configuration (an OpenMCS extension; the client has no HTTP listener). Not followed: the
   PLMN, MBMS service area and MBSFN area triggers, `<valid-period>`, `<any-other-event>`; a request cannot set
   another user's triggers; no CoAP and no SIP binding
 - End-to-end protection: media and floor control (GMK, PCK), XML signalling confidentiality and integrity
@@ -260,5 +260,5 @@ has it: the lab scenarios run each server feature through this client.
 - A jitter buffer with a playout delay, decoder-based loss concealment (the lost speech is silence), and reordering
   or concealment for multi-talker mixing, live audio (`media.live`) and video
 - NAT keepalives for MCVideo, MCData and pre-established sessions; ICE outside pre-established sessions
-- Whatever the OpenMCX servers do not support either: see their
-  [limitations](https://github.com/openMCX/openmcx-server/blob/main/docs/LIMITATIONS.md)
+- Whatever the OpenMCS servers do not support either: see their
+  [limitations](https://github.com/openMCS/openmcs-server/blob/main/docs/LIMITATIONS.md)

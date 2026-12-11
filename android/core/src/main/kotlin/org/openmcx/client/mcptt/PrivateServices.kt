@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -510,7 +510,7 @@ class PrivateServices(private val client: McxClient, private val calls: McpttSer
 
     /**
      * §11.1.9.2.1: forward the ringing incoming private call to [target] (manual input; NOTE 1: manual commencement
-     * only). Step 1: <allow-call-fwd-manual-any> (the OpenMCX servers name it <allow-call-forward-manual-input>);
+     * only). Step 1: <allow-call-fwd-manual-any> (the OpenMCS servers name it <allow-call-forward-manual-input>);
      * the request goes to the caller; once the server accepts it the call is declined with 480 and warning 175.
      */
     suspend fun forward(target: String, toAlias: Boolean = false): ProcedureResult {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher's MCData message store (TS 24.282 clause 21), on a running lab prepared with --mcdata --msgstore

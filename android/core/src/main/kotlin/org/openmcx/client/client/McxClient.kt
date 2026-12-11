@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -2346,7 +2346,7 @@ class McxClient(
         try {
             val keys = keyClients[service] ?: throw KeyError("no key material for the service")
             val csk = keys.acceptCsk(psi(service), mikey)
-            // The CSK replaced stays receive-only for the server's requests already protected under it (an OpenMCX
+            // The CSK replaced stays receive-only for the server's requests already protected under it (an OpenMCS
             // choice, as the Linux client; clause 9.2.1.4 says to discard it), until the next authorisation answer or
             // key download; the calls in progress go on under the new one ([useCsk], RFC 3711 section 3.4).
             csks[service]?.let { cskReplaced[service] = it }

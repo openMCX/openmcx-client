@@ -1,9 +1,9 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 'use strict';
-// OpenMCX dispatcher UI: state from /api/events, actions to /api/command, voice over /api/audio.
+// OpenMCS dispatcher UI: state from /api/events, actions to /api/command, voice over /api/audio.
 const $ = (id) => document.getElementById(id);
 const RATE = 16000, FRAME = 320; // the engine's live audio: 16 kHz s16le, 20 ms frames
 

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -44,7 +44,7 @@ import java.net.InetSocketAddress
 // MediaSession keeps them open at the end). The control channel has one reader, this class's: "MCPC" messages go to the
 // state machine, floor control to the call's floor participant. The offer carries host candidates only (the PARITY_PLAN
 // decision: UDP to the server network, as every Android call): the phone runs no connectivity checks and answers no
-// STUN, so a participating function running ICE finds it failed and sends to the default addresses (the OpenMCX server
+// STUN, so a participating function running ICE finds it failed and sends to the default addresses (the OpenMCS server
 // does: it records the failure only).
 //
 // Lifecycle: as the MCData session (mcdata/PreEstablished.kt): the refresh on the wall clock (Doze), the dialog kept

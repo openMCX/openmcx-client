@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // XML integrity and confidentiality protection of SIP bodies under the client-server key (CSK), MCPTT and MCVideo.

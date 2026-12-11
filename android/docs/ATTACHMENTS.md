@@ -37,13 +37,13 @@ A file can also travel over MSRP, in the SIP session that offers it (TS 24.282 �
   has no GMK, so the file goes and is received in the clear, also on a protected lab. Ad hoc emergency and imminent
   peril files are refused locally.
 - **Functional aliases** (phase 4b, TS 24.282 §22): `fd-media fa=<alias> …` names the alias with
-  `<call-to-functional-alias-ind>` and follows a 300 to the user the server selects. The OpenMCX server does not resolve
+  `<call-to-functional-alias-ind>` and follows a 300 to the user the server selects. The OpenMCS server does not resolve
   an alias on the media plane (CONFORMANCE.md, "Deviations and limits"); an alias among ad hoc participants works.
 - **Code:** `core/…/mcdata/FdMedia.kt`, `McdataMediaService.kt`, `Adhoc.kt`, the MSRP stack in `core/…/msrp/`.
 - **Lab:** S64 in [TEST_REPORT.md](TEST_REPORT.md#phase-4-the-mcdata-media-plane), S84 in
   [TEST_REPORT.md](TEST_REPORT.md#phase-4b-ip-connectivity-enhanced-status-message-store-ad-hoc).
 
-The server side needs openmcx-server with large-file support: `mcx-http-proxy` `--content-request-limit-bytes` and
+The server side needs openmcs-server with large-file support: `mcx-http-proxy` `--content-request-limit-bytes` and
 `--file-transfer-timeout-ms`, the same timeout for `mcx-common --role content`, 413 for an overrunning streamed
 upload, and the group limit not replacing the service limit (see the server's MCData file distribution tests).
 

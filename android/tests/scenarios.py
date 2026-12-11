@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """End-to-end scenarios between Android clients (docs/android/PLAN.md, "Scenarios").
@@ -32,7 +32,7 @@ FGS_PHONE_CALL, FGS_MICROPHONE, FGS_SPECIAL_USE = 0x4, 0x80, 0x40000000  # Servi
 MCPTT = {A: "sip:alice.mcptt@mcx.test", B: "sip:bob.mcptt@mcx.test", C: "sip:client-c.mcptt@mcx.test"}
 MCDATA = {A: "sip:alice.mcdata@mcx.test", B: "sip:bob.mcdata@mcx.test", C: "sip:client-c.mcdata@mcx.test"}
 GROUP = "sip:operations@mcx.test"
-# The preconfigured group whose GMK keys an end-to-end protected ad hoc call on a protected lab (openmcx-server
+# The preconfigured group whose GMK keys an end-to-end protected ad hoc call on a protected lab (openmcs-server
 # tools/prepare-prearranged-test.py add_adhoc_security; TS 24.379 clause 17.4.2.2 step 11).
 ADHOC_SECURITY = "sip:adhoc-security@mcx.test"
 SPEECH = {A: f"{FILES}/speech/alpha.wav", B: f"{FILES}/speech/bravo.wav", C: f"{FILES}/speech/charlie.wav"}
@@ -101,7 +101,7 @@ class Lab:
     def group_call_over(self) -> None:
         """The two phones a scenario checks have left the group call. The others may still be answering the MCPTT
         server's BYE: a new call for the group then gets a new session (TS 24.379 §10.1.1.4.2 steps 9 and 14; fixed on
-        openmcx-server branch android-server-faults, where it joined the session being released, see TEST_REPORT.md
+        openmcs-server branch android-server-faults, where it joined the session being released, see TEST_REPORT.md
         "S16"), so they need not be waited for."""
         self.idle_everywhere([A, B])
 
@@ -1033,7 +1033,7 @@ class Lab:
         self.wait("the aliases are deactivated", lambda: incident_commander not in fa(A)["active"] and duty_officer not in fa(B)["active"])
         self.check("alice and bob deactivate their aliases", True)
 
-    # The reg event package (openmcx-server docs/USAGE.md: the operator commands of the SIP core).
+    # The reg event package (openmcs-server docs/USAGE.md: the operator commands of the SIP core).
     def sip_core(self, *command: str) -> str:
         container = f"{meta(self.name)['project']}-sip-core-1"
         out = subprocess.run(["docker", "exec", container, *command], capture_output=True, text=True, timeout=60)
@@ -1135,7 +1135,7 @@ class Lab:
             fmtp = next((l for l in invite.splitlines() if l.startswith("a=fmtp:MCPTT")), "")
             self.check(f"the INVITE's offer has mc_implicit_request ({label})", "mc_implicit_request" in fmtp, fmtp=fmtp)
             self.check(f"mc_granted is in the offer only next to it ({label})", ("mc_granted" in fmtp) == granted, fmtp=fmtp)
-            # The OpenMCX controlling function accepts the request and does not use mc_granted (TS 24.380 §14.3.4):
+            # The OpenMCS controlling function accepts the request and does not use mc_granted (TS 24.380 §14.3.4):
             # the floor comes by Floor Granted, once.
             self.check(f"the server accepted the implicit request ({label})",
                        call.get("implicit_floor_request") == "accepted", implicit=call.get("implicit_floor_request"))
@@ -2117,7 +2117,7 @@ class Lab:
         released = self.cmd(A, "video-status")["history"][-1]
         self.check("alice releases the ad hoc call (BYE with Reason \"User requested release\")",
                    released["reason"] == "released for everyone", reason=released["reason"])
-        # TS 24.379 clause 6.3.3.2.4 3A), which the OpenMCX MCVideo server applies to MCVideo too: an authorised user's
+        # TS 24.379 clause 6.3.3.2.4 3A), which the OpenMCS MCVideo server applies to MCVideo too: an authorised user's
         # BYE with the Reason "User requested release" releases the ad hoc call for every participant (clause 6.3.3.1.5),
         # whatever the release policy of clause 6.3.8.1 says.
         self.video_idle(android)
@@ -2129,7 +2129,7 @@ class Lab:
             self.check(f"an {level} ad hoc group video call is up as one", call["state"] == "established" and call["priority"] == level, call=call)
             self.wait(f"bob's ad hoc call shows {level}", lambda level=level: (v := self.video(B)) and v["priority"] == level)
             self.check(f"bob receives the {level} ad hoc group call as such", True)
-            # The OpenMCX server's ad hoc re-INVITE changes the participants only (adhoc_modify), not the priority:
+            # The OpenMCS server's ad hoc re-INVITE changes the participants only (adhoc_modify), not the priority:
             # the emergency ends with the call (TS 24.281 clause 6.2.8.1.25).
             self.cmd(A, "video-adhoc-release")
             self.video_idle([A])
@@ -2449,7 +2449,7 @@ class Lab:
     def notification_sent(self, client: str, message_id: str, kind: str) -> None:
         """The client sent its notification by SIP MESSAGE and the server accepted it: 202 (Accepted) from the controlling
         MCData function (TS 24.282 §12.2.3), on either plane (a media-plane SDS's was refused 403 216 before the fix on
-        openmcx-server branch android-server-faults), or 200."""
+        openmcs-server branch android-server-faults), or 200."""
         line = self.wait(f"{client} sends {kind} for {message_id}", lambda: next((e for e in self.cmd(client, "events", "200")
                          if f"sent {kind} for {message_id}" in e), None), timeout=20)
         answer = line.rsplit(": ", 1)[-1]
@@ -2580,7 +2580,7 @@ class Lab:
                 sender.join(100)
                 out = self.last_media(B, "fd", True, f"bob's {decision}.bin ends", lambda c: c["file"] == f"{decision}.bin" and c["state"] != "inviting")
                 # TS 24.282 §10.2.5.4.4: alice's 480 and its warning (110 declined, 231 deferred) answer bob's INVITE
-                # (fixed on openmcx-server branch android-server-faults; it was 487, the warning not passed on).
+                # (fixed on openmcs-server branch android-server-faults; it was 487, the warning not passed on).
                 code = "110" if decision == "decline" else "231"
                 self.check(f"bob's file is refused with alice's 480 and warning {code}", out["state"] == "refused"
                            and out.get("status") == 480 and code in (out.get("warning") or ""), out=out)
@@ -2928,7 +2928,7 @@ class Lab:
         # (re-INVITE step 1) a)) brings the I_MESSAGE of the invitee that answered, whose PCK keys the speech both ways
         # (CS-ID 0 for the caller's streams, TS 33.180 annex E.1.3).
         # The first-to-answer right of client-a: the private call policy (--private-services or --priority). The server
-        # needs the fix of test/b8-android-mcptt (openmcx-server): before it, a REFER with a Resource-Priority had the
+        # needs the fix of test/b8-android-mcptt (openmcs-server): before it, a REFER with a Resource-Priority had the
         # participating function send its §6.3.2.1.8.5 re-INVITE ahead of the key re-INVITE, which then failed (an
         # offer pending) and ended the call by Disconnect.
         if not (self.meta.get("priority") or self.needs("private_services", "S96")):

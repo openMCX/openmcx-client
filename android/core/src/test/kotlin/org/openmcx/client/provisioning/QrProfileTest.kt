@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.provisioning
@@ -47,8 +47,8 @@ class QrProfileTest {
     }
 
     @Test fun refusals() {
-        refused("hello", "not an OpenMCX profile")
-        refused("http://host/p#pin=AAAA", "not an OpenMCX profile")
+        refused("hello", "not an OpenMCS profile")
+        refused("http://host/p#pin=AAAA", "not an OpenMCS profile")
         refused("https://mcxadmin:8443/activate/abcdef", "MCX Admin activation code without the certificate pin")
         refused("https://host/p", "names no server certificate")
         refused("https://host/p#pin=AAAA", "not a SHA-256")

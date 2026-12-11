@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-"""Turns a client of a prepared OpenMCX lab into a dispatcher position.
+"""Turns a client of a prepared OpenMCS lab into a dispatcher position.
 
-Lab mode (default): client-c becomes the dispatcher. Prepare the lab first with openmcx-server's
+Lab mode (default): client-c becomes the dispatcher. Prepare the lab first with openmcs-server's
 tools/prepare-prearranged-test.py (for example --private-call --mcdata), then run this on
 its directory. client-c keeps its identity, certificates and configuration; its container
 runs the dispatcher image, with media.live added to its configuration.
@@ -17,7 +17,7 @@ it from MCX Admin activation links and operators sign in on the page.
 
 With --browser-login (lab mode), the operator signs in on IdMS's own page: the configuration
 keeps no password (oauth.login "browser"), its redirect URI is the dispatcher's callback on
-127.0.0.1:<port>, and the lab's IdMS (OpenMCX's, or Keycloak's client in a --keycloak lab) registers that
+127.0.0.1:<port>, and the lab's IdMS (OpenMCS's, or Keycloak's client in a --keycloak lab) registers that
 redirect URI.
 
 Either way the web UI is published on 127.0.0.1:<port> of the host.

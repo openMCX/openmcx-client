@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo rules based affiliation: the affiliation rules of the MCVideo user profile (TS 24.281 clause 8.2.1.7.2) with

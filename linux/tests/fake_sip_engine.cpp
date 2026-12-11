@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// A recording stand-in for the SipEngine of openmcx-server (include/mcx/sip.hpp), linked into the client unit tests
+// A recording stand-in for the SipEngine of openmcs-server (include/mcx/sip.hpp), linked into the client unit tests
 // in place of the real engine (tests/client_harness.hpp): nothing goes on a network; every request, response and
 // dialog operation of the client is recorded in fake_sip::sent(), and a test answers a request by calling its handler
 // with the response the cited clause of the specification is about. The client's own code (src/client) is linked

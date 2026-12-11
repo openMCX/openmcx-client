@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """M3: the dispatcher position bound to MCX Admin, on a running MCX Admin lab (prepare.py --position).
 
-  python3 ../openmcx-server/tools/prepare-prearranged-test.py --directory <lab> --project m3 --admin \
+  python3 ../openmcs-server/tools/prepare-prearranged-test.py --directory <lab> --project m3 --admin \
       --admin-image openmcx-admin:<tag> --token-ttl 60 --image openmcx:<tag> --client-image openmcx-client:m3
   python3 dispatcher/lab/prepare.py <lab> --position --image openmcx-dispatcher:m3
   <compose> -p m3 -f <lab>/compose.json up -d --wait
-  python3 dispatcher/lab/position_scenario.py <lab> --project m3 --server ../openmcx-server
+  python3 dispatcher/lab/position_scenario.py <lab> --project m3 --server ../openmcs-server
 
-MCX Admin is driven through its API (openmcx-server's admin_helper.py), the dispatcher through
+MCX Admin is driven through its API (openmcs-server's admin_helper.py), the dispatcher through
 its web API only, with a browser's cookie session:
   DM-01 an unactivated position serves nothing but its sign-in page
   DM-02 an administrator creates the dispatcher account dsp1 in two groups
@@ -107,7 +107,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("lab", type=Path)
     parser.add_argument("--project", required=True)
-    parser.add_argument("--server", type=Path, required=True, help="an openmcx-server checkout (its admin_helper.py and compose)")
+    parser.add_argument("--server", type=Path, required=True, help="an openmcs-server checkout (its admin_helper.py and compose)")
     parser.add_argument("--url", default="http://127.0.0.1:18080")
     args = parser.parse_args()
     lab, server = args.lab.resolve(), args.server.resolve()

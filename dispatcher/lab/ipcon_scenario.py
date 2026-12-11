@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The dispatcher's MCData IP connectivity (TS 24.282 clause 20, the GRE-in-UDP tunnel of TS 24.582 clause 13), on a

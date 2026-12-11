@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.sip
@@ -25,7 +25,7 @@ data class UaIdentity(
     val domain: String,
     /** `urn:uuid:…`, the +sip.instance of this UE (RFC 5626 §4.1). */
     val instanceId: String,
-    val userAgent: String = "OpenMCX-Android/0.1",
+    val userAgent: String = "OpenMCS-Android/0.1",
 )
 
 /** An incoming request and the means to answer it once (RFC 3261 §17.2, reliable transport). */

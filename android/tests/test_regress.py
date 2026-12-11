@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """tools/regress.py without labs: the unit table against tests/scenarios.py, selection, outcomes and the summary."""

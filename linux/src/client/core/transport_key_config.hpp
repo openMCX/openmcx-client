@@ -1,9 +1,9 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The pre-provisioned transport key (TrK) and integrity key (InK) of each MC service user of the client, from the local
-// configuration (OpenMCX's provisioning format, not a wire format): "security.transport_keys", an object keyed by the
+// configuration (OpenMCS's provisioning format, not a wire format): "security.transport_keys", an object keyed by the
 // exact MC service user URI whose values are the {"trk": {"file", "id"}, "ink": {"file", "id"}} of
 // mcx::transport::load (mcx::transport::load_for). Checked here at start; the key management client reads them again
 // for each KMS exchange (signed requests and responses, TrK-wrapped key sets: mcx/key_documents.hpp).

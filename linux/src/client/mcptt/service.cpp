@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT service authorisation, group affiliation, the affiliation and conference event subscriptions, and helpers.

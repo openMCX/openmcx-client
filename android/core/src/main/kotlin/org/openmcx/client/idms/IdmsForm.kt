@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.idms
@@ -12,7 +12,7 @@ data class HtmlForm(val action: String, val method: String, val inputs: List<Htm
 
 /**
  * The user authentication form of an IdMS page (TS 24.482 §6.2.1, TS 37.579-1 table 5.3.2.3.2-5), read as the Linux
- * client reads it (openmcx-server src/security/http.cpp parse_html_form, html_form_fields, resolve_https_reference).
+ * client reads it (openmcs-server src/security/http.cpp parse_html_form, html_form_fields, resolve_https_reference).
  * Strict: a page with more than one form, a control this client cannot fill or an unterminated tag is refused.
  */
 object IdmsForm {

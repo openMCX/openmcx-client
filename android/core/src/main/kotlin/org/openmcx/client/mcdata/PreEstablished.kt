@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcdata
@@ -30,9 +30,9 @@ import org.openmcx.client.sip.NameAddr
 // (§9.2.5.4.1.1, §9.2.5.4.1.2). The media plane is TS 24.582 §12.1 with §6.1.
 //
 // Outbound only. The session's offer is "a=setup:actpass" with the phone's one host candidate, TCP active on port 9
-// (RFC 6544 §4.5: an active candidate's port is 9; RFC 4145 §4): the phone never listens. The OpenMCX participating
+// (RFC 6544 §4.5: an active candidate's port is 9; RFC 4145 §4): the phone never listens. The OpenMCS participating
 // function answers "passive" and keeps listening on the session's MSRP URI for the session's lifetime
-// (openmcx-server src/mcdata/pre_established.cpp, pre_session_invite: an offer that would listen gets 488), so this
+// (openmcs-server src/mcdata/pre_established.cpp, pre_session_invite: an offer that would listen gets 488), so this
 // client connects anew to it for each communication and closes the connection when the communication ends (TS 24.582
 // §12.1), exactly as on demand. A participating function answering "active" would need a listener: the session is then
 // kept but not used, the communications going on demand (as the Linux client does).
@@ -42,7 +42,7 @@ import org.openmcx.client.sip.NameAddr
 // MCData is authorised again on the new registration [resume] refreshes it with the new Contact (a target refresh,
 // RFC 3261 §12.2), or, refused, releases it and establishes a new one.
 //
-// Not implemented: ICE connectivity checks (the answer of the OpenMCX server carries no ICE attributes, which turns ICE
+// Not implemented: ICE connectivity checks (the answer of the OpenMCS server carries no ICE attributes, which turns ICE
 // off, RFC 8839 §4.2.3), FD over the session (TS 24.282 has none). The priority states of §6.2.8 (MDEG, MDEGC, MDIG,
 // MDIGC, MDEPC, MDEPP) are the media service's ([McdataPriority]), as on demand.
 //

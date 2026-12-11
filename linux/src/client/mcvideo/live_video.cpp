@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// Live video for an agent (OpenMCX, not 3GPP; mcvideo.live, off unless configured): a camera, a drone or a robot
+// Live video for an agent (OpenMCS, not 3GPP; mcvideo.live, off unless configured): a camera, a drone or a robot
 // writes its pictures as raw I420 (planar YUV 4:2:0, width x height luma then the two half-size chroma planes) to a
 // FIFO, and while this client has the permission to transmit (TS 24.581 clause 6.2.4.5.2) each frame it sends is the
 // latest complete picture, encoded as H.264 (TS 26.281 clause 4.1.1), in place of the test pattern. Until the first

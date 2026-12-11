@@ -1,7 +1,7 @@
 # Why the SIP core needs flow reuse
 
 The Android client never accepts an incoming SIP connection. Every request to it (a call, a NOTIFY, a BYE, an SDS)
-has to come back over the TLS connection the client opened to register. A SIP core that dials a client's Contact does not do this. The OpenMCX SIP
+has to come back over the TLS connection the client opened to register. A SIP core that dials a client's Contact does not do this. The OpenMCS SIP
 core (Kamailio) reuses the registered flow for RFC 5626 clients only, and the Android lab uses its configuration
 unchanged. This document explains why flow reuse is needed, what the configuration changes, and how it is gated.
 
@@ -69,7 +69,7 @@ address, and route to it without ever dialling.
 
 ## What the configuration changes
 
-The OpenMCX `docker/kamailio.cfg` makes these changes:
+The OpenMCS `docker/kamailio.cfg` makes these changes:
 
 | Change | Where | What it does |
 |---|---|---|
@@ -116,9 +116,9 @@ In addition, a client can no longer supply an `alias` itself: a client request w
 400, and a client response with one is dropped (a response can't be refused; the server's transaction then fails as
 if the client had not answered). The Android client never sends one.
 
-`lab/androidlab.py` patches nothing: it takes `kamailio.cfg` from the openmcx-server checkout given with `--openmcx`.
+`lab/androidlab.py` patches nothing: it takes `kamailio.cfg` from the openmcs-server checkout given with `--openmcx`.
 
-S1–S11 ran against it with no patch: 144 of 144 checks passed ([TEST_REPORT.md](TEST_REPORT.md)). openmcx-server's
+S1–S11 ran against it with no patch: 144 of 144 checks passed ([TEST_REPORT.md](TEST_REPORT.md)). openmcs-server's
 regression checks the same behaviour with a scripted flow client, and that `mcx-client`'s bindings and dialogs are
 unchanged.
 

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo ad hoc group emergency alert (TS 24.281 clause 12.1A.1), location procedures (clause 18.3) and area

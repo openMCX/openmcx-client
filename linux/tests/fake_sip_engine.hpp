@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The recording stand-in for the SipEngine (tests/fake_sip_engine.cpp): what the client under test sent.

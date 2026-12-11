@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Functional aliases: the MCPTT client's functional alias status change (activation, takeover, deactivation) and the

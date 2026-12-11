@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -58,7 +58,7 @@ class FunctionalAliasTest {
 
     @Test
     fun readsTheServersStatusNotification() {
-        // The server's per-user notification (openmcx-server functional_alias_status_xml).
+        // The server's per-user notification (openmcs-server functional_alias_status_xml).
         val status = FunctionalAliasPidf.parseStatus("<?xml version=\"1.0\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" " +
             "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:bob.mcptt@mcx.test\"><fa:p-id-fa>p2</fa:p-id-fa>" +
             "<tuple id=\"urn:uuid:2\"><status><fa:functionalAlias functionalAliasID=\"$dispatcher\" status=\"take-over-possible\"/>" +

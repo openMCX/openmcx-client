@@ -1,9 +1,9 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 'use strict';
-// The OpenMCX client in the browser, drawn as the Android app: state from /api/events, actions to /api/command, voice
+// The OpenMCS client in the browser, drawn as the Android app: state from /api/events, actions to /api/command, voice
 // over /api/audio (the dispatcher service runs mcx-client as its engine). The chat keeps its conversations in this
 // browser, since the engine keeps only its last 50 messages each way.
 const $ = (id) => document.getElementById(id);
@@ -119,7 +119,7 @@ function render(s) {
   lastRender = Date.now();
   if (renderSession(s.session || {})) return;
   const id = s.identity || {};
-  $('user').textContent = short(id.user) || 'OpenMCX';
+  $('user').textContent = short(id.user) || 'OpenMCS';
   $('user').title = id.user || '';
   if (!s.registered) setPhase('warn', 'offline');
   else if (!s.authorized) setPhase('warn', 'authorising');

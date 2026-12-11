@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Browser check of the position's sign-in page (M3), in Chromium, on a running MCX Admin lab
 (prepare.py --position). Prepare an account on the host, then run the check in the Playwright image:
 
-  python3 dispatcher/lab/browser_position.py prepare <lab> --project m3 --server ../openmcx-server   # writes <lab>/browser-account.json
+  python3 dispatcher/lab/browser_position.py prepare <lab> --project m3 --server ../openmcs-server   # writes <lab>/browser-account.json
   docker run --rm --network host -v playwright-py:/py -v <lab>:/lab -v $PWD/dispatcher/lab:/check -w /check \
     mcr.microsoft.com/playwright/python:v1.55.0-noble sh -c 'PYTHONPATH=/py python3 browser_position.py check /lab'
 """

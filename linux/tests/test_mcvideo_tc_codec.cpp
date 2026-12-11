@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The MCVideo transmission control messages as the client codes them (openmcx-server src/media/transmission.cpp,
+// The MCVideo transmission control messages as the client codes them (openmcs-server src/media/transmission.cpp,
 // used by src/client/mcvideo/session.cpp, call.cpp and service.cpp):
 // - every message the client sends (MCV0 of table 9.2.2.1-1 and MCV2 of table 9.2.2.1-3, with the fields the client
 //   puts in them) is encoded octet by octet as TS 24.581 clauses 9.1.2, 9.1.3, 9.2.2.1 and 9.2.3 code it: V=2, P=0,

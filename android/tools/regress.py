@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Lab tooling: runs the Android end-to-end scenarios (tests/scenarios.py) of the unit table below on
@@ -119,7 +119,7 @@ UNITS = [
     # NOTIFY gave it active (b8-android-mcptt runs 4 to 6; not looked into).
     unit("pre-established", ["mcptt", "mcdata", "pre-established", "peer"], PM, ["S1", "S95"] + keys("S", (70, 79), 85),
          also=["S1"]),
-    # The MCPTT ones with separate participating and controlling MCPTT servers (openmcx-server --split: mcptt-part-1
+    # The MCPTT ones with separate participating and controlling MCPTT servers (openmcs-server --split: mcptt-part-1
     # serves alice and the reference client, mcptt-part-2 bob and client-d, mcptt-server controls every call); its
     # scenarios are homed in pre-established.
     unit("pre-established-split", ["mcptt", "pre-established", "split"], PM + ["--fixture-arg=--split"],
@@ -573,7 +573,7 @@ def sha256(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--server-tree", default=SERVER_TREE, help=f"the openmcx-server checkout whose fixture generator makes the labs (default {SERVER_TREE})")
+    parser.add_argument("--server-tree", default=SERVER_TREE, help=f"the openmcs-server checkout whose fixture generator makes the labs (default {SERVER_TREE})")
     parser.add_argument("--server-image", help="the openmcx-all application image of the labs")
     parser.add_argument("--sip-image", default=SIP_IMAGE, help=f"the SIP core image (default {SIP_IMAGE})")
     parser.add_argument("--peer-image", help="the Linux mcx-client image, the reference client (client-d, or client-c) of the units tagged peer")
@@ -609,7 +609,7 @@ def main(argv=None):
         if not image_id(image):
             parser.error(f"image {image} not found")
     if not (Path(args.server_tree) / "tools/prepare-prearranged-test.py").exists():
-        parser.error(f"{args.server_tree} is not an openmcx-server checkout")
+        parser.error(f"{args.server_tree} is not an openmcs-server checkout")
     stamp = datetime.datetime.now().strftime("%m%d%H%M%S")
     prefix = f"rg{stamp}"
     out = (args.out or RUNS / f"regress-{stamp}").resolve()

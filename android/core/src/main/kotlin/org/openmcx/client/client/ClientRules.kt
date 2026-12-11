@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -52,7 +52,7 @@ object ClientRules {
     /**
      * TS 33.180 clause 9.2.1.4 and annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: how long before its
      * Expiry time a CSK the server has not renewed is replaced by the client (at most a quarter of the key period;
-     * OpenMCX's choice, no specification gives a value, the Linux client's csk_renewal_margin_s): shorter than the
+     * OpenMCS's choice, no specification gives a value, the Linux client's csk_renewal_margin_s): shorter than the
      * server's lead (security.csk_renewal_lead_s, at most half the key period), so that the server's key download comes
      * first. And how long the client waits before it tries again when the new CSK could not be made or uploaded.
      */
@@ -63,7 +63,7 @@ object ClientRules {
      * TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK that a renewed service authorisation
      * replaces still opens what is received until the server answers ([untilUnix] null) and, after its 200 (OK), for
      * [CSK_REPLACED_GRACE_S] more: what the server protected under it before it held the new CSK can arrive after that
-     * answer, on the media plane (MSRP) for example. OpenMCX's choice, no specification gives a grace period (the Linux
+     * answer, on the media plane (MSRP) for example. OpenMCS's choice, no specification gives a grace period (the Linux
      * client's client_rules::replaced_csk_accepted).
      */
     const val CSK_REPLACED_GRACE_S = 30L
