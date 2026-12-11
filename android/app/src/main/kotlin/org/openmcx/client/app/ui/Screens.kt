@@ -480,10 +480,10 @@ private fun SettingsScreen(state: UiState, actions: UiActions, close: () -> Unit
             Section("About OpenMCS")
             Text("The OpenMCS project is the first open-source implementation of 3GPP Release ${org.openmcx.client.RELEASE} Mission Critical Services.")
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
-            TextButton(onClick = { runCatching { uri.openUri("https://openmcx.com") } }, contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.testTag(Tags.ABOUT_LINK)) { Text("Visit openmcx.com for more information") }
-            TextButton(onClick = { runCatching { uri.openUri("mailto:contact@openmcx.com") } }, contentPadding = PaddingValues(0.dp)) {
-                Text("Contact: contact@openmcx.com")
+            TextButton(onClick = { runCatching { uri.openUri("https://openmcs.com") } }, contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.testTag(Tags.ABOUT_LINK)) { Text("Visit openmcs.com for more information") }
+            TextButton(onClick = { runCatching { uri.openUri("mailto:contact@openmcs.com") } }, contentPadding = PaddingValues(0.dp)) {
+                Text("Contact: contact@openmcs.com")
             }
             Text("Version ${org.openmcx.client.app.BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = Mcx.Muted,
                 modifier = Modifier.padding(bottom = 16.dp))
